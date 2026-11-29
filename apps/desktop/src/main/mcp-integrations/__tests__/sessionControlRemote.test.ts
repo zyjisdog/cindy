@@ -150,6 +150,8 @@ function createRoundTripFixture() {
       queue.splice(target, 0, item!);
       return target;
     },
+    holdQueuedMessage: vi.fn((_sessionId, _clientId) => {}),
+    releaseQueueHold: vi.fn((_sessionId) => {}),
     createId: () => 'generated-id',
   };
   const controlService = createSessionControlService(serviceDeps);
