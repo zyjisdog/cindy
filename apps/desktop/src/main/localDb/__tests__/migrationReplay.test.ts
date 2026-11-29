@@ -185,7 +185,7 @@ describe('native usage currency upgrade', () => {
       db.prepare(`INSERT INTO daily_model_usage VALUES
         (date(? / 1000,'unixepoch','localtime'),'codex','projected-model#billing=subscription','CNY',6.7,0,1,3,4,0,0,?),
         (date(? / 1000,'unixepoch','localtime'),'codex','projected-model#billing=subscription','USD',2,0,1,2,1,0,0,?)`).run(at,at,at,at);
-      const replay = () => runMigrationReplay(db, {drizzleDir: drizzleDir(), currentVersion: 160});
+      const replay = () => runMigrationReplay(db, {drizzleDir: drizzleDir(), currentVersion: 159});
       replay();
       const read = (id: string) => JSON.parse(db.prepare('SELECT agent_meta FROM messages WHERE id=?').pluck().get(id) as string);
       const restored = {currency: 'USD',amount: 1,kind: 'value-estimate'};
@@ -206,7 +206,7 @@ describeMigrationReplay('existing side-chat teams', () => {
     const { db, cleanup } = createTempDb();
     const oldMigrations = mkdtempSync(path.join(tmpdir(), 'cindy-previous-side-chat-migration-'));
     try {
-      const oldName = '0158_promote_orca_side_chat';
+      const oldName = '0156_promote_orca_side_chat';
       const newName = '0158_promote_orca_side_chat';
       mkdirSync(path.join(oldMigrations, 'scripts'));
       copyFileSync(path.join(drizzleDir(), newName + '.sql'), path.join(oldMigrations, oldName + '.sql'));
@@ -224,10 +224,10 @@ describeMigrationReplay('existing side-chat teams', () => {
       runMigrationReplay(db, { drizzleDir: oldMigrations });
       const oldManifest = readFileSync(migrationRuntimeManifestPath(db.name), 'utf-8');
 
-      expect(readSchemaVersion(db)).toBe(158);
+      expect(readSchemaVersion(db)).toBe(156);
       expect(() => prepareMigrationRuntimeManifest(db.name, drizzleDir(), readSchemaVersion(db)))
-        .toThrow('applied migration runtime identity changed at seq 158 (0158_promote_orca_side_chat.sql)');
-      expect(readSchemaVersion(db)).toBe(158);
+        .toThrow('applied migration runtime identity changed at seq 156 (0156_promote_orca_side_chat.sql)');
+      expect(readSchemaVersion(db)).toBe(156);
       expect(readFileSync(migrationRuntimeManifestPath(db.name), 'utf-8')).toBe(oldManifest);
       expect(columnNames(db, 'sessions')).toContain('side_chat_promoted');
       expect(columnNames(db, 'schedules')).not.toContain('primary_host_key');
@@ -255,7 +255,7 @@ describeMigrationReplay('existing side-chat teams', () => {
         INSERT INTO orca_workers VALUES ('worker', 'team-live'), ('failed-worker', 'team-failed'), ('legacy-worker', 'team-legacy');
       `);
       if (columnPresent) db.exec('ALTER TABLE sessions ADD side_chat_promoted integer DEFAULT false NOT NULL');
-      const replay = runMigrationReplay(db, { drizzleDir: drizzleDir(), currentVersion: 157 });
+      const replay = runMigrationReplay(db, { drizzleDir: drizzleDir(), currentVersion: 156 });
       expect(replay.applied.map(migration => migration.fileName)).toEqual([
         '0157_schedule_primary_host.sql',
         '0158_promote_orca_side_chat.sql',
@@ -501,7 +501,7 @@ describeMigrationReplay('migration replay', () => {
         db.exec(readFileSync(path.join(drizzleDir(), '0045_living_namor.sql'), 'utf-8'));
         const result = runMigrationReplay(db, { drizzleDir: drizzleDir(), currentVersion: 124 });
         expect(result.applied.map((migration) => migration.seq)).toEqual([
-          125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, 163, 164, 165, 166, 167, 168,
+          125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, 163, 164, 165, 166, 167, 168,
         ]);
         expect(columnNames(db, 'chat_cache_rooms')).toEqual(['namespace', 'room_id', 'state', 'version']);
         expect(columnNames(db, 'sessions')).toContain('scheduled_model_baseline');
@@ -681,7 +681,7 @@ describeMigrationReplay('migration replay', () => {
       db.exec(readFileSync(path.join(drizzleDir(), '0045_living_namor.sql'), 'utf-8'));
       const result = runMigrationReplay(db, { drizzleDir: drizzleDir(), currentVersion: 129 });
       expect(result.applied.map((migration) => migration.seq)).toEqual([
-        130, 131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, 163, 164, 165, 166, 167, 168,
+        130, 131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, 163, 164, 165, 166, 167, 168,
       ]);
       expect(columnNames(db, 'sessions')).toContain('notifications_muted');
       // 存量任务全部回填为「未静音」：升级不能替用户少发提醒。
