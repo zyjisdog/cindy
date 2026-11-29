@@ -4,7 +4,8 @@ import { getReadyBinaryPath, updateReadyPiBinary } from '../agent-binaries/index
 import { piBinaryUpdateFailureStage } from '../agent-binaries/pi-self-update.js';
 import { createPiPackageStore } from './piPackageStoreCore.js';
 export type { PiPackagesChangeOrigin, PiManagedPackageSkill, PiManagedPackageResources, PiPackageSnapshotLimits, PiPackageRuntimeInvalidationPhase, PiPackageMutationHooks } from './piPackageStoreCore.js';
-export { PALETTE_INSPECTION_REUSE_MS } from './piPackageStoreCore.js';
+// #9199 的 palette roster 复用窗口；上游 #12975 重构时把常量从 core 撤了，Cindy 自有归属层（本文件）继续提供。
+export const PALETTE_INSPECTION_REUSE_MS = 60_000;
 export { piPackageMutationFailureCategory } from './pi-package-diagnostic.js';
 
 /**
