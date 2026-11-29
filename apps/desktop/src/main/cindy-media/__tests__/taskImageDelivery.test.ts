@@ -832,6 +832,15 @@ describe('Markdown image contract', () => {
     );
   });
 
+  it('recovers Windows paths whose dot-directory CommonMark would unescape', () => {
+    const local = 'E:\\Projs\\cindy\\.cindy-worktrees\\local-integration\\cat.png';
+    const text = `![pic](${local})`;
+    expect(taskImageReferences(text).map(ref => ref.url)).toEqual([local]);
+    expect(rewriteTaskImageReferences(text, new Map([[local, 'cindy-media://blobs/test.png']]))).toBe(
+      '![pic](cindy-media://blobs/test.png)',
+    );
+  });
+
   it('keys bare-space recovery to the source: entities elsewhere do not hide it, escapes keep it literal', () => {
     const local = '/tmp/my shot.png';
     const withEntity = `Design &amp; preview: ![pic](${local})`;

@@ -19,6 +19,25 @@ export interface TaskImageReference {
 }
 
 /**
+ * CommonMark 把标点前的反斜杠当转义吃掉, Windows 绝对路径里的点目录名(`.cindy-worktrees`)
+ * 因此丢分隔符。源文本里的目标是权威值; 只有源文本没自己转义反斜杠时才用它覆盖解析结果。
+ */
+function recoverEscapedLocalUrl(parsedUrl: string, raw: string): string | null {
+  const open = raw.indexOf('](');
+  if (open < 0) return null;
+  let dest = raw.slice(open + 2);
+  if (dest.endsWith(')')) dest = dest.slice(0, -1);
+  dest = dest.replace(/\s+("[^"]*"|'[^']*'|\([^)]*\))\s*$/, '').trim();
+  if (dest.startsWith('<') && dest.endsWith('>')) dest = dest.slice(1, -1);
+  if (!dest || dest === parsedUrl) return null;
+  // 源文本自带 `\\` 时解析结果才是对的(模型按 JSON 写法给路径)。
+  if (dest.includes('\\\\')) return null;
+  // Windows 与 POSIX 的绝对路径都算; 判定不依赖运行平台, 解析结果才有确定性。
+  if (!path.win32.isAbsolute(dest) && !path.posix.isAbsolute(dest)) return null;
+  return dest;
+}
+
+/**
  * Parse Markdown, rather than treating examples in code or HTML as deliveries.
  * Local destinations with bare spaces are not CommonMark images; they are
  * recovered from the inline source, with offsets in the original text.
@@ -36,16 +55,19 @@ export function taskImageReferences(text: string): TaskImageReference[] {
     const target = node.type === 'image' ? node : definitions.get(node.identifier);
     const start = node.position?.start.offset;
     const end = node.position?.end.offset;
-    if (target && start !== undefined && end !== undefined)
+    if (target && start !== undefined && end !== undefined) {
+      const raw = text.slice(start, end);
       images.push({
-        raw: text.slice(start, end),
+        raw,
         identifier: node.type === 'imageReference' ? node.identifier : undefined,
-        url: target.url,
+        url:
+          (node.type === 'image' ? recoverEscapedLocalUrl(target.url, raw) : null) ?? target.url,
         alt: node.alt ?? '',
         title: target.title,
         start,
         end,
       });
+    }
   });
   for (const image of recoverBareSpaceLocalImages(tree, text)) {
     images.push({ ...image, raw: text.slice(image.start, image.end) });
