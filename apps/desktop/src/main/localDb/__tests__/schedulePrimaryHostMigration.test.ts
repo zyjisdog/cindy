@@ -5,7 +5,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { expect, it } from 'vitest';
 
 const migrationSql = readFileSync(new URL('../../../../drizzle/0157_schedule_primary_host.sql', import.meta.url), 'utf8');
-const migration = createRequire(import.meta.url)('../../../../drizzle/scripts/0156_schedule_primary_host.ts') as {
+const migration = createRequire(import.meta.url)('../../../../drizzle/scripts/0157_schedule_primary_host.ts') as {
   run(db: DatabaseSync): void;
 };
 

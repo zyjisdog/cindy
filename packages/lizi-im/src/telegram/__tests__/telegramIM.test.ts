@@ -3551,7 +3551,7 @@ describe('TelegramIM 群历史名额与分类一致', () => {
       });
       api.pushUpdates([
         doc(150, 'report.pdf', 'application/pdf'),
-        ...[151, 152, 153, 154, 155].map((id) => doc(id, `p${id}.png`, 'application/octet-stream')),
+        ...[152, 153, 154, 155, 156].map((id) => doc(id, `p${id}.png`, 'application/octet-stream')),
       ]);
       await vi.waitFor(() =>
         expect(api.calls.filter((c) => c.method === 'getUpdates').length).toBeGreaterThan(1),
