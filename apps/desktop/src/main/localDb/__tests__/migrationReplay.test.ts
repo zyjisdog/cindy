@@ -185,7 +185,7 @@ describe('native usage currency upgrade', () => {
       db.prepare(`INSERT INTO daily_model_usage VALUES
         (date(? / 1000,'unixepoch','localtime'),'codex','projected-model#billing=subscription','CNY',6.7,0,1,3,4,0,0,?),
         (date(? / 1000,'unixepoch','localtime'),'codex','projected-model#billing=subscription','USD',2,0,1,2,1,0,0,?)`).run(at,at,at,at);
-      const replay = () => runMigrationReplay(db, {drizzleDir: drizzleDir(), currentVersion: 159});
+      const replay = () => runMigrationReplay(db, {drizzleDir: drizzleDir(), currentVersion: 160});
       replay();
       const read = (id: string) => JSON.parse(db.prepare('SELECT agent_meta FROM messages WHERE id=?').pluck().get(id) as string);
       const restored = {currency: 'USD',amount: 1,kind: 'value-estimate'};
@@ -206,7 +206,7 @@ describeMigrationReplay('existing side-chat teams', () => {
     const { db, cleanup } = createTempDb();
     const oldMigrations = mkdtempSync(path.join(tmpdir(), 'cindy-previous-side-chat-migration-'));
     try {
-      const oldName = '0157_promote_orca_side_chat';
+      const oldName = '0158_promote_orca_side_chat';
       const newName = '0158_promote_orca_side_chat';
       mkdirSync(path.join(oldMigrations, 'scripts'));
       copyFileSync(path.join(drizzleDir(), newName + '.sql'), path.join(oldMigrations, oldName + '.sql'));
@@ -224,10 +224,10 @@ describeMigrationReplay('existing side-chat teams', () => {
       runMigrationReplay(db, { drizzleDir: oldMigrations });
       const oldManifest = readFileSync(migrationRuntimeManifestPath(db.name), 'utf-8');
 
-      expect(readSchemaVersion(db)).toBe(157);
+      expect(readSchemaVersion(db)).toBe(158);
       expect(() => prepareMigrationRuntimeManifest(db.name, drizzleDir(), readSchemaVersion(db)))
-        .toThrow('applied migration runtime identity changed at seq 157 (0157_promote_orca_side_chat.sql)');
-      expect(readSchemaVersion(db)).toBe(157);
+        .toThrow('applied migration runtime identity changed at seq 158 (0158_promote_orca_side_chat.sql)');
+      expect(readSchemaVersion(db)).toBe(158);
       expect(readFileSync(migrationRuntimeManifestPath(db.name), 'utf-8')).toBe(oldManifest);
       expect(columnNames(db, 'sessions')).toContain('side_chat_promoted');
       expect(columnNames(db, 'schedules')).not.toContain('primary_host_key');
@@ -255,7 +255,7 @@ describeMigrationReplay('existing side-chat teams', () => {
         INSERT INTO orca_workers VALUES ('worker', 'team-live'), ('failed-worker', 'team-failed'), ('legacy-worker', 'team-legacy');
       `);
       if (columnPresent) db.exec('ALTER TABLE sessions ADD side_chat_promoted integer DEFAULT false NOT NULL');
-      const replay = runMigrationReplay(db, { drizzleDir: drizzleDir(), currentVersion: 156 });
+      const replay = runMigrationReplay(db, { drizzleDir: drizzleDir(), currentVersion: 157 });
       expect(replay.applied.map(migration => migration.fileName)).toEqual([
         '0157_schedule_primary_host.sql',
         '0158_promote_orca_side_chat.sql',
@@ -264,11 +264,11 @@ describeMigrationReplay('existing side-chat teams', () => {
         '0161_native_usage_amount_metadata.sql',
         '0162_schedule_model_group.sql',
         '0163_schedule_mr_observation.sql',
-        '0163_purge_deleted_task_history.sql',
-        '0164_flat_prism.sql',
-        '0165_whole_nemesis.sql',
-        '0166_schedule_revision.sql',
-        '0167_token_usage_harness.sql',
+        '0164_purge_deleted_task_history.sql',
+        '0165_flat_prism.sql',
+        '0166_whole_nemesis.sql',
+        '0167_schedule_revision.sql',
+        '0168_token_usage_harness.sql',
       ]);
       expect(columnNames(db, 'schedules')).toContain('model_group');
       expect(columnNames(db, 'schedules')).toContain('schedule_revision');
@@ -1191,7 +1191,7 @@ describeMigrationReplay('migration replay', () => {
         INSERT INTO sessions (id, status, updated_at${alreadyPresent ? ', archived_at' : ''})
         VALUES ('a', 'active', 1${alreadyPresent ? ', NULL' : ''}), ('b', 'archived', 2${alreadyPresent ? ', 500' : ''});
       `);
-      const replay = runMigrationReplay(db, { drizzleDir: drizzleDir(), currentVersion: 164 });
+      const replay = runMigrationReplay(db, { drizzleDir: drizzleDir(), currentVersion: 165 });
       expect(replay.applied.map((migration) => migration.seq)).toEqual([166, 167, 168]);
       expect(columnNames(db, 'sessions')).toContain('archived_at');
       expect(db.prepare('SELECT id, status, updated_at, archived_at FROM sessions ORDER BY id').all()).toEqual([
@@ -1226,7 +1226,7 @@ describeMigrationReplay('migration replay', () => {
       db.prepare('INSERT INTO auxiliary_usage_receipts VALUES(?,?,?,?,?,?,?,?,?,?,?,?)').run(
         'aux-1', 'xd', 'gpt-5.4', 'title', null, 'http', '2026-11-27', 1000, 50, 10, 0, 0,
       );
-      runMigrationReplay(db, { drizzleDir: drizzleDir(), currentVersion: 166 });
+      runMigrationReplay(db, { drizzleDir: drizzleDir(), currentVersion: 167 });
       expect(db.prepare('SELECT * FROM daily_token_attribution').all()).toEqual([{
         day: '2026-11-27', provider: 'xd', billing_source: 'cindy-ai', model: 'gpt-5.4', harness: 'unknown',
         input_tokens: 100, output_tokens: 20, cache_read_tokens: 30, cache_create_tokens: 5,
@@ -1244,7 +1244,7 @@ describeMigrationReplay('migration replay', () => {
       );
       expect(db.prepare('SELECT COUNT(*) FROM daily_token_attribution').pluck().get()).toBe(2);
       // Idempotent replay after already migrated.
-      runMigrationReplay(db, { drizzleDir: drizzleDir(), currentVersion: 166 });
+      runMigrationReplay(db, { drizzleDir: drizzleDir(), currentVersion: 167 });
       expect(db.prepare('SELECT COUNT(*) FROM daily_token_attribution').pluck().get()).toBe(2);
     } finally {
       cleanup();
