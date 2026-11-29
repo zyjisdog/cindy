@@ -5342,9 +5342,9 @@ export function ChatInput({
 
   useEffect(() => {
     if (!slashOpen) return;
-    // Opening the panel reuses the roster that is already on screen; forcing a
-    // reload here made every `/` repay the whole discovery chain. Change events
-    // (SkillHub activation, Pi packages, runtime retry) still force.
+    // 打开面板不再强制重扫：主进程按 generation 复用技能/插件 facts，
+    // 安装、卸载、编辑和包变更都会使缓存失效。打开路径的陈旧上限由
+    // roster 缓存的 TTL 提供（#9199）。
     reloadSlashCommands();
   }, [slashOpen, reloadSlashCommands]);
   useEffect(() => {
