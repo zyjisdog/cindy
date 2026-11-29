@@ -1,8 +1,8 @@
 {
   "version": "6",
   "dialect": "sqlite",
-  "id": "ce0e9b07-6edc-4e03-a1ac-84d63fe95de9",
-  "prevId": "18b32762-8d1a-4730-a1b3-2c984846780b",
+  "id": "18b32762-8d1a-4730-a1b3-2c984846780b",
+  "prevId": "cb417ef8-6561-4771-a291-5d37e762f26a",
   "tables": {
     "account_usage_snapshots": {
       "name": "account_usage_snapshots",
@@ -6404,13 +6404,6 @@
         },
         "orca_remote_lead": {
           "name": "orca_remote_lead",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false,
-          "autoincrement": false
-        },
-        "created_by_session": {
-          "name": "created_by_session",
           "type": "text",
           "primaryKey": false,
           "notNull": false,

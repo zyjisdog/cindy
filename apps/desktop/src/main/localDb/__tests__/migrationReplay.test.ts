@@ -257,18 +257,18 @@ describeMigrationReplay('existing side-chat teams', () => {
       if (columnPresent) db.exec('ALTER TABLE sessions ADD side_chat_promoted integer DEFAULT false NOT NULL');
       const replay = runMigrationReplay(db, { drizzleDir: drizzleDir(), currentVersion: 155 });
       expect(replay.applied.map(migration => migration.fileName)).toEqual([
-        '0156_schedule_primary_host.sql',
-        '0157_promote_orca_side_chat.sql',
-        '0158_close_linked_side_chat.sql',
-        '0159_restore_native_usage_currency.sql',
-        '0160_native_usage_amount_metadata.sql',
-        '0161_schedule_model_group.sql',
-        '0162_schedule_mr_observation.sql',
-        '0163_purge_deleted_task_history.sql',
-        '0164_flat_prism.sql',
-        '0165_whole_nemesis.sql',
-        '0166_schedule_revision.sql',
-        '0167_token_usage_harness.sql',
+        '0157_schedule_primary_host.sql',
+        '0158_promote_orca_side_chat.sql',
+        '0159_close_linked_side_chat.sql',
+        '0160_restore_native_usage_currency.sql',
+        '0161_native_usage_amount_metadata.sql',
+        '0162_schedule_model_group.sql',
+        '0163_schedule_mr_observation.sql',
+        '0164_purge_deleted_task_history.sql',
+        '0165_flat_prism.sql',
+        '0166_whole_nemesis.sql',
+        '0167_schedule_revision.sql',
+        '0168_token_usage_harness.sql',
       ]);
       expect(columnNames(db, 'schedules')).toContain('model_group');
       expect(columnNames(db, 'schedules')).toContain('schedule_revision');
@@ -1211,8 +1211,8 @@ describeMigrationReplay('migration replay', () => {
         CREATE TABLE migration_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
         CREATE TABLE migration_history (seq INTEGER PRIMARY KEY, file_name TEXT NOT NULL, content_hash TEXT NOT NULL, applied_at INTEGER NOT NULL);
       `);
-      db.exec(readFileSync(path.join(drizzleDir(), '0154_daily_token_attribution.sql'), 'utf-8'));
-      db.exec(readFileSync(path.join(drizzleDir(), '0155_account_usage_first_day.sql'), 'utf-8'));
+      db.exec(readFileSync(path.join(drizzleDir(), '0155_daily_token_attribution.sql'), 'utf-8'));
+      db.exec(readFileSync(path.join(drizzleDir(), '0156_account_usage_first_day.sql'), 'utf-8'));
       db.exec(`CREATE TABLE auxiliary_usage_receipts (
         receipt_id TEXT PRIMARY KEY, provider_id TEXT NOT NULL, model TEXT NOT NULL, source TEXT NOT NULL,
         session_id TEXT, transport TEXT NOT NULL, day TEXT NOT NULL, recorded_at INTEGER NOT NULL,

@@ -16,8 +16,8 @@ describe('Pi request usage transaction', () => {
   let db: Database.Database;
   beforeEach(() => {
     db = new Database(':memory:');
-    db.exec(readFileSync(new URL('../../../../drizzle/0154_daily_token_attribution.sql', import.meta.url), 'utf8'));
-    db.exec(readFileSync(new URL('../../../../drizzle/0155_account_usage_first_day.sql', import.meta.url), 'utf8'));
+    db.exec(readFileSync(new URL('../../../../drizzle/0155_daily_token_attribution.sql', import.meta.url), 'utf8'));
+    db.exec(readFileSync(new URL('../../../../drizzle/0156_account_usage_first_day.sql', import.meta.url), 'utf8'));
     db.exec(`CREATE TABLE auxiliary_usage_receipts(receipt_id TEXT PRIMARY KEY, provider_id TEXT, model TEXT, source TEXT, session_id TEXT, transport TEXT, day TEXT, recorded_at INTEGER, input_tokens INTEGER, output_tokens INTEGER, cache_read_tokens INTEGER, cache_create_tokens INTEGER)`);
     migrateHarness.run(db);
     db.exec(`

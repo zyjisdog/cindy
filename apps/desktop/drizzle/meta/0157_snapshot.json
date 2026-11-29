@@ -1,8 +1,8 @@
 {
   "version": "6",
   "dialect": "sqlite",
-  "id": "bf760ffb-b44b-4425-bc29-65dcede97952",
-  "prevId": "d917d993-dd4d-4547-84ba-a4636a221f7d",
+  "id": "d917d993-dd4d-4547-84ba-a4636a221f7d",
+  "prevId": "ab9fabbf-f67a-45ae-827f-ce3325d7a349",
   "tables": {
     "account_usage_snapshots": {
       "name": "account_usage_snapshots",
@@ -6240,14 +6240,6 @@
           "notNull": true,
           "autoincrement": false,
           "default": "'desktop'"
-        },
-        "side_chat_promoted": {
-          "name": "side_chat_promoted",
-          "type": "integer",
-          "primaryKey": false,
-          "notNull": true,
-          "autoincrement": false,
-          "default": false
         },
         "feishu_open_id": {
           "name": "feishu_open_id",

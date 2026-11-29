@@ -1,8 +1,8 @@
 {
   "version": "6",
   "dialect": "sqlite",
-  "id": "18b32762-8d1a-4730-a1b3-2c984846780b",
-  "prevId": "cb417ef8-6561-4771-a291-5d37e762f26a",
+  "id": "cb417ef8-6561-4771-a291-5d37e762f26a",
+  "prevId": "b11f478d-1cd5-4aec-bebb-423047da9fe0",
   "tables": {
     "account_usage_snapshots": {
       "name": "account_usage_snapshots",
@@ -2504,23 +2504,6 @@
           "name": "daily_token_attribution_day_provider_billing_source_model_pk"
         }
       },
-      "uniqueConstraints": {},
-      "checkConstraints": {}
-    },
-    "deleted_chat_vector_rows": {
-      "name": "deleted_chat_vector_rows",
-      "columns": {
-        "rowid": {
-          "name": "rowid",
-          "type": "integer",
-          "primaryKey": true,
-          "notNull": true,
-          "autoincrement": false
-        }
-      },
-      "indexes": {},
-      "foreignKeys": {},
-      "compositePrimaryKeys": {},
       "uniqueConstraints": {},
       "checkConstraints": {}
     },
