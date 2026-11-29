@@ -121,6 +121,26 @@ describe('pi translator', () => {
     });
     disposePiTranslateContext(ctx);
   });
+  it('keeps codemode-internal calls out of the transcript so one step stays one step', () => {
+    const ctx = createPiTranslateContext(noopLogger);
+    const { queue, events } = makeQueue();
+    // 助手消息里只声明了 codemode 这一个调用；脚本内部的 browser 调用没有声明。
+    translatePiEvent(ev({
+      type: 'message_end',
+      message: {
+        role: 'assistant',
+        content: [{ type: 'toolCall', id: 'cm-1', name: 'codemode', arguments: {} }],
+        usage: { input: 1, output: 1 },
+      },
+    }), queue, ctx);
+    translatePiEvent(ev({ type: 'tool_execution_start', toolCallId: 'cm-1', toolName: 'codemode', args: {} }), queue, ctx);
+    translatePiEvent(ev({ type: 'tool_execution_start', toolCallId: 'inner-1', toolName: 'cindy_browser', args: {} }), queue, ctx);
+    translatePiEvent(ev({ type: 'tool_execution_end', toolCallId: 'inner-1', result: 'page opened' }), queue, ctx);
+    translatePiEvent(ev({ type: 'tool_execution_end', toolCallId: 'cm-1', result: 'script done' }), queue, ctx);
+    expect(events.filter(e => e.type === 'tool_use').map(e => (e.data as any).toolUseId)).toEqual(['cm-1']);
+    expect(events.filter(e => e.type === 'tool_result_full').map(e => (e.data as any).toolUseId)).toEqual(['cm-1']);
+    disposePiTranslateContext(ctx);
+  });
   it('marks only the Cindy subagent tool as a durable lifecycle', () => {
     const ctx = createPiTranslateContext(noopLogger);
     const { queue, events } = makeQueue();
@@ -2464,6 +2484,43 @@ describe('pi translator', () => {
       expect((done?.data as { usage?: Record<string, unknown> }).usage).not.toHaveProperty(
         'durationMs',
       );
+    });
+
+    it('folds usage from a subagent started inside a codemode script', () => {
+      // 脚本里的 cindy_subagent 不写成独立 timeline 条目,但它是真的子代理:
+      // 它的 usage 不并进 turn,父会话的 token/cost 就会漏账。
+      const ctx = createPiTranslateContext(noopLogger);
+      const { queue, events } = makeQueue();
+      translatePiEvent(ev({ type: 'agent_start' }), queue, ctx);
+
+      translatePiEvent(
+        ev({ type: 'tool_execution_start', toolCallId: 'cm-1', toolName: 'codemode', args: {} }),
+        queue,
+        ctx,
+      );
+      const before = events.filter((e) => e.type === 'tool_use').length;
+      translatePiEvent(
+        ev({
+          type: 'tool_execution_start',
+          toolCallId: 'cm-1#0',
+          toolName: 'cindy_subagent',
+          args: { action: 'run', task: 'x' },
+        }),
+        queue,
+        ctx,
+      );
+      expect(events.filter((e) => e.type === 'tool_use').length).toBe(before);
+
+      translatePiEvent(
+        progressEvent('cm-1#0', { input: 300, output: 40, cacheRead: 60, cacheWrite: 7, cost: 0.02 }),
+        queue,
+        ctx,
+      );
+      expect(ctx.turnInput).toBe(300);
+      expect(ctx.turnOutput).toBe(40);
+      expect(ctx.turnCacheRead).toBe(60);
+      expect(ctx.turnCacheWrite).toBe(7);
+      expect(ctx.costUsd).toBeCloseTo(0.02, 10);
     });
 
     it('omits parent-only timing after delegated output joins the turn', () => {
