@@ -4869,9 +4869,6 @@ export default async function cindyBridge(piApi: any) {
   // switch_session reloads extensions. Keep the launch path in this Pi only;
   // shell environments and independent subagents strip it before spawning.
   const taskSystemPrompt = taskSystemPromptFile ? readFileSync(taskSystemPromptFile, 'utf8') : '';
-  if (taskSystemPrompt) pi.on('before_agent_start', (event: any) => ({
-    systemPrompt: event.systemPrompt + '\n\n' + taskSystemPrompt,
-  }));
   if (localHostToolsOnly) {
     const allowed = new Set(['cindy_mcp_list_tools', 'cindy_mcp_call_tool']);
     const isolate = () => pi.setActiveTools([...allowed]);
@@ -4909,6 +4906,11 @@ export default async function cindyBridge(piApi: any) {
     if (options.promptGuidelines.includes(PI_TOOL_EFFICIENCY_GUIDELINES[0])) return;
     options.promptGuidelines.push(...PI_TOOL_EFFICIENCY_GUIDELINES);
   });
+  // 必须晚于 guidelines 处理器注册：先返回 systemPrompt 会让 pi 忽略后续的
+  // promptGuidelines 注入（工具效率规则整段丢失，0.1.148 备份分支即此顺序）。
+  if (taskSystemPrompt) pi.on('before_agent_start', (event: any) => ({
+    systemPrompt: event.systemPrompt + '\n\n' + taskSystemPrompt,
+  }));
   installTextOnlyTurnPolicy(pi, runtimeModelRouting.prepare);
   const cacheRecovery = installCindyCacheRecovery(pi);
   const nativeProviderAdapters = await registerCindyNativeProviderAdapters(pi, cacheRecovery);
