@@ -139,7 +139,7 @@ describe('reapClaudeOrphansSync', () => {
   });
 
   it('matches all current Global Claude binary path marker shapes', async () => {
-    const pids = [702, 703, 704];
+    const pids = [701, 702, 703];
     const execFileSync = vi.fn((file: string) => {
       if (file === 'taskkill') return '';
       return [

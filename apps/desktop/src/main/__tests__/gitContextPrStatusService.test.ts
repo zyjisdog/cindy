@@ -1635,7 +1635,7 @@ describe('PR follow watch', () => {
     const pr2 = { ...Q, prNumber: 202 };
     const pr3 = { ...Q, prNumber: 203 };
     const urlFor = (n: number) => `https://github.com/${Q.owner}/${Q.repo}/pull/${n}`;
-    const schedules: EngineSchedule[] = [202, 203, 204].map((n) => ({
+    const schedules: EngineSchedule[] = [201, 202, 203].map((n) => ({
       id: `follow-${n}`,
       name: `Follow #${n}`,
       status: 'active',

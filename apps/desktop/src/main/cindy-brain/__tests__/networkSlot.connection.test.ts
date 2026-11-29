@@ -186,7 +186,7 @@ describe('networkSlot Connection identity', () => {
     expect(h.invalidate).toHaveBeenCalledWith(TOKEN_INPUT);
   });
 
-  it.each([302, 303, 304])(
+  it.each([301, 302, 303])(
     'does not replay an original POST after a %s redirect downgrades it to GET before a 401',
     async (redirectStatus) => {
       const h = makeSlot();
