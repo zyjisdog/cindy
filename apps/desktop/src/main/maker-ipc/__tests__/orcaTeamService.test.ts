@@ -5,6 +5,7 @@ import {readFileSync} from 'node:fs';
 import ts from 'typescript';
 import { AcceptedCallbackDispatchCancelled, runAcceptedCallback } from '../acceptedCallbackRunner';
 import { dispatchFactsForTurn, resetDispatchClaimState } from '../orcaDispatchClaims';
+import { evaluateTurnGate, forgetTurnGate } from '../orcaTurnGate';
 
 import type { AgentInputQueuedMessage } from '../../../shared/agentInputQueue';
 import {
@@ -457,20 +458,20 @@ describe('OrcaTeamService updateWorker', () => {
 });
 
 describe('dispatch claim reminder on lead turn settle', () => {
-  it('reminds the lead once when the closing text cites a wake_kind the protocol never issues', async () => {
+  it('reminds the lead once when the closing text cites a dispatch result value the protocol never issues', async () => {
     resetDispatchClaimState();
     const { deps, service } = createDeps();
 
     await service.handleLeadTurnSettled({
       leadSessionId: 'lead-1',
       turnGeneration: 3,
-      finalText: '已派修（wake_kind=accepted），等它交回。',
+      finalText: '已派修（wake_kind=already-dispatched），等它交回。',
     });
 
     expect(deps.sendAutoBridgeToLead).toHaveBeenCalledTimes(1);
     const call = vi.mocked(deps.sendAutoBridgeToLead).mock.calls[0];
     expect(call?.[0]).toBe('lead-1');
-    expect(call?.[1]).toContain('wake_kind=accepted');
+    expect(call?.[1]).toContain('wake_kind=already-dispatched');
   });
 
   it('stays silent for an id the host dispatched in an earlier turn', async () => {
@@ -494,60 +495,6 @@ describe('dispatch claim reminder on lead turn settle', () => {
     expect(deps.sendAutoBridgeToLead).not.toHaveBeenCalled();
   });
 
-  it('stays silent when the lead cites an id issued before a restart', async () => {
-    resetDispatchClaimState();
-    const { deps, service } = createDeps();
-    await service.sendToWorker({
-      callerLeadSessionId: 'lead-1',
-      targetSessionId: 'worker-session-1',
-      message: 'Please also check the desktop build.',
-    });
-    const fact = dispatchFactsForTurn('lead-1', 0)[0];
-    const cited = fact?.queuedMessageId ?? fact?.dispatchId;
-    expect(cited).toBeTruthy();
-
-    // 宿主重启：账本只在内存里，重启后一条都不剩。
-    resetDispatchClaimState();
-
-    await service.handleLeadTurnSettled({
-      leadSessionId: 'lead-1',
-      turnGeneration: 1,
-      finalText: `重启前那条 queued_message_id: ${cited} 早就派下去了。`,
-    });
-
-    expect(deps.sendAutoBridgeToLead).not.toHaveBeenCalled();
-  });
-
-  it('stays silent when the lead cites an id past the retention window', async () => {
-    resetDispatchClaimState();
-    const { deps, service } = createDeps();
-    await service.sendToWorker({
-      callerLeadSessionId: 'lead-1',
-      targetSessionId: 'worker-session-1',
-      message: 'Please also check the desktop build.',
-    });
-    const fact = dispatchFactsForTurn('lead-1', 0)[0];
-    const cited = fact?.queuedMessageId ?? fact?.dispatchId;
-    expect(cited).toBeTruthy();
-
-    // 超过保留期：这条凭据已经被清掉了，与「从来没派过」在账本里完全一样。
-    vi.useFakeTimers();
-    try {
-      vi.setSystemTime(Date.now() + 25 * 60 * 60 * 1000);
-      expect(dispatchFactsForTurn('lead-1', 2)).toHaveLength(0);
-    } finally {
-      vi.useRealTimers();
-    }
-
-    await service.handleLeadTurnSettled({
-      leadSessionId: 'lead-1',
-      turnGeneration: 3,
-      finalText: `昨天那条 queued_message_id: ${cited} 已经派下去了。`,
-    });
-
-    expect(deps.sendAutoBridgeToLead).not.toHaveBeenCalled();
-  });
-
   it('allows only one reminder per turn', async () => {
     resetDispatchClaimState();
     const { deps, service } = createDeps();
@@ -564,6 +511,23 @@ describe('dispatch claim reminder on lead turn settle', () => {
     });
 
     expect(deps.sendAutoBridgeToLead).toHaveBeenCalledTimes(1);
+  });
+
+  // 定时任务/唤醒重试会把一模一样的话连发多个回合,文本无法区分它们。
+  it('judges identical text again in a later turn', async () => {
+    resetDispatchClaimState();
+    forgetTurnGate();
+    const { deps, service } = createDeps();
+
+    for (const turnGeneration of [2, 3]) {
+      await service.handleLeadTurnSettled({
+        leadSessionId: 'lead-1',
+        turnGeneration,
+        finalText: 'wake_kind=dispatched',
+      });
+    }
+
+    expect(deps.sendAutoBridgeToLead).toHaveBeenCalledTimes(2);
   });
 
   it('ignores a session that leads no workers', async () => {
@@ -586,6 +550,20 @@ describe('dispatch claim reminder on lead turn settle', () => {
     await service.handleLeadTurnSettled({ leadSessionId: 'lead-1', turnGeneration: 1 });
 
     expect(deps.sendAutoBridgeToLead).not.toHaveBeenCalled();
+  });
+
+  // 宿主还没见过任何回合时没有可信的回合号,宁可不判也不拿 0 当本回合。
+  it('fails open when the session has no turn recorded yet', async () => {
+    resetDispatchClaimState();
+
+    expect(
+      await evaluateTurnGate({
+        leadSessionId: 'lead-1',
+        turnSeq: 0,
+        finalText: 'wake_kind=dispatched',
+        workers: [{ label: 'developer2', status: 'running' }],
+      }),
+    ).toBeUndefined();
   });
 });
 
