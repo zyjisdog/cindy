@@ -8807,12 +8807,13 @@ export function registerMakerIpc(maker: Maker, options: RegisterMakerIpcOptions)
             // An empty local Pi task may have a persisted session row before its
             // process starts. Keep inspected Prompt templates visible; send waits
             // for this task's get_commands catalog before allowing execution.
-            packageCommands = await listManagedPiPromptCommands(params.forceReload === true);
+            // 上游 #12975 后 core 签名 0 参（API 签名适配，#9199 语义不变）
+            packageCommands = await listManagedPiPromptCommands();
           }
         } else if (mayListPackageCommands) {
           // Before a task exists, only prompt templates are statically knowable.
           // Extension commands appear after that exact Pi runtime confirms them.
-          packageCommands = await listManagedPiPromptCommands(params.forceReload === true);
+          packageCommands = await listManagedPiPromptCommands();
         }
         const commands = mergePiPackageCommands(kind, builtins, packageCommands);
         return { success: true, commands, ...(runtimeStatus ? { runtimeStatus } : {}) };
