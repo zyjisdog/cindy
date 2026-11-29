@@ -2486,6 +2486,43 @@ describe('pi translator', () => {
       );
     });
 
+    it('folds usage from a subagent started inside a codemode script', () => {
+      // 脚本里的 cindy_subagent 不写成独立 timeline 条目,但它是真的子代理:
+      // 它的 usage 不并进 turn,父会话的 token/cost 就会漏账。
+      const ctx = createPiTranslateContext(noopLogger);
+      const { queue, events } = makeQueue();
+      translatePiEvent(ev({ type: 'agent_start' }), queue, ctx);
+
+      translatePiEvent(
+        ev({ type: 'tool_execution_start', toolCallId: 'cm-1', toolName: 'codemode', args: {} }),
+        queue,
+        ctx,
+      );
+      const before = events.filter((e) => e.type === 'tool_use').length;
+      translatePiEvent(
+        ev({
+          type: 'tool_execution_start',
+          toolCallId: 'cm-1#0',
+          toolName: 'cindy_subagent',
+          args: { action: 'run', task: 'x' },
+        }),
+        queue,
+        ctx,
+      );
+      expect(events.filter((e) => e.type === 'tool_use').length).toBe(before);
+
+      translatePiEvent(
+        progressEvent('cm-1#0', { input: 300, output: 40, cacheRead: 60, cacheWrite: 7, cost: 0.02 }),
+        queue,
+        ctx,
+      );
+      expect(ctx.turnInput).toBe(300);
+      expect(ctx.turnOutput).toBe(40);
+      expect(ctx.turnCacheRead).toBe(60);
+      expect(ctx.turnCacheWrite).toBe(7);
+      expect(ctx.costUsd).toBeCloseTo(0.02, 10);
+    });
+
     it('omits parent-only timing after delegated output joins the turn', () => {
       const ctx = createPiTranslateContext(noopLogger);
       const { queue, events } = makeQueue();

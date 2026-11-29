@@ -4889,8 +4889,8 @@ export default async function cindyBridge(piApi: any) {
   // directions — with only the "don't script" half, codemode never gets picked. Only injected
   // when codemode is actually active; guests and review sessions never reach this branch.
   const PI_TOOL_EFFICIENCY_GUIDELINES = [
-    'Put independent tool calls in the same message: Pi runs them in parallel and they cost one round trip. A call is independent when nothing in it needs another call\'s result; when you start exploring, batch every independent read, grep, ls or git query instead of taking one step at a time.',
-    'Use a codemode script when the raw output is large or needs filtering, counting or cross-checking before it reaches you, or when one operation runs over many files; return only the fields you need, never the raw output. Issue one or two small calls directly, and never wrap a single call that needs no processing in a script.',
+    'Put independent tool calls in the same message: Pi runs them in parallel and they cost one round trip.',
+    'A codemode script pays off when the calls are already known and their raw output needs filtering or cross-checking; return only the fields you need, never the raw output; when each result decides the next call, or for one or two small calls, issue the calls directly.',
   ];
   pi.on('before_agent_start', (event: any) => {
     if (guestToolGate && guestToolGate.blocks('codemode')) return;
@@ -5000,6 +5000,12 @@ export default async function cindyBridge(piApi: any) {
         changed = true;
         continue;
       }
+      // Responses 的调用是 input 里的顶层 function_call，不删它等于只删了结果。
+      if (message.type === 'function_call' && typeof message.call_id === 'string'
+        && rejectedIds.has(message.call_id)) {
+        changed = true;
+        continue;
+      }
       let next = message;
       if (Array.isArray(message.content)) {
         const kept = message.content.filter((block: any) => {
@@ -5022,7 +5028,10 @@ export default async function cindyBridge(piApi: any) {
           !(call && typeof call === 'object' && typeof call.id === 'string' && rejectedIds.has(call.id)));
         if (keptCalls.length !== message.tool_calls.length) {
           changed = true;
-          if (!keptCalls.length && !(Array.isArray(next.content) && next.content.length)) continue;
+          const hasContent = typeof next.content === 'string'
+            ? next.content.trim().length > 0
+            : Array.isArray(next.content) && next.content.length > 0;
+          if (!keptCalls.length && !hasContent) continue;
           next = { ...next, tool_calls: keptCalls };
         }
       }

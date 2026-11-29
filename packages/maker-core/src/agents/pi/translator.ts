@@ -1184,17 +1184,19 @@ function translatePiEventInternal(
       const toolUseId = String(event.toolCallId ?? '');
       const toolName = String(event.toolName ?? 'tool');
       const toolArgs = (event.args as Record<string, unknown>) ?? {};
-      if (toolUseId && ctx.runningCodemodeIds.size > 0 && !ctx.declaredToolCallIds.has(toolUseId)) {
-        ctx.nestedToolCallIds.add(toolUseId);
-        return;
-      }
+      const nestedCall = Boolean(toolUseId) && ctx.runningCodemodeIds.size > 0
+        && !ctx.declaredToolCallIds.has(toolUseId);
+      if (nestedCall) ctx.nestedToolCallIds.add(toolUseId);
+      // 脚本内的子代理跑在独立进程里，用量靠进度事件并回父 turn；只隐藏它自己的
+      // 工具记录，spawn 与用量必须照常登记。其它嵌套工具整条略过。
+      if (nestedCall && toolName !== PI_SUBAGENT_RUNTIME_TOOL_NAME) return;
       if (toolUseId) ctx.toolNamesByCallId.set(toolUseId, toolName);
       if (toolUseId && toolName === 'codemode') ctx.runningCodemodeIds.add(toolUseId);
       if (toolUseId && toolName === 'cindy_mcp_call_tool'
           && toolArgs.server === 'cindy_orca' && toolArgs.tool === 'send_to_worker') {
         ctx.pendingWorkerDispatches.add(toolUseId);
       }
-      queue.push({
+      if (!nestedCall) queue.push({
         type: 'tool_use',
         data: {
           toolUseId,
@@ -1248,13 +1250,12 @@ function translatePiEventInternal(
         ctx.subagentToolCalls.set(toolUseId, update);
         queue.push({ type: 'agent_task_update', data: update, source: 'pi' });
       }
-      pushStatus(queue, ctx, `Running ${toolName}…`, true);
+      if (!nestedCall) pushStatus(queue, ctx, `Running ${toolName}…`, true);
       return;
     }
 
     case 'tool_execution_update': {
       const updateToolUseId = String(event.toolCallId ?? '');
-      if (updateToolUseId && ctx.nestedToolCallIds.has(updateToolUseId)) return;
       // 子代理卡的实时状态:`subagent` 工具用 pi 原生的 onUpdate 流上报 tokens /
       // 工具调用数 / 耗时(卡片的 tool_use / tool_result 由 start / end 分支承载)。
       // 其它工具的流式中间结果照旧忽略 —— 载荷不带标记时 parse 返回 null。
@@ -1290,10 +1291,7 @@ function translatePiEventInternal(
 
     case 'tool_execution_end': {
       const toolUseId = String(event.toolCallId ?? '');
-      if (toolUseId && ctx.nestedToolCallIds.delete(toolUseId)) {
-        ctx.toolNamesByCallId.delete(toolUseId);
-        return;
-      }
+      const nestedCall = Boolean(toolUseId) && ctx.nestedToolCallIds.delete(toolUseId);
       if (toolUseId) ctx.runningCodemodeIds.delete(toolUseId);
       const isError = event.isError === true;
       const rawText = toolResultFullText(event.result);
@@ -1310,16 +1308,18 @@ function translatePiEventInternal(
       const fullText = isContextModeDoctorToolName(toolName) && ctx.rewriteToolResultText
         ? ctx.rewriteToolResultText(rawText)
         : rawText;
-      queue.push({
-        type: 'tool_result_full',
-        data: { toolUseId, fullText, isError, ...nativeToolMediaFields((event.result as { content?: unknown } | null)?.content) },
-        source: 'pi',
-      });
-      queue.push({
-        type: 'tool_result',
-        data: { summary: isError ? 'failed' : 'done', toolUseIds: [toolUseId] },
-        source: 'pi',
-      });
+      if (!nestedCall) {
+        queue.push({
+          type: 'tool_result_full',
+          data: { toolUseId, fullText, isError, ...nativeToolMediaFields((event.result as { content?: unknown } | null)?.content) },
+          source: 'pi',
+        });
+        queue.push({
+          type: 'tool_result',
+          data: { summary: isError ? 'failed' : 'done', toolUseIds: [toolUseId] },
+          source: 'pi',
+        });
+      }
       const subagentToolCall = ctx.subagentToolCalls.get(toolUseId);
       if (subagentToolCall) {
         ctx.subagentToolCalls.delete(toolUseId);

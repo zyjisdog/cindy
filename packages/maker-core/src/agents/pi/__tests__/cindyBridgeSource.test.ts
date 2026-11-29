@@ -1964,6 +1964,47 @@ describe('cindy-bridge extension source', () => {
     expect(filter(anthropic, new Set())).toBe(anthropic);
   });
 
+  it('also drops the top-level Responses function_call and keeps non-empty string content', () => {
+    const filter = loadRejectedToolCallFilter();
+    const rejected = new Set(['call_bad']);
+
+    // Responses：调用是 input 的顶层 function_call，不是 message.content 里的块。
+    // 只删 function_call_output 会把调用本身留给服务器，下一次请求仍然 400。
+    const responses = {
+      model: 'x',
+      input: [
+        { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'go' }] },
+        { type: 'function_call', call_id: 'call_bad', name: 'codemode', arguments: '{' },
+        { type: 'function_call_output', call_id: 'call_bad', output: 'Validation failed' },
+        { type: 'function_call', call_id: 'call_ok', name: 'bash', arguments: '{"command":"ls"}' },
+        { type: 'function_call_output', call_id: 'call_ok', output: 'a.txt' },
+      ],
+    };
+    const out = filter(responses, rejected);
+    expect(out.input.map((item: any) => item.call_id ?? item.role)).toEqual(['user', 'call_ok', 'call_ok']);
+    expect(JSON.stringify(out)).not.toContain('call_bad');
+    expect(JSON.stringify(responses)).toContain('call_bad');
+
+    // Chat：助手正文可以是字符串，剪掉坏调用时不能把这段正常文字一起删掉。
+    const chatWithText = {
+      messages: [
+        { role: 'assistant', content: '先说明一下现状。', tool_calls: [{ id: 'call_bad', type: 'function' }] },
+        { role: 'tool', tool_call_id: 'call_bad', content: 'invalid' },
+      ],
+    };
+    expect(filter(chatWithText, rejected).messages).toEqual([
+      { role: 'assistant', content: '先说明一下现状。', tool_calls: [] },
+    ]);
+
+    // 空白字符串不算正文：整条消息仍然该被删掉。
+    const chatWithBlank = {
+      messages: [
+        { role: 'assistant', content: '   ', tool_calls: [{ id: 'call_bad', type: 'function' }] },
+      ],
+    };
+    expect(filter(chatWithBlank, rejected).messages).toEqual([]);
+  });
+
   it('registers the native PowerShell overlay on Windows when Pi exports its factory', () => {
     expect(powerShellOverlayEnabled('win32', () => undefined)).toBe(true);
     expect(powerShellOverlayEnabled('win32', undefined)).toBe(false);
