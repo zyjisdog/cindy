@@ -956,7 +956,10 @@ function companionToolAgentKind(kind: EngineKind): AgentKind {
 function createDesktopBotCapabilityService() {
   return createBotCapabilityService({
     getMaker, getPluginRegistry, isBotToolsetAvailable,
-    prepareSharedSkills: () => desktopClaudeAuthAdapter.ensureSharedGlobalSkills(),
+    // Only the palette listing consumes the clean flag; the capability catalog just waits for the preparation.
+    prepareSharedSkills: async () => {
+      await desktopClaudeAuthAdapter.ensureSharedGlobalSkills();
+    },
     listMcpServers: (input) => listBotRuntimeMcpServers({
       ...input,
       agentKind: companionToolAgentKind(input.agentKind),
@@ -2495,7 +2498,9 @@ export function getMaker(): Maker {
 
     const buildBotRuntimeDeps = (skillLinksChanged = false): BotProfileRuntimeDeps => ({
       getUserName: () => getAuthState().user?.name,
-      prepareSharedSkills: () => desktopClaudeAuthAdapter.ensureSharedGlobalSkills(),
+      prepareSharedSkills: async () => {
+        await desktopClaudeAuthAdapter.ensureSharedGlobalSkills();
+      },
       listSkills: async ({ agentKind: engineKind, workingDir, remoteHostId }) => {
         if (!_maker) throw new Error('Maker is not ready while hydrating Bot runtime');
         const agentKind = companionToolAgentKind(engineKind);
