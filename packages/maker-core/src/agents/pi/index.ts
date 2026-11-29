@@ -9452,11 +9452,12 @@ export class PiAgent extends BaseAgent {
 
       async setThinkingEnabled(enabled: boolean): Promise<void> {
         if (reviewMode) return;
-        if (activeEffortSnapshot?.length === 0) {
-          // 防御：模型在本次启动快照里没有任何思考档位（目录声明不支持思考）时，思考开关
-          // 无法生效 —— Pi 会把 thinkingLevelMap 的 null 当作关闭 reasoning，而模型仍可能
-          // 推理，推理文本只能随 content 返回、被当成普通正文渲染。静默照发会让人以为
-          // 「已开启」；留一行 warn，让这类目录错报能在日志里定位，而不是只能翻库看消息构成。
+        if (enabled && activeEffortSnapshot?.length === 0) {
+          // 防御（只拦「开启」）：模型在本次启动快照里没有任何思考档位（目录声明不支持
+          // 思考）时，开启无法生效 —— Pi 会把 thinkingLevelMap 的 null 当作关闭
+          // reasoning，而模型仍可能推理，推理文本只能随 content 返回、被当成普通正文
+          // 渲染。静默照发会让人以为「已开启」；留一行 warn，让这类目录错报能在日志里
+          // 定位，而不是只能翻库看消息构成。
           deps.logger.warn('pi set_thinking_level ignored: model declares no thinking tiers', {
             model: opts.model,
             providerId: opts.providerId ?? null,
@@ -9464,6 +9465,10 @@ export class PiAgent extends BaseAgent {
           });
           return;
         }
+        // 显式「关闭」允许落在无档模型上：模型本来就跑不出思考，下发 off 无害；关键是
+        // 把「用户意图=关」记录进 thinkingExplicitlyOff —— 否则用户在非思考模型上关掉
+        // 开关、再切回思考模型时，切模收尾的恢复逻辑会把思考重新打开（显式关闭被
+        // 能力所致的临时关闭吞掉）。
 
         // 整个操作（读档位、RPC、标记与档位记忆更新）必须与 setModel 同队列串行：
         // 切模进行中用户关闭思考时，若这里不排队直接发，切模收尾仍会按更早的
