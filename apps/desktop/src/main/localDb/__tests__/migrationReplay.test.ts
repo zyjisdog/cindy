@@ -226,7 +226,7 @@ describeMigrationReplay('existing side-chat teams', () => {
 
       expect(readSchemaVersion(db)).toBe(157);
       expect(() => prepareMigrationRuntimeManifest(db.name, drizzleDir(), readSchemaVersion(db)))
-        .toThrow('applied migration runtime identity changed at seq 157 (0157_promote_orca_side_chat.sql)');
+        .toThrow('applied migration runtime identity changed at seq 157 (0158_promote_orca_side_chat.sql)');
       expect(readSchemaVersion(db)).toBe(157);
       expect(readFileSync(migrationRuntimeManifestPath(db.name), 'utf-8')).toBe(oldManifest);
       expect(columnNames(db, 'sessions')).toContain('side_chat_promoted');
