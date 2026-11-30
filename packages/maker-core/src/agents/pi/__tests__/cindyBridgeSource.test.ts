@@ -741,6 +741,37 @@ function loadRejectedToolCallFilter(): (
   )() as (payload: any, rejectedIds: Set<string>) => any;
 }
 
+// Load the generated bridge's real native hooks, including the Chat wire ID
+// shortening, so the test observes the payload handed to the provider hook.
+function loadRejectedRequestHooks(): Map<string, (event: any, ctx: any) => any> {
+  const source = CINDY_BRIDGE_EXTENSION_SOURCE;
+  const helperStart = source.indexOf('function boundedChatToolIds(');
+  const helperEnd = source.indexOf('async function nativeFastPayload(', helperStart);
+  const hookStart = source.lastIndexOf('const REJECTED_TOOL_CALL_LIMIT');
+  const hookEnd = source.indexOf('  const mcpGateway', hookStart);
+  if (helperStart < 0 || helperEnd <= helperStart || hookStart < 0 || hookEnd <= hookStart) {
+    throw new Error('rejected request hooks were not found in the generated bridge');
+  }
+  const hooks = new Map<string, (event: any, ctx: any) => any>();
+  const compiled = ts.transpileModule(
+    source.slice(helperStart, helperEnd) + '\n' + source.slice(hookStart, hookEnd),
+    { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } },
+  ).outputText;
+  runInNewContext(compiled, {
+    createHash,
+    pi: { on: (name: string, handler: (event: any, ctx: any) => any) => { hooks.set(name, handler); } },
+    process: { env: {} },
+    runtimeRequestModel: () => undefined,
+    astraResponsesPayload: () => undefined,
+    reserveLargeCompletionHeadroom: () => undefined,
+    nativeFastPayload: async () => undefined,
+    modelRequestControlActive: false,
+    runtimeModelControl: async () => ({ request: undefined }),
+    performance,
+  });
+  return hooks;
+}
+
 // #9705, unit: execute the generated settings snapshot and bash factory call.
 // Existing timeout/environment tests never supplied native shell settings.
 it.each([
@@ -2003,6 +2034,53 @@ describe('cindy-bridge extension source', () => {
       ],
     };
     expect(filter(chatWithBlank, rejected).messages).toEqual([]);
+  });
+
+  it('excludes a persisted native tool rejection from the first request after restart (pi#12150)', async () => {
+    // 测试价值：生产入口为生成的 cindy-bridge 的 tool_result / session_start /
+    // before_provider_request 原生 hook；可观察结果是发给 provider 的 payload 不再含
+    // 被 Pi 拒收的调用及其结果，正常工具调用保留。Bug 依据：拒收集合只存在扩展内存，
+    // 且长 ID 先被 Chat 线的哈希缩短后无法再按原 ID 过滤。现有覆盖只测纯过滤函数，
+    // 不覆盖重启后的原生历史重建与缩短顺序。最小失败输入：>64 字符的调用 ID、
+    // 带 Pi 校验错误的 toolResult 历史、compat.maxToolCallIdLength=64，重启后直接请求。
+    // tier: unit（进程内执行生成的 hook，不 spawn Pi）；实测：单文件 5.7s 墙钟 / vitest 3.8s。
+    const rejectionText = 'Validation failed for tool "codemode":\n  - bad';
+    const longId = 'call_' + 'x'.repeat(70);
+    const payload = () => ({
+      messages: [
+        { role: 'user', content: 'go' },
+        { role: 'assistant', content: null, tool_calls: [
+          { id: longId, type: 'function' },
+          { id: 'ok', type: 'function' },
+        ] },
+        { role: 'tool', tool_call_id: longId, content: rejectionText },
+        { role: 'tool', tool_call_id: 'ok', content: 'ordinary failure' },
+      ],
+    });
+    const expectedMessages = [
+      { role: 'user', content: 'go' },
+      { role: 'assistant', content: null, tool_calls: [{ id: 'ok', type: 'function' }] },
+      { role: 'tool', tool_call_id: 'ok', content: 'ordinary failure' },
+    ];
+    const model = { api: 'openai-completions', compat: { maxToolCallIdLength: 64 } };
+    const ctx = { model, ui: { notify: vi.fn() } };
+    const request = async (hooks: Map<string, (event: any, ctx: any) => any>) =>
+      hooks.get('before_provider_request')!({ payload: payload() }, ctx);
+
+    const live = loadRejectedRequestHooks();
+    await live.get('tool_result')!({ isError: true, toolCallId: longId,
+      content: [{ type: 'text', text: rejectionText }] }, {});
+    expect((await request(live)).messages).toEqual(expectedMessages);
+
+    // 新进程加载新扩展：只有原生历史里的拒收结果，没有上一轮的 tool_result 事件。
+    const restarted = loadRejectedRequestHooks();
+    restarted.get('session_start')!({}, { sessionManager: { getBranch: () => [
+      { type: 'message', message: { role: 'toolResult', toolCallId: longId, isError: true,
+        content: [{ type: 'text', text: rejectionText }] } },
+      { type: 'message', message: { role: 'toolResult', toolCallId: 'ok', isError: true,
+        content: [{ type: 'text', text: 'ordinary failure' }] } },
+    ] } });
+    expect((await request(restarted)).messages).toEqual(expectedMessages);
   });
 
   it('registers the native PowerShell overlay on Windows when Pi exports its factory', () => {

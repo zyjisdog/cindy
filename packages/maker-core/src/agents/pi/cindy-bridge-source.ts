@@ -4969,16 +4969,35 @@ export default async function cindyBridge(piApi: any) {
   const REJECTED_TOOL_CALL_LIMIT = 64;
   const REJECTED_TOOL_CALL_TEXT = 'Validation failed for tool "';
   const rejectedToolCallIds = new Set<string>();
+  const rejectedToolCallText = (content: any): string => (Array.isArray(content) ? content : [])
+    .filter((block: any) => block && block.type === 'text' && typeof block.text === 'string')
+    .map((block: any) => block.text)
+    .join('\n')
+    .trim();
+  const rememberRejectedToolCall = (id: unknown): void => {
+    if (typeof id !== 'string' || rejectedToolCallIds.size >= REJECTED_TOOL_CALL_LIMIT) return;
+    rejectedToolCallIds.add(id);
+  };
   pi.on('tool_result', async (evt: any) => {
-    if (!evt || evt.isError !== true || typeof evt.toolCallId !== 'string') return;
-    if (rejectedToolCallIds.size >= REJECTED_TOOL_CALL_LIMIT) return;
-    const blocks = Array.isArray(evt.content) ? evt.content : [];
-    const text = blocks
-      .filter((block: any) => block && block.type === 'text' && typeof block.text === 'string')
-      .map((block: any) => block.text)
-      .join('\n')
-      .trim();
-    if (text.startsWith(REJECTED_TOOL_CALL_TEXT)) rejectedToolCallIds.add(evt.toolCallId);
+    if (!evt || evt.isError !== true) return;
+    if (rejectedToolCallText(evt.content).startsWith(REJECTED_TOOL_CALL_TEXT)) {
+      rememberRejectedToolCall(evt.toolCallId);
+    }
+  });
+  // A restarted Pi process loads a fresh bridge: replay the rejection evidence
+  // persisted in the native branch so the first request after resume is clean too.
+  // getBranch is best-effort; a missing/older session manager must not break start.
+  pi.on('session_start', (_event: any, ctx: any) => {
+    let entries: any;
+    try { entries = ctx?.sessionManager?.getBranch?.(); } catch { return; }
+    if (!Array.isArray(entries)) return;
+    for (const entry of entries) {
+      const message = entry?.message;
+      if (entry?.type !== 'message' || message?.role !== 'toolResult' || message.isError !== true) continue;
+      if (rejectedToolCallText(message.content).startsWith(REJECTED_TOOL_CALL_TEXT)) {
+        rememberRejectedToolCall(message.toolCallId);
+      }
+    }
   });
 
   function dropRejectedToolCalls(payload: any, rejectedIds: Set<string>): any {
@@ -5052,6 +5071,9 @@ export default async function cindyBridge(piApi: any) {
         model: model.id, request: next });
       next = response.request ?? next;
     }
+    // Drop by native IDs before the wire-only hash: a long ID is no longer
+    // recognizable once boundedChatToolIds shortens it for Chat Completions.
+    next = dropRejectedToolCalls(next, rejectedToolCallIds);
     next = boundedChatToolIds(next, model);
     // A one-way native notification adds no host round trip. This is the payload
     // preparation hook, not proof that HTTP was sent or accepted upstream.
@@ -5069,7 +5091,7 @@ export default async function cindyBridge(piApi: any) {
         ), 'info');
       } catch { /* Diagnostics must never block a model request. */ }
     }
-    return dropRejectedToolCalls(next, rejectedToolCallIds);
+    return next;
   });
   const mcpGateway = new CindyMcpGateway();
   // bash 隔离 home 经 resolveBashPackageHome 解析(首次加载读删 + 防篡改 stash,

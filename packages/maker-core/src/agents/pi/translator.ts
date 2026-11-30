@@ -1187,15 +1187,16 @@ function translatePiEventInternal(
       const nestedCall = Boolean(toolUseId) && ctx.runningCodemodeIds.size > 0
         && !ctx.declaredToolCallIds.has(toolUseId);
       if (nestedCall) ctx.nestedToolCallIds.add(toolUseId);
+      // 脚本内派发的展示事件隐藏，但确认回执仍要让本轮知道 worker 已被唤醒。
+      if (toolUseId && toolName === 'cindy_mcp_call_tool'
+          && toolArgs.server === 'cindy_orca' && toolArgs.tool === 'send_to_worker') {
+        ctx.pendingWorkerDispatches.add(toolUseId);
+      }
       // 脚本内的子代理跑在独立进程里，用量靠进度事件并回父 turn；只隐藏它自己的
       // 工具记录，spawn 与用量必须照常登记。其它嵌套工具整条略过。
       if (nestedCall && toolName !== PI_SUBAGENT_RUNTIME_TOOL_NAME) return;
       if (toolUseId) ctx.toolNamesByCallId.set(toolUseId, toolName);
       if (toolUseId && toolName === 'codemode') ctx.runningCodemodeIds.add(toolUseId);
-      if (toolUseId && toolName === 'cindy_mcp_call_tool'
-          && toolArgs.server === 'cindy_orca' && toolArgs.tool === 'send_to_worker') {
-        ctx.pendingWorkerDispatches.add(toolUseId);
-      }
       if (!nestedCall) queue.push({
         type: 'tool_use',
         data: {

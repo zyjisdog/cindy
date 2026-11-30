@@ -141,6 +141,49 @@ describe('pi translator', () => {
     expect(events.filter(e => e.type === 'tool_result_full').map(e => (e.data as any).toolUseId)).toEqual(['cm-1']);
     disposePiTranslateContext(ctx);
   });
+  it('keeps a send_to_worker inside a codemode script accounted without showing its steps', () => {
+    // 测试价值：生产入口为 translatePiEvent；可观察结果是脚本内派发确认后空回复的
+    // done 不再带 silentStop，同时脚本内工具卡片仍不落进对话。Bug 依据：隐藏嵌套
+    // 展示事件的提前 return 跳过了 pendingWorkerDispatches 记账，Lead 误判无人唤醒
+    // 而继续等待。现有覆盖只测顶层派发与脚本内普通工具的隐藏，没测脚本内派发。
+    // 最小失败输入：codemode 声明调用内的 cindy_mcp_call_tool(send_to_worker) 返回
+    // {ok:true,wake_kind:'resumed'} 后无正文。tier: unit；实测：单文件 3.9s 墙钟 / vitest 2.0s。
+    const ctx = createPiTranslateContext(noopLogger);
+    const { queue, events } = makeQueue();
+    translatePiEvent(ev({ type: 'agent_start' }), queue, ctx);
+    translatePiEvent(ev({
+      type: 'message_end',
+      message: {
+        role: 'assistant',
+        content: [{ type: 'toolCall', id: 'cm-1', name: 'codemode', arguments: {} }],
+        usage: { input: 1, output: 1 },
+      },
+    }), queue, ctx);
+    translatePiEvent(ev({ type: 'tool_execution_start', toolCallId: 'cm-1', toolName: 'codemode', args: {} }), queue, ctx);
+    const dispatch = { toolCallId: 'dispatch-1', toolName: 'cindy_mcp_call_tool' };
+    translatePiEvent(ev({ type: 'tool_execution_start', ...dispatch, args: {
+      server: 'cindy_orca', tool: 'send_to_worker',
+      args: { target_session_id: 'worker', message: 'work' },
+    } }), queue, ctx);
+    translatePiEvent(ev({ type: 'tool_execution_end', ...dispatch, isError: false,
+      result: { content: [{ type: 'text', text: JSON.stringify({ ok: true, wake_kind: 'resumed' }) }] },
+    }), queue, ctx);
+    translatePiEvent(ev({ type: 'tool_execution_end', toolCallId: 'cm-1', result: 'script done', isError: false }), queue, ctx);
+    translatePiEvent(ev({
+      type: 'message_end',
+      message: { role: 'assistant', stopReason: 'stop', content: [], usage: { input: 1, output: 0 } },
+    }), queue, ctx);
+    translatePiEvent(ev({ type: 'agent_settled' }), queue, ctx);
+    const done = events.find((event) => event.type === 'done')!;
+    expect(done.data).toMatchObject({ status: 'completed', result: '' });
+    expect((done.data as { silentStop?: boolean }).silentStop).toBeUndefined();
+    expect(events.filter((event) => event.type === 'tool_use').map((event) => (event.data as { toolUseId?: string }).toolUseId))
+      .toEqual(['cm-1']);
+    expect(events.filter((event) => event.type === 'tool_result_full').map((event) => (event.data as { toolUseId?: string }).toolUseId))
+      .toEqual(['cm-1']);
+    disposePiTranslateContext(ctx);
+  });
+
   it('marks only the Cindy subagent tool as a durable lifecycle', () => {
     const ctx = createPiTranslateContext(noopLogger);
     const { queue, events } = makeQueue();
