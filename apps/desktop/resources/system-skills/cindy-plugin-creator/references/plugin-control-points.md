@@ -321,16 +321,52 @@ Claude 的结果替换必须符合该工具的原生输出结构。Bash 使用�
 MCP 输出按原生语义透传；Cindy 不把字符串自动转成 Bash 结果，也不校正工具的输出 schema。
 参见 [Claude PostToolUse 原生结果契约](https://code.claude.com/docs/en/hooks#posttooluse-decision-control)。
 
-不支持的动作按任务所选 `onFailure: allow / block` 处理。单次事件／裁决 JSON 最多 1 MiB，
+不支持的动作按任务所选 `onFailure: allow / block` 处理。Codex 没有下发工具结果的通道（内建 shell 在自身进程内执行），
+返回 `result` 的裁决会被直接拒绝，不会静默吞掉；需要改写结果的插件应在 Codex 任务上声明
+`onFailure: "skip-optimization"`，让原结果照常返回。单次事件／裁决 JSON 最多 1 MiB，
 原生传输帧上限仍适用，不发送截断后冒充完整的数据。每工具等待独立，不消费轮前 5 秒预算。
 静默超时或既有熔断后沿用引擎默认行为，不制造拒绝；正常送达的插件失败／不支持动作按任务策略处理。
-超时不会取消已经执行的工具。大结果在序列化前检查预算；不发送截断后冒充完整的数据。
+超时不会取消已经执行的工具。
+
+#### 大结果：预览 + 分页读回
+
+超过 1 MiB 的**工具结果**不会让钩子失败，也不会被截断后当作完整数据交给你：
+
+- `msg.data.result.content` 是预览：正文（各文本块按序拼接）保留前 4 000 字符，作为**一个**
+  文本块；文本块边界不保留。其余非文本块、`isError` 与 `details` 原样，块数组仍是数组。
+- 同一份数据额外带 `retained: { token, chars }`。`chars` 是保留正文的字符数（不是整个载荷的
+  JSON 长度），`token` 是读回原文的句柄。没有 `retained` 时你拿到的就是完整结果。
+
+```js
+// token 来自 did-tool-result 的 msg.data.retained
+let offset = 0;
+const parts = [];
+for (;;) {
+  const page = await cindy.host.call('lifecycle', 'original', { token: msg.data.retained.token, offset, limit: 20000 });
+  if (page.isError) break;                       // 权限或参数问题，见下面的错误码
+  const body = JSON.parse(page.content[0].text);  // { ok, text, nextOffset, chars }
+  parts.push(body.text);
+  if (body.nextOffset === null) break;
+  offset = body.nextOffset;
+}
+```
+
+- 每页最多 20 000 字符，`limit` 只能更小；`nextOffset` 读尽为 `null`。
+- 越界、已被淘汰或不存在的句柄返回空串 + `nextOffset: null`，不是错误，不要再重试。
+  `chars` 是宿主实际保存的长度（句柄不存在或已淘汰时为 0），可能小于 `retained.chars`
+  （单条过大时只保留前缀）。
+- 只有声明 `subscribe.hooks: ['did-tool-result']`、启用且安装批准有效的插件可读：畸形 token 或
+  其它操作是 `INVALID_PARAMS`，未声明钩子或批准失效是 `PERMISSION_DENIED`。
+- 原文由 Pi 侧桥接写入本机 agent home 的 `tool-retention/<token>.txt`（UTF-16LE）：最多 256 条，
+  FIFO 淘汰时连同文件删除，崩溃残留一天后清理；不上传、不进日志，任务关闭即删除，宿主重启后
+  句柄失效。
+- 预算按**实际发出的帧**（即预览）计，不按原文：60 M 字符的结果只要预览装得下就照常交给插件；
+  只有预览自己超出帧上限时才按错误处理。调用节点的巨型参数照旧失败，收存只针对结果。
 
 Codex 原生具备 PreToolUse／PostToolUse，且 `hooks/list` 可读取原生信任信息；但本通道不复制其内部
 指纹算法、合成配置路径，也不建立额外线程来生成信任。因此不自动装配 Codex 插件工具钩子；
 不会改用户 config、信任记录或启用全局 trust bypass，不能把原生能力表等同于本通道已支持。
-Review 的 hooks 禁用与共享访客隔离保留。Pi 仅在既有 cindy-bridge 上接线，不装配插件包内的 Pi 原生扩展，
-用户自行安装的原生扩展保持原顺序与能力。
+Review 的 hooks 禁用与共享访客隔离保留。Pi 在既有 cindy-bridge 上接线；原生扩展与用户自行安装的扩展保持原顺序与能力。
 原生实例启动时只为当时选中的点安装钩子；未选中的点不注册、不序列化、不发 IPC。
 已装的点每次触发都实时读取当前选择与账号；在途选择或账号变化时，旧答复按原生默认处理，不额外拒绝。
 各插件答复的安装校验沿用主干 apply 前后检查，不另做整段处理结束后的贡献者终检。

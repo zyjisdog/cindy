@@ -3,7 +3,7 @@ import { completedPiResponsesMessage } from './responses-completion.js';
 import { PI_NATIVE_PROVIDER_ADAPTER_SOURCE } from './native-provider-adapter-source.js';
 import { PI_NATIVE_TOOL_CATALOG_SOURCE } from './native-tool-catalog-source.js';
 import { MAX_JSONL_BUFFER_CHARS } from './rpc-limits.js';
-import { assertToolLifecycleBudget } from '../shared/tool-lifecycle.js';
+import { lifecyclePayloadForPlugin, retainedToolResultText, shrinkLongestString, TOOL_LIFECYCLE_PAYLOAD_LIMIT } from '../shared/tool-lifecycle.js';
 import { PERMISSION_CONFIRMATION_TIMEOUT_GUIDANCE } from '../shared/auto-review-decision.js';
 /**
  * cindy-bridge —— 写进 pi agentHome/extensions/ 的扩展源码(字符串常量)。
@@ -5454,13 +5454,64 @@ export default async function cindyBridge(piApi: any) {
 
   // Native plugin hooks run before Cindy permissions, so transformed parameters
   // enter the same permission/capture path. With no selected plugin no RPC runs.
+  // 大结果不再在序列化前抛错(见插件规则「工具结果大载荷」)。超预算时同一帧只带两
+  // 样:预览(插件看到的结果)与 retained(原文句柄)。原文由本进程写在会话目录旁的
+  // tool-retention/<token>.txt(utf16le,字节偏移 = 字符偏移 × 2),宿主按页读回 ——
+  // 帧大小与原文大小无关,60 MB 的结果也能折。
   const toolLifecyclePoints = (process.env.CINDY_PI_TOOL_LIFECYCLE ?? '').split(',');
-  const assertToolHookBudget = ${assertToolLifecycleBudget.toString()};
+  const lifecyclePayload = ${lifecyclePayloadForPlugin.toString()};
+  const retainedToolResultText = ${retainedToolResultText.toString()};
+  const shrinkLongestString = ${shrinkLongestString.toString()};
+  // lifecyclePayloadForPlugin calls sha256Hex by name (its default digest), so the injected
+  // helper must carry that exact name; lifecycleDigest is the same function under the name
+  // the rest of this extension uses. (No backticks here: this runs inside a template literal.)
+  const sha256Hex = (text: string) => createHash('sha256').update(text).digest('hex');
+  const lifecycleDigest = sha256Hex;
+  const lifecycleSessionId = process.env.CINDY_PI_SESSION_ID ?? '';
+  const retainedDir = process.env.PI_CODING_AGENT_DIR
+    ? path.join(process.env.PI_CODING_AGENT_DIR, 'tool-retention') : '';
+  let retainedPruned = false;
+  const retainOriginal = (token: string, text: string): string | undefined => {
+    if (!retainedDir) return undefined;
+    try {
+      mkdirSync(retainedDir, { recursive: true });
+      if (!retainedPruned) {
+        // 崩溃残留:只清一天前的,按修改时间而不是文件名。
+        retainedPruned = true;
+        const cutoff = Date.now() - 86_400_000;
+        for (const name of readdirSync(retainedDir)) {
+          const full = path.join(retainedDir, name);
+          try { if (statSync(full).mtimeMs < cutoff) rmSync(full, { force: true }); } catch { /* 单个文件失败不影响收存 */ }
+        }
+      }
+      const file = path.join(retainedDir, token + '.txt');
+      // 0600:原文可能含密钥类内容,同机其他账户不得读。
+      writeFileSync(file, Buffer.from(text, 'utf16le'), { mode: 0o600 });
+      return file;
+    } catch {
+      // 写不进去就当没留存:插件仍拿到预览,读回时宿主会说原文没留住。
+      return undefined;
+    }
+  };
   const pluginToolLifecycle = async (event: any, ctx: any, phase: 'call' | 'result') => {
     const data = { phase, toolName: event.toolName, toolCallId: event.toolCallId,
       input: event.input ?? {}, ...(phase === 'result' ? { result: { content: event.content, details: event.details, isError: event.isError }, isError: event.isError } : {}) };
-    assertToolHookBudget(data);
-    const serialized = JSON.stringify(data);
+    const transfer = lifecyclePayload(data, ${TOOL_LIFECYCLE_PAYLOAD_LIMIT}, lifecycleSessionId, lifecycleDigest, ${MAX_JSONL_BUFFER_CHARS / 2},
+      phase === 'result' ? randomUUID() : '');
+    // 只有结果化可以超出 1 MiB 预算:原文的收存与分页读回都只针对结果。调用参数
+    // 超预算仍当错误处置,与之前一致,也不把巨型帧发出去。
+    if (phase !== 'result' && transfer.retained) throw new Error('Tool hook exceeds the transport budget');
+    // 结果阶段的帧发 helper 算好的预览:结果只有 "ok" 而参数超预算、或只有 details 超预算时,
+    // helper 会给合规的 data 却不给 retained。此时发原始 data 会让宿主按预算拒掉整个钩子
+    // (默认 block 直接停任务),预览本该照常放行。原文是否收存是另一回事。
+    // 调用阶段必须发原始参数:插件返回的 input 会覆盖它,截短过的参数让真实写入只落开头。
+    // 超预算的调用仍按错误处置(见上),不静默截短。
+    let wire: any = phase === 'result' ? transfer.data : data;
+    if (phase === 'result' && transfer.retained) {
+      const file = retainOriginal(transfer.retained.token, transfer.keptText ?? '');
+      wire = { ...(transfer.data as any), retained: file ? { ...transfer.retained, file } : transfer.retained };
+    }
+    const serialized = JSON.stringify(wire);
     const frameBudget = ${MAX_JSONL_BUFFER_CHARS - 4096};
     if (serialized.length > frameBudget / 2 && JSON.stringify(serialized).length > frameBudget) throw new Error('Tool hook exceeds the transport frame budget');
     const raw = await ctx.ui.input('cindy:tool-lifecycle', serialized, { timeout: 2_000 });

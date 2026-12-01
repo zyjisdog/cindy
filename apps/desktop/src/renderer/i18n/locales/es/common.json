@@ -20170,6 +20170,7 @@
         "onFailure": {
           "allow": "Ejecutar como siempre",
           "skip": "Omitir esta ejecución",
+          "skip-optimization": "Mantener el resultado original",
           "block": "Detener y marcar como fallida"
         }
       },
