@@ -12546,7 +12546,12 @@
       "followsDefault": "デフォルトモデルを使用",
       "ownModel": "個別のモデル",
       "managedInSettings": "バディのモデルは「プロバイダー → スマートルーティング」でまとめて設定します。",
-      "openSettings": "設定を開く"
+      "openSettings": "設定を開く",
+      "contextWindow": {
+        "title": "コンテキスト上限",
+        "followDefault": "モデル既定に従う",
+        "hint": "この仲間のタスクは既定でこのコンテキストウィンドウを使います。タスクごとに個別に調整できます。"
+      }
     },
     "modelChain": {
       "routeLabel": "モデル候補 {{index}}"
@@ -24832,7 +24837,11 @@
       "devicePageHint": "そのコンピューターで使えるモデルとスマートルーティングから選び、そのコンピューターに保存します。",
       "deviceDefaultReadOnly": "そのコンピューターを更新すると、ここでデフォルトモデルを変更できます。",
       "deviceUnavailable": "今はそのコンピューターのバディ設定を読み取れません。オンラインか確認してから開き直してください。",
-      "deviceLoading": "そのコンピューターの設定を読み取っています…"
+      "deviceLoading": "そのコンピューターの設定を読み取っています…",
+      "contextWindow": {
+        "title": "コンテキスト上限",
+        "description": "このバディの既定のコンテキストウィンドウです。すべての会話が引き継ぎ、個別のタスクでは別途変更できます。"
+      }
     },
     "turnSwitch": {
       "preflightUnavailable": "現在のソースが利用不可または上限のため、送信前に自動で切り替えました",
