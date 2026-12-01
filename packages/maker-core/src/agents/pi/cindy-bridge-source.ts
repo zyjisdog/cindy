@@ -4889,8 +4889,27 @@ export default async function cindyBridge(piApi: any) {
     });
   }
   const runtimeModelRouting = installRuntimeModelControl(pi);
-  installTextOnlyTurnPolicy(pi, runtimeModelRouting.prepare);
   const runtimeRequestModel = runtimeModelRouting.requestModel;
+  // Tool-efficiency policy: the split has to be stated where the model will read it, in both
+  // directions — with only the "don't script" half, codemode never gets picked. Only injected
+  // when codemode is actually active; guests and review sessions never reach this branch.
+  const PI_TOOL_EFFICIENCY_GUIDELINES = [
+    'Put independent tool calls in the same message: Pi runs them in parallel and they cost one round trip.',
+    'A codemode script pays off when the calls are already known and their raw output needs filtering or cross-checking; return only the fields you need, never the raw output; when each result decides the next call, or for one or two small calls, issue the calls directly.',
+  ];
+  pi.on('before_agent_start', (event: any) => {
+    if (guestToolGate && guestToolGate.blocks('codemode')) return;
+    if (typeof pi.getActiveTools !== 'function') return;
+    const active: string[] = pi.getActiveTools() || [];
+    if (!active.includes('codemode')) return;
+    const options = event && event.systemPromptOptions;
+    if (!options || !Array.isArray(options.promptGuidelines)) return;
+    // Idempotent: before_agent_start can fire more than once for a session, and a duplicated
+    // guideline would grow the cached prefix on every turn.
+    if (options.promptGuidelines.includes(PI_TOOL_EFFICIENCY_GUIDELINES[0])) return;
+    options.promptGuidelines.push(...PI_TOOL_EFFICIENCY_GUIDELINES);
+  });
+  installTextOnlyTurnPolicy(pi, runtimeModelRouting.prepare);
   const cacheRecovery = installCindyCacheRecovery(pi);
   const nativeProviderAdapters = await registerCindyNativeProviderAdapters(pi, cacheRecovery);
   // Pi action APIs are unavailable while loading extensions. Reuse the launch
@@ -4948,6 +4967,103 @@ export default async function cindyBridge(piApi: any) {
     },
   });
   if (!currentPermissionState().reviewOnly) registerCindyQuestionTool(pi);
+
+  // pi#12150：Pi 本地校验失败后仍把畸形调用留在历史里，下一次请求按原生 tool-use
+  // 块重放，provider 回 400 且之后每次请求都失败（会话被锁死）。只丢弃 Pi 亲口
+  // 拒绝过的那几个 id，正常历史不动；不重写会话文件，改的是出站 payload。
+  const REJECTED_TOOL_CALL_LIMIT = 64;
+  const REJECTED_TOOL_CALL_TEXT = 'Validation failed for tool "';
+  const rejectedToolCallIds = new Set<string>();
+  const rejectedToolCallText = (content: any): string => (Array.isArray(content) ? content : [])
+    .filter((block: any) => block && block.type === 'text' && typeof block.text === 'string')
+    .map((block: any) => block.text)
+    .join('\n')
+    .trim();
+  const rememberRejectedToolCall = (id: unknown): void => {
+    if (typeof id !== 'string' || rejectedToolCallIds.size >= REJECTED_TOOL_CALL_LIMIT) return;
+    rejectedToolCallIds.add(id);
+  };
+  pi.on('tool_result', async (evt: any) => {
+    if (!evt || evt.isError !== true) return;
+    if (rejectedToolCallText(evt.content).startsWith(REJECTED_TOOL_CALL_TEXT)) {
+      rememberRejectedToolCall(evt.toolCallId);
+    }
+  });
+  // A restarted Pi process loads a fresh bridge: replay the rejection evidence
+  // persisted in the native branch so the first request after resume is clean too.
+  // getBranch is best-effort; a missing/older session manager must not break start.
+  pi.on('session_start', (_event: any, ctx: any) => {
+    let entries: any;
+    try { entries = ctx?.sessionManager?.getBranch?.(); } catch { return; }
+    if (!Array.isArray(entries)) return;
+    for (const entry of entries) {
+      const message = entry?.message;
+      if (entry?.type !== 'message' || message?.role !== 'toolResult' || message.isError !== true) continue;
+      if (rejectedToolCallText(message.content).startsWith(REJECTED_TOOL_CALL_TEXT)) {
+        rememberRejectedToolCall(message.toolCallId);
+      }
+    }
+  });
+
+  function dropRejectedToolCalls(payload: any, rejectedIds: Set<string>): any {
+    if (!rejectedIds || !rejectedIds.size || !payload || typeof payload !== 'object') return payload;
+    const key = Array.isArray(payload.messages) ? 'messages'
+      : Array.isArray(payload.input) ? 'input' : null;
+    if (!key) return payload;
+    let changed = false;
+    const messages: any[] = [];
+    for (const message of payload[key]) {
+      if (!message || typeof message !== 'object') { messages.push(message); continue; }
+      // 配对的调用被删后，孤立的工具结果同样会让 provider 拒绝。
+      if (typeof message.tool_call_id === 'string' && rejectedIds.has(message.tool_call_id)) {
+        changed = true;
+        continue;
+      }
+      if (message.type === 'function_call_output' && typeof message.call_id === 'string'
+        && rejectedIds.has(message.call_id)) {
+        changed = true;
+        continue;
+      }
+      // Responses 的调用是 input 里的顶层 function_call，不删它等于只删了结果。
+      if (message.type === 'function_call' && typeof message.call_id === 'string'
+        && rejectedIds.has(message.call_id)) {
+        changed = true;
+        continue;
+      }
+      let next = message;
+      if (Array.isArray(message.content)) {
+        const kept = message.content.filter((block: any) => {
+          const id = block && typeof block === 'object'
+            ? (block.type === 'tool_use' || block.type === 'function_call'
+              ? block.id ?? block.call_id
+              : block.type === 'tool_result' ? block.tool_use_id : undefined)
+            : undefined;
+          const drop = typeof id === 'string' && rejectedIds.has(id);
+          if (drop) changed = true;
+          return !drop;
+        });
+        if (kept.length !== message.content.length) {
+          if (!kept.length) continue;
+          next = { ...message, content: kept };
+        }
+      }
+      if (Array.isArray(message.tool_calls)) {
+        const keptCalls = message.tool_calls.filter((call: any) =>
+          !(call && typeof call === 'object' && typeof call.id === 'string' && rejectedIds.has(call.id)));
+        if (keptCalls.length !== message.tool_calls.length) {
+          changed = true;
+          const hasContent = typeof next.content === 'string'
+            ? next.content.trim().length > 0
+            : Array.isArray(next.content) && next.content.length > 0;
+          if (!keptCalls.length && !hasContent) continue;
+          next = { ...next, tool_calls: keptCalls };
+        }
+      }
+      messages.push(next);
+    }
+    return changed ? { ...payload, [key]: messages } : payload;
+  }
+
   pi.on('before_provider_request', async (event, ctx) => {
     const preparationStarted = performance.now();
     const runtimeRequest = runtimeRequestModel();
@@ -4960,6 +5076,9 @@ export default async function cindyBridge(piApi: any) {
         model: model.id, request: next });
       next = response.request ?? next;
     }
+    // Drop by native IDs before the wire-only hash: a long ID is no longer
+    // recognizable once boundedChatToolIds shortens it for Chat Completions.
+    next = dropRejectedToolCalls(next, rejectedToolCallIds);
     next = boundedChatToolIds(next, model);
     // A one-way native notification adds no host round trip. This is the payload
     // preparation hook, not proof that HTTP was sent or accepted upstream.
