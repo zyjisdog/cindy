@@ -4250,7 +4250,8 @@ describe.skipIf(!piAvailable)('PiAgent integration (real pi binary + fake gatewa
     },
   );
 
-  it.skipIf(!canSymlink)(
+  // These assertions exercise POSIX shell redirect semantics; Windows bash may be WSL/cmd.
+  it.skipIf(process.platform === 'win32' || !canSymlink)(
     'auto mode escalates bash input redirects reached through a dotenv symlink',
     { timeout: 60_000 },
     async () => {
@@ -4568,7 +4569,7 @@ describe.skipIf(!piAvailable)('PiAgent integration (real pi binary + fake gatewa
     },
   );
 
-  it.skipIf(!canSymlink)(
+  it.skipIf(process.platform === 'win32' || !canSymlink)(
     'ordinary bash input redirect symlinks keep their existing permission behavior',
     { timeout: 60_000 },
     async () => {
