@@ -676,6 +676,7 @@ function createDeps(overrides: Partial<OrcaTeamServiceDeps> = {}) {
     hasSendToSessionLock: vi.fn(() => false),
     getWorkerQueueHeld: vi.fn(() => false),
     holdQueuedMessage: vi.fn(),
+    releaseQueueHold: vi.fn(),
     withSessionSendLock: async (_id, operation) => operation(),
     archiveWorkerSession: vi.fn(async (sessionId) => {
       calls.push(`archiveWorkerSession:${sessionId}`);
