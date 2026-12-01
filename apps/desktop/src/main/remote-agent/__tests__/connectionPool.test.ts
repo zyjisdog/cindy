@@ -440,7 +440,8 @@ function fakeAgent(input: HostedStartInput): AgentSessionHandle {
           scenario.releaseHold = resolve;
         });
       } else if (text === 'bg') {
-        say(await tool('Bash', { command: 'while [ ! -e bg.go ]; do sleep 0.01; done; echo bg-finished', run_in_background: true }));
+        const command = `${JSON.stringify(process.execPath)} -e "const fs=require('node:fs');const t=setInterval(()=>{if(fs.existsSync('bg.go')){clearInterval(t);console.log('bg-finished')}},10)"`;
+        say(await tool('Bash', { command, run_in_background: true }));
       } else if (text.startsWith('read ')) {
         say(await tool('BashOutput', { bash_id: text.slice(5) }));
       } else if (text === 'cat') {
