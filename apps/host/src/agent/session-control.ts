@@ -84,6 +84,8 @@ export function createHostSessionControl(ports: {
       const plugin = getPluginHostToolCaller();
       return plugin ? { source: { pluginId: plugin.caller.pluginId }, assertCurrent: plugin.assertCurrent } : undefined;
     },
+    holdQueuedMessage: (sessionId, clientId) => coordinator().hold(sessionId, clientId),
+    releaseQueueHold: sessionId => coordinator().releaseHold(sessionId),
     runSessionAction: async params => {
       if (params.action === 'compact') {
         const result = await ports.input.compactControl(params.targetSessionId, params.instructions,
@@ -309,6 +311,10 @@ export function createHostSessionControl(ports: {
       write(params.targetSessionId, check => service.steerQueuedMessage({ ...params, beforeMutation: before(check, params.beforeMutation) }), true),
     moveQueuedMessage: (params: Parameters<typeof service.moveQueuedMessage>[0]) =>
       write(params.targetSessionId, check => service.moveQueuedMessage({ ...params, beforeMutation: before(check, params.beforeMutation) }), true),
+    holdQueuedMessage: (params: Parameters<typeof service.holdQueuedMessage>[0]) =>
+      write(params.targetSessionId, check => service.holdQueuedMessage({ ...params, beforeMutation: before(check, params.beforeMutation) }), true),
+    releaseQueueHold: (params: Parameters<typeof service.releaseQueueHold>[0]) =>
+      write(params.targetSessionId, check => service.releaseQueueHold({ ...params, beforeMutation: before(check, params.beforeMutation) }), true),
     isSelfDeviceId: ports.isSelfDeviceId,
   };
   return { ...controlled, readLocalActivity: activity };
