@@ -1,8 +1,8 @@
 {
   "version": "6",
   "dialect": "sqlite",
-  "id": "343d673c-0459-40bd-85cc-d1ba9687b434",
-  "prevId": "8abc7fde-7114-45f2-9900-fc3f9eece661",
+  "id": "8abc7fde-7114-45f2-9900-fc3f9eece661",
+  "prevId": "71866ea6-68eb-4e46-b7ea-628920b387f6",
   "tables": {
     "account_usage_snapshots": {
       "name": "account_usage_snapshots",
@@ -5138,13 +5138,6 @@
         },
         "model_agent_device_id": {
           "name": "model_agent_device_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false,
-          "autoincrement": false
-        },
-        "inherited_project_dir": {
-          "name": "inherited_project_dir",
           "type": "text",
           "primaryKey": false,
           "notNull": false,
