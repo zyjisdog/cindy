@@ -7105,6 +7105,7 @@ describe('AgentInputCoordinator send transaction', () => {
 
   it('discards a scheduled prompt after preparation fails and lets the next message run', async () => {
     const h = createHarness();
+    mocks.createMessage.mockClear();
     const sid = 'scheduler-preparation-failed';
     const error = new Error('target window cannot be prepared');
     const onPreparationFailed = vi.fn();
