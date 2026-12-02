@@ -59,6 +59,8 @@ const productionIdentityDeps = {
   getPluginSessionCleanupKey: (): string | undefined => undefined,
   getPluginSessionInstallationKey: (): string | undefined => undefined,
   pluginPageActivityCleaner: null as ((pluginId: string, sourceKey: string) => Promise<void>) | null,
+  // Broadcast refreshes the default-on snapshot the request path reads.
+  setRuntimePluginDefaultsFrom: (): void => {},
 };
 
 /**
