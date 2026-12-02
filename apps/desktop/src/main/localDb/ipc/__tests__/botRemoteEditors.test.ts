@@ -359,8 +359,8 @@ it('lists and switches only the automations of the teammate project', async () =
   };
   const list = await f.resource('settings:bot-a/automations');
   expect(f.entries(list, 'automations')).toEqual([
-    expect.objectContaining({ id: 'paused', subtitle: '每天 09:00 · 已暂停' }),
     expect.objectContaining({ id: 'own', subtitle: '每天 09:00' }),
+    expect.objectContaining({ id: 'paused', subtitle: '每天 09:00 · 已暂停' }),
   ]);
   await expect(f.resource('settings:bot-a/automations/other')).rejects.toThrow();
   await f.send(await f.resource('settings:bot-a/automations/own'), { active: false });
