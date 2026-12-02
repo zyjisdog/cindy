@@ -5,6 +5,7 @@ import {readFileSync} from 'node:fs';
 import ts from 'typescript';
 import { AcceptedCallbackDispatchCancelled, runAcceptedCallback } from '../acceptedCallbackRunner';
 import { dispatchFactsForTurn, resetDispatchClaimState } from '../orcaDispatchClaims';
+import { evaluateTurnGate, forgetTurnGate } from '../orcaTurnGate';
 
 import type { AgentInputQueuedMessage } from '../../../shared/agentInputQueue';
 import type { OrcaStructuredWorkerReport } from '@cindy/orca-workflow';
@@ -458,37 +459,21 @@ describe('OrcaTeamService updateWorker', () => {
 });
 
 describe('dispatch claim reminder on lead turn settle', () => {
-  it('reminds the lead once when the closing text cites a wake_kind the protocol never issues', async () => {
+  it('reminds the lead once when the closing text cites a dispatch result value the protocol never issues', async () => {
     resetDispatchClaimState();
     const { deps, service } = createDeps();
 
     await service.handleLeadTurnSettled({
       leadSessionId: 'lead-1',
       turnGeneration: 3,
-      finalText: '已派修（wake_kind=dispatched），等它交回。',
+      finalText: '已派修（wake_kind=already-dispatched），等它交回。',
     });
 
     expect(deps.sendAutoBridgeToLead).toHaveBeenCalledTimes(1);
     const call = vi.mocked(deps.sendAutoBridgeToLead).mock.calls[0];
     expect(call?.[0]).toBe('lead-1');
-    expect(call?.[1]).toContain('wake_kind=dispatched');
+    expect(call?.[1]).toContain('wake_kind=already-dispatched');
   });
-
-  it.each(['provisioning', 'accepted'])(
-    'stays silent when the lead cites a real send_to_session wake_kind: %s',
-    async (token) => {
-      resetDispatchClaimState();
-      const { deps, service } = createDeps();
-
-      await service.handleLeadTurnSettled({
-        leadSessionId: 'lead-1',
-        turnGeneration: 3,
-        finalText: `已派修（wake_kind=${token}），等它交回。`,
-      });
-
-      expect(deps.sendAutoBridgeToLead).not.toHaveBeenCalled();
-    },
-  );
 
   it('stays silent for an id the host dispatched in an earlier turn', async () => {
     resetDispatchClaimState();
@@ -506,60 +491,6 @@ describe('dispatch claim reminder on lead turn settle', () => {
       leadSessionId: 'lead-1',
       turnGeneration: 5,
       finalText: `上一条 queued_message_id: ${cited} 已被消费。`,
-    });
-
-    expect(deps.sendAutoBridgeToLead).not.toHaveBeenCalled();
-  });
-
-  it('stays silent when the lead cites an id issued before a restart', async () => {
-    resetDispatchClaimState();
-    const { deps, service } = createDeps();
-    await service.sendToWorker({
-      callerLeadSessionId: 'lead-1',
-      targetSessionId: 'worker-session-1',
-      message: 'Please also check the desktop build.',
-    });
-    const fact = dispatchFactsForTurn('lead-1', 0)[0];
-    const cited = fact?.queuedMessageId ?? fact?.dispatchId;
-    expect(cited).toBeTruthy();
-
-    // 宿主重启：账本只在内存里，重启后一条都不剩。
-    resetDispatchClaimState();
-
-    await service.handleLeadTurnSettled({
-      leadSessionId: 'lead-1',
-      turnGeneration: 1,
-      finalText: `重启前那条 queued_message_id: ${cited} 早就派下去了。`,
-    });
-
-    expect(deps.sendAutoBridgeToLead).not.toHaveBeenCalled();
-  });
-
-  it('stays silent when the lead cites an id past the retention window', async () => {
-    resetDispatchClaimState();
-    const { deps, service } = createDeps();
-    await service.sendToWorker({
-      callerLeadSessionId: 'lead-1',
-      targetSessionId: 'worker-session-1',
-      message: 'Please also check the desktop build.',
-    });
-    const fact = dispatchFactsForTurn('lead-1', 0)[0];
-    const cited = fact?.queuedMessageId ?? fact?.dispatchId;
-    expect(cited).toBeTruthy();
-
-    // 超过保留期：这条凭据已经被清掉了，与「从来没派过」在账本里完全一样。
-    vi.useFakeTimers();
-    try {
-      vi.setSystemTime(Date.now() + 25 * 60 * 60 * 1000);
-      expect(dispatchFactsForTurn('lead-1', 2)).toHaveLength(0);
-    } finally {
-      vi.useRealTimers();
-    }
-
-    await service.handleLeadTurnSettled({
-      leadSessionId: 'lead-1',
-      turnGeneration: 3,
-      finalText: `昨天那条 queued_message_id: ${cited} 已经派下去了。`,
     });
 
     expect(deps.sendAutoBridgeToLead).not.toHaveBeenCalled();
@@ -583,6 +514,23 @@ describe('dispatch claim reminder on lead turn settle', () => {
     expect(deps.sendAutoBridgeToLead).toHaveBeenCalledTimes(1);
   });
 
+  // 定时任务/唤醒重试会把一模一样的话连发多个回合,文本无法区分它们。
+  it('judges identical text again in a later turn', async () => {
+    resetDispatchClaimState();
+    forgetTurnGate();
+    const { deps, service } = createDeps();
+
+    for (const turnGeneration of [2, 3]) {
+      await service.handleLeadTurnSettled({
+        leadSessionId: 'lead-1',
+        turnGeneration,
+        finalText: 'wake_kind=dispatched',
+      });
+    }
+
+    expect(deps.sendAutoBridgeToLead).toHaveBeenCalledTimes(2);
+  });
+
   it('ignores a session that leads no workers', async () => {
     resetDispatchClaimState();
     const { deps, service } = createDeps();
@@ -603,6 +551,20 @@ describe('dispatch claim reminder on lead turn settle', () => {
     await service.handleLeadTurnSettled({ leadSessionId: 'lead-1', turnGeneration: 1 });
 
     expect(deps.sendAutoBridgeToLead).not.toHaveBeenCalled();
+  });
+
+  // 宿主还没见过任何回合时没有可信的回合号,宁可不判也不拿 0 当本回合。
+  it('fails open when the session has no turn recorded yet', async () => {
+    resetDispatchClaimState();
+
+    expect(
+      await evaluateTurnGate({
+        leadSessionId: 'lead-1',
+        turnSeq: 0,
+        finalText: 'wake_kind=dispatched',
+        workers: [{ label: 'developer2', status: 'running' }],
+      }),
+    ).toBeUndefined();
   });
 });
 
@@ -772,7 +734,6 @@ function createDeps(overrides: Partial<OrcaTeamServiceDeps> = {}) {
       queuePaused: false,
     })),
     getWorkerQueuePaused: vi.fn(() => false),
-    getWorkerQueueHeld: vi.fn(() => false),
     sendAutoBridgeToLead: vi.fn(async () => ({ accepted: true })),
     getSessionQueueSnapshot: vi.fn(async () => ({
       pendingQueue: [],
@@ -788,8 +749,6 @@ function createDeps(overrides: Partial<OrcaTeamServiceDeps> = {}) {
     mergeQueuedMessages: vi.fn(() => true),
     steerStoredQueuedMessage: vi.fn(async () => ({ kind: 'steered' as const })),
     moveQueuedMessage: vi.fn(() => 0),
-    holdQueuedMessage: vi.fn(),
-    releaseQueueHold: vi.fn(),
     log: {
       warn: vi.fn(),
       info: vi.fn(),
@@ -1304,7 +1263,6 @@ describe('OrcaTeamService', () => {
         throw new Error('stop rejected');
       }),
       getWorkerQueuePaused: vi.fn(() => true),
-      getWorkerQueueHeld: vi.fn(() => false),
     });
 
     await expect(
@@ -5111,7 +5069,6 @@ describe('OrcaTeamService worker queued message control', () => {
         source: 'lead',
         content: '原始任务',
         consuming: false,
-        held: false,
       },
       {
         queuedMessageId: 'q-user',
@@ -5119,7 +5076,6 @@ describe('OrcaTeamService worker queued message control', () => {
         source: 'user',
         content: 'text-q-user',
         consuming: true,
-        held: false,
       },
       {
         queuedMessageId: 'q-sched',
@@ -5127,7 +5083,6 @@ describe('OrcaTeamService worker queued message control', () => {
         source: 'scheduler',
         content: 'text-q-sched',
         consuming: false,
-        held: false,
       },
     ]);
     expect(deps.getSessionQueueSnapshot).toHaveBeenCalledWith('worker-session-1');
@@ -5164,7 +5119,6 @@ describe('OrcaTeamService worker queued message control', () => {
             source: 'lead' as const,
             content: 'active dispatch',
             consuming: true,
-            held: false,
           },
           {
             queuedMessageId: 'pending',
@@ -5172,7 +5126,6 @@ describe('OrcaTeamService worker queued message control', () => {
             source: 'lead' as const,
             content: 'pending',
             consuming: false,
-            held: false,
           },
         ],
         isWorking: true,
@@ -5582,321 +5535,6 @@ it('release closes under its own send fence and fails closed on close error',asy
  vi.mocked(deps.archiveWorkerSession).mockClear();vi.mocked(deps.closeWorkerSessionIfIdle).mockRejectedValue(new Error('close failed'));
  expect((await service.archiveWorker({callerLeadSessionId:'lead-1',workerId:'worker-1',onlyIfIdle:true})).ok).toBe(false);
  expect(deps.archiveWorkerSession).not.toHaveBeenCalled();
-});
-
-describe('Orca worker queue stop point', () => {
-  const leadOrigin = { kind: 'orca' as const, senderLabel: 'Lead', displayText: '原始任务' };
-
-  function queuedItem(clientId: string, origin?: AgentInputQueuedMessage['origin']) {
-    const text = `text-${clientId}`;
-    return {
-      clientId,
-      text,
-      persistedContent: text,
-      model: 'gpt-5.4',
-      effort: 'medium',
-      permissionMode: 'bypassPermissions',
-      workingDir: '/repo',
-      chatMessage: { clientId, role: 'user' as const, content: text, createdAt: '2026-07-21T00:00:00.000Z' },
-      createOpts: { agentKind: 'codex' as const, workingDir: '/repo', model: 'gpt-5.4' },
-      ...(origin ? { origin } : {}),
-    } satisfies AgentInputQueuedMessage;
-  }
-
-  function heldItem(clientId: string, origin?: AgentInputQueuedMessage['origin']) {
-    return { ...queuedItem(clientId, origin), held: true as const };
-  }
-
-  it('reports held rows and queue_held without changing the queue count', async () => {
-    const { service } = createDeps({
-      getSessionQueueSnapshot: vi.fn(async () => ({
-        pendingQueue: [heldItem('q-held', leadOrigin), queuedItem('q-after', leadOrigin)],
-        steeringClientIds: [],
-        consumingClientIds: [],
-        isWorking: false,
-        willQueue: true,
-        queuePaused: false,
-        queueHeld: true,
-      })),
-    });
-
-    const result = await service.listWorkerQueuedMessages({
-      callerLeadSessionId: 'lead-1',
-      workerRef: 'worker-1',
-    });
-
-    expect(result).toMatchObject({ ok: true, queueHeld: true });
-    if (!result.ok) throw new Error('unreachable');
-    expect(result.messages.map((entry) => [entry.queuedMessageId, entry.held])).toEqual([
-      ['q-held', true],
-      ['q-after', false],
-    ]);
-  });
-
-  it('refuses to steer or merge across the stop point', async () => {
-    const steerStoredQueuedMessage = vi.fn(async () => ({ kind: 'steered' as const }));
-    const mergeQueuedMessages = vi.fn(() => true);
-    const queue = [heldItem('q-held', leadOrigin), queuedItem('q-next', leadOrigin)];
-    const { service } = createDeps({
-      getSessionQueueSnapshot: vi.fn(async () => ({
-        pendingQueue: queue,
-        steeringClientIds: [],
-        consumingClientIds: [],
-        isWorking: false,
-        willQueue: true,
-        queuePaused: false,
-      })),
-      steerStoredQueuedMessage,
-      mergeQueuedMessages,
-      ensureWorkerQueueRestored: vi.fn(async () => true),
-    });
-
-    await expect(
-      service.steerWorkerQueuedMessage({
-        callerLeadSessionId: 'lead-1',
-        workerRef: 'worker-1',
-        queuedMessageId: 'q-held',
-      }),
-    ).resolves.toMatchObject({ ok: false, errorCode: 'MESSAGE_HELD' });
-    expect(steerStoredQueuedMessage).not.toHaveBeenCalled();
-
-    await expect(
-      service.mergeWorkerQueuedMessages({
-        callerLeadSessionId: 'lead-1',
-        workerRef: 'worker-1',
-        queuedMessageIds: ['q-held', 'q-next'],
-        message: '合并后',
-      }),
-    ).resolves.toMatchObject({ ok: false, errorCode: 'QUEUE_HAS_HELD' });
-    expect(mergeQueuedMessages).not.toHaveBeenCalled();
-  });
-
-  it('stops a merge that discovers the stop point inside the synchronous replacement', async () => {
-    // 权限复核前的快照里还没有停点;等复核回来时用户已经挂了停点。
-    // 合并必须在同一个无 await 临界区里按最新条目再判一次,否则会把停点删掉并当场发出。
-    let heldAtCheck = false;
-    const mergeQueuedMessages = vi.fn(
-      (_sessionId: string, _ids: string[], build: (targets: AgentInputQueuedMessage[]) => AgentInputQueuedMessage | null) =>
-        build([
-          queuedItem('q-a', leadOrigin),
-          { ...queuedItem('q-b', leadOrigin), held: true as const },
-        ]) !== null,
-    );
-    const { service } = createDeps({
-      getSessionQueueSnapshot: vi.fn(async () => ({
-        pendingQueue: [queuedItem('q-a', leadOrigin), queuedItem('q-b', leadOrigin)],
-        steeringClientIds: [],
-        consumingClientIds: [],
-        isWorking: false,
-        willQueue: true,
-        queuePaused: false,
-      })),
-      captureControlAuthority: async () => async () => {
-        heldAtCheck = true;
-      },
-      mergeQueuedMessages,
-    });
-
-    const result = await service.mergeWorkerQueuedMessages({
-      callerLeadSessionId: 'lead-1',
-      workerRef: 'worker-1',
-      queuedMessageIds: ['q-a', 'q-b'],
-      message: '合并后',
-    });
-
-    expect(heldAtCheck).toBe(true);
-    expect(mergeQueuedMessages).toHaveBeenCalledOnce();
-    expect(result.ok).toBe(false);
-  });
-
-  it('rejects moves across the stop point but keeps ordering on each side', async () => {
-    const moveQueuedMessage = vi.fn(() => 2);
-    const { service } = createDeps({
-      getSessionQueueSnapshot: vi.fn(async () => ({
-        pendingQueue: [
-          queuedItem('q-first', leadOrigin),
-          heldItem('q-held', leadOrigin),
-          queuedItem('q-after', leadOrigin),
-          queuedItem('q-last', leadOrigin),
-        ],
-        steeringClientIds: [],
-        consumingClientIds: [],
-        isWorking: false,
-        willQueue: true,
-        queuePaused: false,
-      })),
-      moveQueuedMessage,
-    });
-    const move = (queuedMessageId: string, position: number) =>
-      service.moveWorkerQueuedMessage({
-        callerLeadSessionId: 'lead-1',
-        workerRef: 'worker-1',
-        queuedMessageId,
-        position,
-      });
-
-    // position 是移动后的最终下标:[first, held, after, last] 里把 first 移到 1,
-    // 落点是 [held, first, after, last] —— first 跑到停点之后,拒绝。
-    await expect(move('q-first', 1)).resolves.toMatchObject({
-      ok: false,
-      errorCode: 'QUEUE_HELD_BOUNDARY',
-    });
-    // 从停点之后移到停点之前:同样跨侧。
-    await expect(move('q-after', 0)).resolves.toMatchObject({
-      ok: false,
-      errorCode: 'QUEUE_HELD_BOUNDARY',
-    });
-    expect(moveQueuedMessage).not.toHaveBeenCalled();
-
-    // 停点之后区间内的排序不受影响(在停点后的两条之间互换)。
-    await expect(move('q-last', 2)).resolves.toMatchObject({ ok: true });
-    // 停点条目自身可以移动。
-    await expect(move('q-held', 3)).resolves.toMatchObject({ ok: true, position: 2 });
-  });
-
-  it('keeps prefix ordering that does not cross the stop point', async () => {
-    const moveQueuedMessage = vi.fn(() => 0);
-    const { service } = createDeps({
-      getSessionQueueSnapshot: vi.fn(async () => ({
-        pendingQueue: [
-          queuedItem('q-first', leadOrigin),
-          queuedItem('q-second', leadOrigin),
-          heldItem('q-held', leadOrigin),
-        ],
-        steeringClientIds: [],
-        consumingClientIds: [],
-        isWorking: false,
-        willQueue: true,
-        queuePaused: false,
-      })),
-      moveQueuedMessage,
-    });
-
-    // [first, second, held] 里把 second 移到 0:仍在停点之前,不跨侧。
-    await expect(
-      service.moveWorkerQueuedMessage({
-        callerLeadSessionId: 'lead-1',
-        workerRef: 'worker-1',
-        queuedMessageId: 'q-second',
-        position: 0,
-      }),
-    ).resolves.toMatchObject({ ok: true });
-    expect(moveQueuedMessage).toHaveBeenCalledOnce();
-  });
-
-  it('rejects a move that would cross a stop point set during the authority check', async () => {
-    let settled = false;
-    const moveQueuedMessage = vi.fn(() => 0);
-    const { service } = createDeps({
-      // 复核前的快照还没有停点;复核返回时用户已经挂起了 q-second。
-      getSessionQueueSnapshot: vi.fn(async () => ({
-        pendingQueue: settled
-          ? [queuedItem('q-first', leadOrigin), heldItem('q-second', leadOrigin), queuedItem('q-third', leadOrigin)]
-          : [queuedItem('q-first', leadOrigin), queuedItem('q-second', leadOrigin), queuedItem('q-third', leadOrigin)],
-        steeringClientIds: [],
-        consumingClientIds: [],
-        isWorking: false,
-        willQueue: true,
-        queuePaused: false,
-      })),
-      captureControlAuthority: async () => async () => {
-        settled = true;
-      },
-      moveQueuedMessage,
-    });
-
-    await expect(
-      service.moveWorkerQueuedMessage({
-        callerLeadSessionId: 'lead-1',
-        workerRef: 'worker-1',
-        queuedMessageId: 'q-third',
-        position: 0,
-      }),
-    ).resolves.toMatchObject({ ok: false, errorCode: 'QUEUE_HELD_BOUNDARY' });
-    expect(moveQueuedMessage).not.toHaveBeenCalled();
-  });
-
-  it('marks a queued dispatch receipt when the target queue has a stop point', async () => {
-    const { deps, service } = createDeps({
-      getWorkerQueueHeld: vi.fn(() => true),
-    });
-    vi.mocked(deps.dispatchWorkerMessage).mockImplementationOnce(async (params) => ({
-      ok: true,
-      mode: 'queued',
-      clientId: 'q-receipt',
-      dispatchOutcome: {
-        kind: 'session-dispatch',
-        source: params.dispatchMeta.source,
-        dispatched: true,
-        wakeKind: 'queued',
-      },
-      targetTitle: 'Worker',
-      targetLastUserSendAt: null,
-    }));
-
-    const result = await service.sendToWorker({
-      callerLeadSessionId: 'lead-1',
-      targetSessionId: 'worker-session-1',
-      message: '任务',
-    });
-
-    expect(result).toMatchObject({ ok: true, wakeKind: 'queued', queueHeld: true });
-  });
-
-  it('lets the Lead set a stop point on its own dispatch and release its own queue', async () => {
-    let queue: AgentInputQueuedMessage[] = [queuedItem('q-mine', leadOrigin)];
-    const holdQueuedMessage = vi.fn(() => {
-      queue = [{ ...queue[0]!, held: true }];
-    });
-    const releaseQueueHold = vi.fn();
-    const { service } = createDeps({
-      getSessionQueueSnapshot: vi.fn(async () => ({
-        pendingQueue: queue,
-        steeringClientIds: [],
-        consumingClientIds: [],
-        isWorking: false,
-        willQueue: true,
-        queuePaused: false,
-        queueHeld: queue.some((entry) => entry.held === true),
-      })),
-      holdQueuedMessage,
-      releaseQueueHold,
-    });
-
-    await expect(
-      service.holdWorkerQueuedMessage({ callerLeadSessionId: 'lead-1', queuedMessageId: 'q-mine' }),
-    ).resolves.toEqual({ ok: true, workerId: null, queuedMessageId: 'q-mine' });
-    expect(holdQueuedMessage).toHaveBeenCalledWith('lead-1', 'q-mine');
-
-    await expect(service.releaseOwnQueueHold({ callerLeadSessionId: 'lead-1' }))
-      .resolves.toEqual({ ok: true, released: true });
-    expect(releaseQueueHold).toHaveBeenCalledWith('lead-1');
-  });
-
-  it('refuses a stop point on a worker row the Lead did not send', async () => {
-    const holdQueuedMessage = vi.fn();
-    const { service } = createDeps({
-      getSessionQueueSnapshot: vi.fn(async () => ({
-        pendingQueue: [queuedItem('q-user')],
-        steeringClientIds: [],
-        consumingClientIds: [],
-        isWorking: false,
-        willQueue: true,
-        queuePaused: false,
-        queueHeld: false,
-      })),
-      holdQueuedMessage,
-    });
-
-    await expect(
-      service.holdWorkerQueuedMessage({
-        callerLeadSessionId: 'lead-1',
-        workerRef: 'worker-1',
-        queuedMessageId: 'q-user',
-      }),
-    ).resolves.toMatchObject({ ok: false, errorCode: 'NOT_LEAD_MESSAGE' });
-    expect(holdQueuedMessage).not.toHaveBeenCalled();
-  });
 });
 
 describe('Orca delivery scope', () => {

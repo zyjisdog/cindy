@@ -12,13 +12,18 @@ import type {
 } from './collabSendOutcome.js';
 import { AcceptedCallbackDispatchCancelled } from './acceptedCallbackRunner.js';
 import {
-  consumeDispatchClaimReminder,
   dropLeadDispatchFact,
-  findUnbackedDispatchClaim,
   noteLeadDispatchFact,
   resetDispatchClaimState,
   sessionInstanceToken,
 } from './orcaDispatchClaims.js';
+import {
+  currentTurnSeq,
+  evaluateTurnGate,
+  forgetTurnGate,
+  noteTurnEvent,
+} from './orcaTurnGate.js';
+import { setOrcaTurnGateEvaluator } from '../maker-host/claude-hooks/orca-turn-gate-hook.js';
 import { rebuildQueuedOrcaLeadMessage } from './orcaInterAgentDispatcher.js';
 import { isOrcaCollaborationMessage } from './orcaQueueNote.js';
 import {
@@ -742,6 +747,12 @@ export interface OrcaTeamService {
   /** Synchronous product boundary; never call for a suppressed vendor terminal. */
   noteWorkerProductTerminal(capture: WorkerTerminalTurnCapture | undefined): void;
   handleWorkerTerminalTurn(params: WorkerTerminalTurnParams): Promise<void>;
+  /** 收口闸门判定：引擎 Stop hook 与宿主 settle 共用这一份。 */
+  evaluateLeadTurnGate(params: {
+    leadSessionId: string;
+    turnGeneration: number;
+    finalText?: string;
+  }): Promise<string | undefined>;
   /** Lead 收口核对：回复引用了宿主没有的派发凭据时提醒一次。 */
   handleLeadTurnSettled(params: {
     leadSessionId: string;
@@ -820,6 +831,35 @@ export function findFocusTargetWorker<
     workers.find((w) => w.label?.toLowerCase() === canonicalLabel) ??
     null
   );
+}
+
+/**
+ * 收口闸门的共享判定：宿主 settle 与引擎 Stop hook 都调它。
+ * 返回非空字符串表示「这一轮需要纠正」，由各自的出口决定怎么送达。
+ */
+async function evaluateLeadTurnGateFor(
+  deps: OrcaTeamServiceDeps,
+  params: { leadSessionId: string; finalText?: string; turnGeneration?: number },
+): Promise<string | undefined> {
+  const text = params.finalText?.trim();
+  if (!text) return undefined;
+  // 没有 worker 的会话不是协同 Lead：普通对话不参与核对。
+  const workers = await deps.listWorkersByLead(params.leadSessionId);
+  if (workers.length === 0) return undefined;
+
+  // 回合归属只认引擎代次:同一段文字在连续回合里出现时,文本无法区分它们。
+  if (typeof params.turnGeneration === 'number') {
+    noteTurnEvent(params.leadSessionId, params.turnGeneration);
+  }
+
+  return evaluateTurnGate({
+    leadSessionId: params.leadSessionId,
+    turnSeq: currentTurnSeq(params.leadSessionId),
+    finalText: text,
+    workers: workers
+      .filter((worker): worker is typeof worker & { label: string } => Boolean(worker.label))
+      .map((worker) => ({ label: worker.label, status: worker.status })),
+  });
 }
 
 export function createOrcaTeamService(deps: OrcaTeamServiceDeps): OrcaTeamService {
@@ -1041,6 +1081,7 @@ export function createOrcaTeamService(deps: OrcaTeamServiceDeps): OrcaTeamServic
 
   function clearRuntimeState(sessionId: string): void {
     deletePendingReport(sessionId);
+    forgetTurnGate(sessionId);
     deps.clearManualInterrupt(sessionId);
     const provisional = provisionalDispatches.get(sessionId);
     if (provisional) {
@@ -1678,7 +1719,7 @@ export function createOrcaTeamService(deps: OrcaTeamServiceDeps): OrcaTeamServic
       const delivery = result.mode === 'queued' ? 'queued' : 'direct';
       noteLeadDispatchFact(link.leadSessionId, {
         dispatchId: result.clientId,
-        turnGeneration: dispatchTurnGeneration,
+        turnSeq: currentTurnSeq(link.leadSessionId),
         workerId: target.id,
         workerLabel,
         delivery,
@@ -2598,7 +2639,7 @@ export function createOrcaTeamService(deps: OrcaTeamServiceDeps): OrcaTeamServic
     }
   }
 
-  return {
+  const service: OrcaTeamService = {
     dispatchWorkerTask,
     sendToWorker,
     interruptWorker,
@@ -2859,53 +2900,42 @@ export function createOrcaTeamService(deps: OrcaTeamServiceDeps): OrcaTeamServic
     noteWorkerProductTerminal,
 
   /**
-   * Lead 收口核对：回复里引用了协议之外的派发结果值时，提醒一次。
-   * 只判闭集，不看账本、不读措辞；同一轮只提醒一次，避免反复空转。
+   * 收口闸门的唯一判定入口。引擎侧（Claude Code 的 Stop hook）与宿主 settle
+   * 共用这一份：判定要么在 hook 里做、要么在这里做，同一轮只做一次。
+   */
+  evaluateLeadTurnGate(params: {
+    leadSessionId: string;
+    finalText?: string;
+  }): Promise<string | undefined> {
+    return evaluateLeadTurnGateFor(deps, params);
+  },
+
+  /**
+   * Lead 收口核对：回复引用了宿主没有的派发凭据、或声称派活却零派发时，纠正一次。
+   * 引擎已经判过的轮次在这里跳过——一个会话只能有一个否决点。
    */
   async handleLeadTurnSettled(params: {
     leadSessionId: string;
     turnGeneration: number;
     finalText?: string;
   }): Promise<void> {
-    const text = params.finalText?.trim();
-    if (!text) return;
-    // 没有 worker 的会话不是协同 Lead：普通对话不参与核对。
-    const workers = await deps.listWorkersByLead(params.leadSessionId);
-    if (workers.length === 0) return;
-
-    // 只判闭集：不读账本，也不看措辞。账本会过期、重启就没了，查不到不等于编造。
-    const claim = findUnbackedDispatchClaim(text);
-    if (!claim) return;
-    if (!consumeDispatchClaimReminder(params.leadSessionId, params.turnGeneration)) {
-      deps.log.info('orca dispatch claim reminder skipped', {
-        leadSessionId: params.leadSessionId,
-        token: claim.token,
-      });
-      return;
-    }
-
-    const lines = [
-      '[Orca host] You cited a dispatch result value the protocol never issues.',
-      `You wrote \`${claim.label}=${claim.token}\`; no dispatch returns that value.`,
-      'Either dispatch now with send_to_worker, or say plainly that nothing was dispatched.',
-    ];
+    const reason = await evaluateLeadTurnGateFor(deps, params);
+    if (!reason) return;
     const delivered = await deps
       .sendAutoBridgeToLead(
         params.leadSessionId,
-        lines.join('\n'),
+        reason,
         '',
         undefined,
         undefined,
         'dispatch-claim',
       )
       .catch(() => ({ accepted: false }));
-    deps.log.info('orca dispatch claim reminder', {
+    deps.log.info('orca turn gate reminder', {
       leadSessionId: params.leadSessionId,
       accepted: delivered.accepted,
-      token: claim.token,
     });
   },
-
   async handleWorkerTurnStarted(sessionId) {
       const link = await deps.getWorkerLinkBySessionId(sessionId);
       if (!link) return;
@@ -3174,4 +3204,11 @@ export function createOrcaTeamService(deps: OrcaTeamServiceDeps): OrcaTeamServic
       }
     },
   };
+  // 闸门判定入口交给引擎侧 Stop hook 的转发层；hook 绑的是 Cindy session id，
+  // 与宿主 settle 共用同一份判定，一个会话一个否决点。
+  setOrcaTurnGateEvaluator((sessionId, finalText) =>
+    // 回合号由宿主发；拿不到就是宿主还没见过这一回合，闸门据此静默放行。
+    evaluateLeadTurnGateFor(deps, { leadSessionId: sessionId, finalText }),
+  );
+  return service;
 }
