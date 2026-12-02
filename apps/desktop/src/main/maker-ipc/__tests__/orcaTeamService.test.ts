@@ -5072,6 +5072,7 @@ describe('OrcaTeamService worker queued message control', () => {
         source: 'lead',
         content: '原始任务',
         consuming: false,
+        held: false,
       },
       {
         queuedMessageId: 'q-user',
@@ -5079,6 +5080,7 @@ describe('OrcaTeamService worker queued message control', () => {
         source: 'user',
         content: 'text-q-user',
         consuming: true,
+        held: false,
       },
       {
         queuedMessageId: 'q-sched',
@@ -5086,6 +5088,7 @@ describe('OrcaTeamService worker queued message control', () => {
         source: 'scheduler',
         content: 'text-q-sched',
         consuming: false,
+        held: false,
       },
     ]);
     expect(deps.getSessionQueueSnapshot).toHaveBeenCalledWith('worker-session-1');
@@ -5122,6 +5125,7 @@ describe('OrcaTeamService worker queued message control', () => {
             source: 'lead' as const,
             content: 'active dispatch',
             consuming: true,
+            held: false,
           },
           {
             queuedMessageId: 'pending',
@@ -5129,6 +5133,7 @@ describe('OrcaTeamService worker queued message control', () => {
             source: 'lead' as const,
             content: 'pending',
             consuming: false,
+            held: false,
           },
         ],
         isWorking: true,
