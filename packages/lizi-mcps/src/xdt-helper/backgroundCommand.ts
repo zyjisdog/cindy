@@ -94,6 +94,12 @@ export function registerBackgroundCommandTool(
     },
     handler: async (args) => {
       const context = deps.getSessionContext();
+      if (context?.hostCaller?.kind === "plugin") {
+        return errorPayload(
+          "UNSUPPORTED_CAPABILITY",
+          "插件没有可接收完成回报的 Cindy 任务,不能运行后台命令。",
+        );
+      }
       if (!context?.sessionId) {
         // 完成回报必须投递到发起任务;插件调用者没有绑定任务时能力不可达,
         // 与 create_task_worktree 同口径报 UNSUPPORTED_CAPABILITY(可声明组的探针契约)。
