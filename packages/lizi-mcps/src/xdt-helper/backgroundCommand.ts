@@ -76,6 +76,12 @@ export function registerBackgroundCommandTool(
     },
     handler: async (args) => {
       const context = deps.getSessionContext();
+      if (context?.hostCaller?.kind === "plugin") {
+        return errorPayload(
+          "UNSUPPORTED_CAPABILITY",
+          "插件没有可接收完成回报的 Cindy 任务,不能运行后台命令。",
+        );
+      }
       if (!context?.sessionId) {
         if (context?.hostCaller?.kind === "plugin") {
           return errorPayload(
