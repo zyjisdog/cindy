@@ -15,6 +15,7 @@ import {
 } from 'node:fs';
 import { spawn } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
+import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import * as path from 'node:path';
 import { createInterface } from 'node:readline';
@@ -239,7 +240,7 @@ it('asks once per concurrent tool call and never lets an unanswered call through
   };
   runInNewContext(compiled, sandbox);
   const toolCall = handlers.get('tool_call')!;
-  const makeCtx = (answer: string) => {
+  const makeCtx = (answer: string, gate?: () => Promise<void>) => {
     const asks: unknown[] = [];
     return {
       asks,
@@ -249,18 +250,30 @@ it('asks once per concurrent tool call and never lets an unanswered call through
           confirm: async () => true,
           input: async (_title: string, payload: string) => {
             asks.push(JSON.parse(payload));
-            // 让两次并发询问真的重叠：谁把它串行化成单槽，这里就只会收到一次。
-            await new Promise((resolve) => setTimeout(resolve, 20));
+            // 显式会合门而不是真实 sleep：两次询问都在途后才放行；谁把它串行化成
+            // 单槽，第二个询问永远不来，用例以超时/断言失败暴露。
+            await gate?.();
             return typeof answer === 'function' ? (answer as any)(payload) : answer;
           },
         },
       },
     };
   };
+  const rendezvous = (count: number) => {
+    let arrived = 0;
+    let release: (() => void) | undefined;
+    const ready = count > 1 ? new Promise<void>((r) => { release = r; }) : Promise.resolve();
+    return async () => {
+      arrived += 1;
+      if (arrived >= count) release?.();
+      await ready;
+    };
+  };
 
   // ① 并发两次凭据读取：各自询问一次，互不覆盖。
-  const first = makeCtx('allow');
-  const second = makeCtx('allow');
+  const overlap = rendezvous(2);
+  const first = makeCtx('allow', overlap);
+  const second = makeCtx('allow', overlap);
   const events = [
     { toolName: 'bash', toolCallId: 'call-a', input: { command: 'cat ~/.ssh/id_rsa' } },
     { toolName: 'bash', toolCallId: 'call-b', input: { command: 'cat ~/.ssh/id_rsa' } },
@@ -275,8 +288,9 @@ it('asks once per concurrent tool call and never lets an unanswered call through
   expect(decisions).toEqual([]);
 
   // ② 一个批准一个拒绝：拒绝的那次被拦下，批准的那次照常放行。
-  const allowed = makeCtx('allow');
-  const denied = makeCtx('user-deny');
+  const mixedOverlap = rendezvous(2);
+  const allowed = makeCtx('allow', mixedOverlap);
+  const denied = makeCtx('user-deny', mixedOverlap);
   const mixed = await Promise.all([
     toolCall({ toolName: 'bash', toolCallId: 'call-c', input: { command: 'cat ~/.ssh/id_rsa' } }, allowed.ctx),
     toolCall({ toolName: 'bash', toolCallId: 'call-d', input: { command: 'cat ~/.ssh/id_rsa' } }, denied.ctx),
@@ -745,33 +759,77 @@ function loadRejectedToolCallFilter(): (
 
 // Load the generated bridge's real native hooks, including the Chat wire ID
 // shortening, so the test observes the payload handed to the provider hook.
-function loadRejectedRequestHooks(): Map<string, (event: any, ctx: any) => any> {
-  const source = CINDY_BRIDGE_EXTENSION_SOURCE;
-  const helperStart = source.indexOf('function boundedChatToolIds(');
-  const helperEnd = source.indexOf('async function nativeFastPayload(', helperStart);
-  const hookStart = source.lastIndexOf('const REJECTED_TOOL_CALL_LIMIT');
-  const hookEnd = source.indexOf('  const mcpGateway', hookStart);
-  if (helperStart < 0 || helperEnd <= helperStart || hookStart < 0 || hookEnd <= hookStart) {
-    throw new Error('rejected request hooks were not found in the generated bridge');
-  }
-  const hooks = new Map<string, (event: any, ctx: any) => any>();
-  const compiled = ts.transpileModule(
-    source.slice(helperStart, helperEnd) + '\n' + source.slice(hookStart, hookEnd),
-    { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } },
-  ).outputText;
-  runInNewContext(compiled, {
-    createHash,
-    pi: { on: (name: string, handler: (event: any, ctx: any) => any) => { hooks.set(name, handler); } },
-    process: { env: {} },
-    runtimeRequestModel: () => undefined,
-    astraResponsesPayload: () => undefined,
-    reserveLargeCompletionHeadroom: () => undefined,
-    nativeFastPayload: async () => undefined,
-    modelRequestControlActive: false,
-    runtimeModelControl: async () => ({ request: undefined }),
+let compiledBridgeModuleCode: string | undefined;
+function compiledBridgeModule(): string {
+  compiledBridgeModuleCode ??= ts.transpileModule(CINDY_BRIDGE_EXTENSION_SOURCE, {
+    // esModuleInterop：源码用 `import path from 'node:path'` 默认导入；不开 interop
+    // 会编译出 node_path_1.default，对 CJS 内置模块是 undefined。
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: true },
+  }).outputText;
+  return compiledBridgeModuleCode;
+}
+
+/**
+ * 整源加载生成的 bridge：CommonJS 转译全量扩展源码并真实执行默认导出工厂，
+ * 不再手工维护源码切片。切片加载曾在 before_provider_request 管道新增一步
+ * (completeChatToolHistory)时静默缺依赖，运行期才以 ReferenceError 暴露；
+ * 整源加载让 hook 依赖永远来自真实源码，后续管道步骤不再需要改装载器。
+ * node 内置模块给真实实现；pi 扩展宿主 API 与第三方包用桩。
+ */
+async function loadRejectedRequestHooks(): Promise<{
+  hooks: Map<string, Array<(event: any, ctx: any) => unknown>>;
+  fire: (name: string, event: any, ctx: any) => Promise<any>;
+}> {
+  const hooks = new Map<string, Array<(event: any, ctx: any) => unknown>>();
+  const module = { exports: {} as { default?: (pi: unknown) => Promise<unknown> } };
+  const nodeRequire = createRequire(import.meta.url);
+  runInNewContext(compiledBridgeModule(), {
+    module,
+    exports: module.exports,
+    require: (id: string) => {
+      if (id === '@earendil-works/pi-coding-agent') {
+        return {
+          VERSION: 'test',
+          createBashTool: () => ({ parameters: {} }),
+          createFindTool: () => ({ parameters: {} }),
+          createGrepTool: () => ({ parameters: {} }),
+          createLsTool: () => ({ parameters: {} }),
+        };
+      }
+      return nodeRequire(id);
+    },
+    // PI_CODING_AGENT_DIR 指向不存在的目录：initialNativeSettings 读 settings.json
+    // 得到 ENOENT 后走既有 {} 兜底（生产里 Cindy 总是设置它；缺省会让 path.join(undefined)
+    // 抛非 ENOENT 的 TypeError 并被该 catch 重新抛出）。
+    process: {
+      // PI_CODING_AGENT_DIR 指向不存在的目录：initialNativeSettings 读 settings.json
+      // 得到 ENOENT 后走既有 {} 兜底（生产里 Cindy 总是设置它；缺省会让 path.join(undefined)
+      // 抛非 ENOENT 的 TypeError 并被该 catch 重新抛出）。
+      env: { PI_CODING_AGENT_DIR: '/cindy-bridge-test-no-such-home' },
+      cwd: () => '/work', platform: process.platform, version: process.version,
+    },
     performance,
   });
-  return hooks;
+  const pi = {
+    on: (name: string, handler: (event: any, ctx: any) => unknown) => {
+      const list = hooks.get(name) ?? [];
+      list.push(handler);
+      hooks.set(name, list);
+    },
+    registerCommand: () => undefined,
+    registerTool: () => undefined,
+    appendEntry: () => undefined,
+    getSettings: () => undefined,
+  };
+  await module.exports.default?.(pi);
+  const fire = async (name: string, event: any, ctx: any) => {
+    // pi 的 transform 型 hook（如 before_provider_request）用返回值替换载荷：
+    // 回传最后一个非空返回，与 pi 依序执行的链式语义一致。
+    let result: unknown;
+    for (const handler of hooks.get(name) ?? []) result = (await handler(event, ctx)) ?? result;
+    return result;
+  };
+  return { hooks, fire };
 }
 
 // #9705, unit: execute the generated settings snapshot and bash factory call.
@@ -2134,6 +2192,56 @@ describe('cindy-bridge extension source', () => {
     expect(filter(chatWithBlank, rejected).messages).toEqual([]);
   });
 
+  it('drops rejected calls from Google contents parts by their function call/response ids', () => {
+    const filter = loadRejectedToolCallFilter();
+    const rejected = new Set(['call_bad']);
+
+    // Google contents：调用与结果分别是 model/user 轮里的 functionCall/functionResponse
+    // parts；需要工具调用 ID 的模型(claude-*/gpt-oss-*/Gemini 3+)把原生 id 带上线。
+    // 只处理 messages/input 会把 Google 会话的重复 400 锁死原样留下。
+    const google = {
+      contents: [
+        { role: 'user', parts: [{ text: 'go' }] },
+        { role: 'model', parts: [
+          { text: 'trying' },
+          { functionCall: { id: 'call_bad', name: 'codemode', args: {} } },
+          { functionCall: { id: 'call_ok', name: 'bash', args: {} } },
+        ] },
+        { role: 'user', parts: [
+          { functionResponse: { id: 'call_bad', name: 'codemode', response: { error: 'Validation failed' } } },
+          { functionResponse: { id: 'call_ok', name: 'bash', response: { output: 'a.txt' } } },
+        ] },
+      ],
+    };
+    const out = filter(google, rejected);
+    expect(out.contents).toEqual([
+      { role: 'user', parts: [{ text: 'go' }] },
+      { role: 'model', parts: [
+        { text: 'trying' },
+        { functionCall: { id: 'call_ok', name: 'bash', args: {} } },
+      ] },
+      { role: 'user', parts: [
+        { functionResponse: { id: 'call_ok', name: 'bash', response: { output: 'a.txt' } } },
+      ] },
+    ]);
+    // 不改写输入。
+    expect(JSON.stringify(google)).toContain('call_bad');
+
+    // 整条 entry 的 parts 被剪空时，entry 一并删除（孤立空轮同样会被拒）。
+    expect(filter({
+      contents: [
+        { role: 'model', parts: [{ functionCall: { id: 'call_bad', name: 'codemode', args: {} } }] },
+        { role: 'user', parts: [{ text: 'keep' }] },
+      ],
+    }, rejected).contents).toEqual([{ role: 'user', parts: [{ text: 'keep' }] }]);
+
+    // Gemini ≤2 不上线 id：无 id 的 parts 无法按原 ID 识别，原样保留（同一对象返回）。
+    const noIdsInput = {
+      contents: [{ role: 'model', parts: [{ functionCall: { name: 'codemode', args: {} } }] }],
+    };
+    expect(filter(noIdsInput, rejected)).toBe(noIdsInput);
+  });
+
   it('excludes a persisted native tool rejection from the first request after restart (pi#12150)', async () => {
     // 测试价值：生产入口为生成的 cindy-bridge 的 tool_result / session_start /
     // before_provider_request 原生 hook；可观察结果是发给 provider 的 payload 不再含
@@ -2141,15 +2249,19 @@ describe('cindy-bridge extension source', () => {
     // 且长 ID 先被 Chat 线的哈希缩短后无法再按原 ID 过滤。现有覆盖只测纯过滤函数，
     // 不覆盖重启后的原生历史重建与缩短顺序。最小失败输入：>64 字符的调用 ID、
     // 带 Pi 校验错误的 toolResult 历史、compat.maxToolCallIdLength=64，重启后直接请求。
-    // tier: unit（进程内执行生成的 hook，不 spawn Pi）；实测：单文件 5.7s 墙钟 / vitest 3.8s。
+    // 装载器已改整源加载：hook 走真实 before_provider_request 管道
+    // (completeChatToolHistory → 拒收剔除 → Chat 线 ID 缩短)，不再手维护切片。
+    // tier: unit（进程内执行生成的 hook，不 spawn Pi）。
     const rejectionText = 'Validation failed for tool "codemode":\n  - bad';
     const longId = 'call_' + 'x'.repeat(70);
+    // 真实 pi 载荷的 tool_calls 都带 function.name；缺 name 会被管道里的
+    // completeChatToolHistory 整条剔除（那是另一条 #14523 行为，与本用例无关）。
     const payload = () => ({
       messages: [
         { role: 'user', content: 'go' },
         { role: 'assistant', content: null, tool_calls: [
-          { id: longId, type: 'function' },
-          { id: 'ok', type: 'function' },
+          { id: longId, type: 'function', function: { name: 'codemode' } },
+          { id: 'ok', type: 'function', function: { name: 'bash' } },
         ] },
         { role: 'tool', tool_call_id: longId, content: rejectionText },
         { role: 'tool', tool_call_id: 'ok', content: 'ordinary failure' },
@@ -2157,27 +2269,33 @@ describe('cindy-bridge extension source', () => {
     });
     const expectedMessages = [
       { role: 'user', content: 'go' },
-      { role: 'assistant', content: null, tool_calls: [{ id: 'ok', type: 'function' }] },
+      { role: 'assistant', content: null, tool_calls: [
+        { id: 'ok', type: 'function', function: { name: 'bash' } },
+      ] },
       { role: 'tool', tool_call_id: 'ok', content: 'ordinary failure' },
     ];
     const model = { api: 'openai-completions', compat: { maxToolCallIdLength: 64 } };
     const ctx = { model, ui: { notify: vi.fn() } };
-    const request = async (hooks: Map<string, (event: any, ctx: any) => any>) =>
-      hooks.get('before_provider_request')!({ payload: payload() }, ctx);
+    const request = async (live: Awaited<ReturnType<typeof loadRejectedRequestHooks>>) =>
+      live.fire('before_provider_request', { payload: payload() }, ctx);
 
-    const live = loadRejectedRequestHooks();
-    await live.get('tool_result')!({ isError: true, toolCallId: longId,
-      content: [{ type: 'text', text: rejectionText }] }, {});
+    const live = await loadRejectedRequestHooks();
+    await live.fire('tool_result', { isError: true, toolCallId: longId, toolName: 'read', input: {},
+      content: [{ type: 'text', text: rejectionText }] }, ctx);
     expect((await request(live)).messages).toEqual(expectedMessages);
 
     // 新进程加载新扩展：只有原生历史里的拒收结果，没有上一轮的 tool_result 事件。
-    const restarted = loadRejectedRequestHooks();
-    restarted.get('session_start')!({}, { sessionManager: { getBranch: () => [
-      { type: 'message', message: { role: 'toolResult', toolCallId: longId, isError: true,
-        content: [{ type: 'text', text: rejectionText }] } },
-      { type: 'message', message: { role: 'toolResult', toolCallId: 'ok', isError: true,
-        content: [{ type: 'text', text: 'ordinary failure' }] } },
-    ] } });
+    const restarted = await loadRejectedRequestHooks();
+    await restarted.fire('session_start', {}, {
+      sessionManager: { getBranch: () => [
+        { type: 'message', message: { role: 'toolResult', toolCallId: longId, isError: true,
+          content: [{ type: 'text', text: rejectionText }] } },
+        { type: 'message', message: { role: 'toolResult', toolCallId: 'ok', isError: true,
+          content: [{ type: 'text', text: 'ordinary failure' }] } },
+      ] },
+      ui: { notify: vi.fn() },
+      modelRegistry: { getAll: () => [] },
+    });
     expect((await request(restarted)).messages).toEqual(expectedMessages);
   });
 

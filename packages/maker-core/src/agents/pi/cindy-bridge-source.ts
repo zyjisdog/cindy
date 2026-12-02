@@ -5163,13 +5163,38 @@ export default async function cindyBridge(piApi: any) {
 
   function dropRejectedToolCalls(payload: any, rejectedIds: Set<string>): any {
     if (!rejectedIds || !rejectedIds.size || !payload || typeof payload !== 'object') return payload;
+    // Google 生成式 API 的载荷用 contents；漏掉它等于拒收过滤对 google-generative-ai
+    // 会话不生效，重复 400 与会话锁死原样留下(codex review)。
     const key = Array.isArray(payload.messages) ? 'messages'
-      : Array.isArray(payload.input) ? 'input' : null;
+      : Array.isArray(payload.input) ? 'input'
+      : Array.isArray(payload.contents) ? 'contents' : null;
     if (!key) return payload;
     let changed = false;
     const messages: any[] = [];
     for (const message of payload[key]) {
       if (!message || typeof message !== 'object') { messages.push(message); continue; }
+      // Google contents：调用与结果分别在 model/user 轮的 parts 里；只有需要工具调用
+      // ID 的模型(claude-*/gpt-oss-*/Gemini 3+)才把原生 id 带上线，有 id 才能按原 ID
+      // 剔除，两边成对删除避免孤立引用。无 id 的 parts 无法识别，原样保留。
+      if (Array.isArray(message.parts)) {
+        const keptParts = message.parts.filter((part: any) => {
+          if (!part || typeof part !== 'object') return true;
+          const id = part.functionCall && typeof part.functionCall.id === 'string' ? part.functionCall.id
+            : part.functionResponse && typeof part.functionResponse.id === 'string' ? part.functionResponse.id
+            : undefined;
+          const drop = typeof id === 'string' && rejectedIds.has(id);
+          if (drop) changed = true;
+          return !drop;
+        });
+        if (keptParts.length !== message.parts.length) {
+          changed = true;
+          if (!keptParts.length) continue;
+          messages.push({ ...message, parts: keptParts });
+          continue;
+        }
+        messages.push(message);
+        continue;
+      }
       // 配对的调用被删后，孤立的工具结果同样会让 provider 拒绝。
       if (typeof message.tool_call_id === 'string' && rejectedIds.has(message.tool_call_id)) {
         changed = true;

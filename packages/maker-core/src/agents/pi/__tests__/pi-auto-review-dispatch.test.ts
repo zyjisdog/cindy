@@ -646,6 +646,9 @@ describe('pi auto-review dispatch & spawn config (mocked pi process)', () => {
     // +codemode 是追加项，不构成工具白名单；plain name 才会限制工具面。
     expect(captured.args).toContain('--tools');
     expect(captured.args[captured.args.indexOf('--tools') + 1]).toBe('+codemode');
+    // settings 与 argv 两个 codemode 授予点同口径：合格会话 settings 也携带 defaultTools。
+    expect(JSON.parse(readFileSync(path.join(captured.env.PI_CODING_AGENT_DIR!, 'settings.json'), 'utf8'))
+      .defaultTools).toEqual(['+codemode']);
     expect(captured.env.PI_OFFLINE).toBe('1');
     expect(captured.env.PI_CACHE_RETENTION).toBe('long');
     const privateRgPath = captured.env.CINDY_PI_MANAGED_RG_PATH;
@@ -3494,6 +3497,10 @@ describe('pi auto-review dispatch & spawn config (mocked pi process)', () => {
     });
     try {
       expect(captured.args).not.toContain('--tools');
+      // codex review：Bot 在 buildArgs 被刻意排除 codemode 后，settings 的 defaultTools
+      // 也不得再经内置扩展把工具发给它——两个授予点共用同一资格判定。
+      expect(JSON.parse(readFileSync(path.join(captured.env.PI_CODING_AGENT_DIR!, 'settings.json'), 'utf8'))
+        .defaultTools).toBeUndefined();
       expect(captured.mcpVendorOptions).toBeDefined();
       expect(captured.mcpMemoryEnabled).toBe(true);
       const extensionPaths = captured.args.flatMap((arg, index) =>
