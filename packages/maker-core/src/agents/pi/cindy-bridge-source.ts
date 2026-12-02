@@ -5138,7 +5138,14 @@ export default async function cindyBridge(piApi: any) {
     .join('\n')
     .trim();
   const rememberRejectedToolCall = (id: unknown): void => {
-    if (typeof id !== 'string' || rejectedToolCallIds.size >= REJECTED_TOOL_CALL_LIMIT) return;
+    if (typeof id !== 'string' || rejectedToolCallIds.has(id)) return;
+    // 上限只限内存不拦记账：满了淘汰最早的证据（Set 保插入序），新拒收必须进来。
+    // 静默拒绝新证据等于长会话从第 65 个畸形调用起拒收过滤失效，pi#12150 锁死
+    // 复发(codex review)；被淘汰的旧证据若再现同款 400，属极端长会话的已知取舍。
+    if (rejectedToolCallIds.size >= REJECTED_TOOL_CALL_LIMIT) {
+      const oldest = rejectedToolCallIds.values().next().value;
+      if (oldest !== undefined) rejectedToolCallIds.delete(oldest);
+    }
     rejectedToolCallIds.add(id);
   };
   pi.on('tool_result', async (evt: any) => {

@@ -2365,6 +2365,43 @@ describe('cindy-bridge extension source', () => {
     expect((await request(restarted)).messages).toEqual(expectedMessages);
   });
 
+  it('evicts the oldest rejected id at the cap instead of refusing new rejections (codex P1)', async () => {
+    // 测试价值：生产入口为生成的 cindy-bridge 的 tool_result / before_provider_request
+    // 原生 hook；可观察结果是记账满 64 后新拒收仍然生效（其调用对从 wire payload 剔除），
+    // 最早的证据被淘汰。Bug 依据：原实现在上限后静默 return，长会话从第 65 个畸形
+    // 调用起拒收过滤失效，pi#12150 锁死复发。最小失败输入：先记满 64 条，第 65 条
+    // 拒收后发请求。tier: unit（进程内执行生成的 hook，不 spawn Pi）。
+    const rejectionText = 'Validation failed for tool "codemode":\n  - bad';
+    const model = { api: 'openai-completions', compat: { maxToolCallIdLength: 64 } };
+    const ctx = { model, ui: { notify: vi.fn() } };
+    const live = await loadRejectedRequestHooks();
+    for (let i = 1; i <= 65; i++) {
+      await live.fire('tool_result', { isError: true, toolCallId: `call_${i}`, toolName: 'codemode',
+        input: {}, content: [{ type: 'text', text: rejectionText }] }, ctx);
+    }
+    // call_1 已被淘汰（记账保留 call_2..call_65）；call_65 是刚记住的新拒收。
+    const pair = (id: string): any[] => [
+      { role: 'assistant', content: null, tool_calls: [
+        { id, type: 'function', function: { name: 'codemode' } } ] },
+      { role: 'tool', tool_call_id: id, content: rejectionText },
+    ];
+    const payload = {
+      messages: [
+        { role: 'user', content: 'go' },
+        ...pair('call_1'),
+        ...pair('call_65'),
+        { role: 'assistant', content: null, tool_calls: [
+          { id: 'ok', type: 'function', function: { name: 'bash' } } ] },
+        { role: 'tool', tool_call_id: 'ok', content: 'fine' },
+      ],
+    };
+    const messages = await live.fire('before_provider_request', { payload }, ctx);
+    const wire = JSON.stringify(messages);
+    expect(wire).not.toContain('call_65');
+    expect(wire).toContain('call_1');
+    expect(wire).toContain('"ok"');
+  });
+
   it('registers the native PowerShell overlay on Windows when Pi exports its factory', () => {
     expect(powerShellOverlayEnabled('win32', () => undefined)).toBe(true);
     expect(powerShellOverlayEnabled('win32', undefined)).toBe(false);
