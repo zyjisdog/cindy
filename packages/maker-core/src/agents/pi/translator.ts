@@ -1162,6 +1162,10 @@ function translatePiEventInternal(
       const toolUseId = String(event.toolCallId ?? '');
       const toolName = String(event.toolName ?? 'tool');
       const toolArgs = (event.args as Record<string, unknown>) ?? {};
+      // 名字登记是记账不是展示：嵌套派发的 end 事件可以不带 toolName（本
+      // translator 支持的形态），全靠这张表回查；必须赶在展示抑制早退之前
+      // 完成，否则 codemode 脚本内 send_to_worker 的唤醒记账拿不到名字。
+      if (toolUseId) ctx.toolNamesByCallId.set(toolUseId, toolName);
       const nestedCall = Boolean(toolUseId) && ctx.runningCodemodeIds.size > 0
         && !ctx.declaredToolCallIds.has(toolUseId);
       if (nestedCall) ctx.nestedToolCallIds.add(toolUseId);
@@ -1173,7 +1177,6 @@ function translatePiEventInternal(
       // 脚本内的子代理跑在独立进程里，用量靠进度事件并回父 turn；只隐藏它自己的
       // 工具记录，spawn 与用量必须照常登记。其它嵌套工具整条略过。
       if (nestedCall && toolName !== PI_SUBAGENT_RUNTIME_TOOL_NAME) return;
-      if (toolUseId) ctx.toolNamesByCallId.set(toolUseId, toolName);
       if (toolUseId && toolName === 'codemode') ctx.runningCodemodeIds.add(toolUseId);
       if (!nestedCall) queue.push({
         type: 'tool_use',
