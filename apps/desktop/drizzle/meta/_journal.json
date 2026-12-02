@@ -1055,148 +1055,155 @@
     {
       "idx": 150,
       "version": "6",
-      "when": 1794475336153,
-      "tag": "0150_broken_supernaut",
+      "when": 1794318265219,
+      "tag": "0150_classy_the_renegades",
       "breakpoints": true
     },
     {
       "idx": 151,
       "version": "6",
-      "when": 1794981740308,
-      "tag": "0151_opposite_nightcrawler",
+      "when": 1794475336153,
+      "tag": "0151_broken_supernaut",
       "breakpoints": true
     },
     {
       "idx": 152,
       "version": "6",
-      "when": 1794990451308,
-      "tag": "0152_schedule_pr_trigger",
+      "when": 1794981740308,
+      "tag": "0152_opposite_nightcrawler",
       "breakpoints": true
     },
     {
       "idx": 153,
       "version": "6",
-      "when": 1795070787385,
-      "tag": "0153_schedule_inherited_project",
+      "when": 1794990452308,
+      "tag": "0153_schedule_pr_trigger",
       "breakpoints": true
     },
     {
       "idx": 154,
       "version": "6",
-      "when": 1795082828685,
-      "tag": "0154_daily_token_attribution",
+      "when": 1795070788385,
+      "tag": "0154_schedule_inherited_project",
       "breakpoints": true
     },
     {
       "idx": 155,
       "version": "6",
-      "when": 1795129008697,
-      "tag": "0155_account_usage_first_day",
+      "when": 1795082829685,
+      "tag": "0155_daily_token_attribution",
       "breakpoints": true
     },
     {
       "idx": 156,
       "version": "6",
-      "when": 1795157998457,
-      "tag": "0156_schedule_primary_host",
+      "when": 1795129009697,
+      "tag": "0156_account_usage_first_day",
       "breakpoints": true
     },
     {
       "idx": 157,
       "version": "6",
-      "when": 1795171167620,
-      "tag": "0157_promote_orca_side_chat",
+      "when": 1795157999457,
+      "tag": "0157_schedule_primary_host",
       "breakpoints": true
     },
     {
       "idx": 158,
       "version": "6",
-      "when": 1795172272030,
-      "tag": "0158_close_linked_side_chat",
+      "when": 1795171168620,
+      "tag": "0158_promote_orca_side_chat",
       "breakpoints": true
     },
     {
       "idx": 159,
       "version": "6",
-      "when": 1795313450815,
-      "tag": "0159_restore_native_usage_currency",
+      "when": 1795172273030,
+      "tag": "0159_close_linked_side_chat",
       "breakpoints": true
     },
     {
       "idx": 160,
       "version": "6",
-      "when": 1795316253442,
-      "tag": "0160_native_usage_amount_metadata",
+      "when": 1795313450815,
+      "tag": "0160_restore_native_usage_currency",
       "breakpoints": true
     },
     {
       "idx": 161,
       "version": "6",
-      "when": 1795331402882,
-      "tag": "0161_schedule_model_group",
+      "when": 1795316253442,
+      "tag": "0161_native_usage_amount_metadata",
       "breakpoints": true
     },
     {
       "idx": 162,
       "version": "6",
-      "when": 1795500186895,
-      "tag": "0162_schedule_mr_observation",
+      "when": 1795331402882,
+      "tag": "0162_schedule_model_group",
       "breakpoints": true
     },
     {
       "idx": 163,
       "version": "6",
-      "when": 1795673064479,
-      "tag": "0163_purge_deleted_task_history",
+      "when": 1795500186895,
+      "tag": "0163_schedule_mr_observation",
       "breakpoints": true
     },
     {
       "idx": 164,
+      "tag": "0164_purge_deleted_task_history",
+      "when": 1795673064479,
       "version": "6",
-      "when": 1795734712882,
-      "tag": "0164_flat_prism",
       "breakpoints": true
     },
     {
       "idx": 165,
+      "tag": "0165_flat_prism",
+      "when": 1795734712882,
       "version": "6",
-      "when": 1795753238037,
-      "tag": "0165_whole_nemesis",
       "breakpoints": true
     },
     {
       "idx": 166,
+      "tag": "0166_whole_nemesis",
+      "when": 1795753238037,
       "version": "6",
-      "when": 1795791851230,
-      "tag": "0166_schedule_revision",
       "breakpoints": true
     },
     {
       "idx": 167,
+      "tag": "0167_schedule_revision",
+      "when": 1795791851230,
       "version": "6",
-      "when": 1795848838423,
-      "tag": "0167_token_usage_harness",
       "breakpoints": true
     },
     {
       "idx": 168,
+      "tag": "0168_token_usage_harness",
+      "when": 1795848838423,
       "version": "6",
-      "when": 1795869340645,
-      "tag": "0168_acp_usage_reference_price",
       "breakpoints": true
     },
     {
       "idx": 169,
+      "tag": "0169_acp_usage_reference_price",
+      "when": 1795869340645,
       "version": "6",
-      "when": 1796045078282,
-      "tag": "0169_pending-session-model-choice",
       "breakpoints": true
     },
     {
       "idx": 170,
+      "tag": "0170_pending-session-model-choice",
+      "when": 1796045078282,
       "version": "6",
+      "breakpoints": true
+    },
+    {
+      "idx": 171,
+      "tag": "0171_subagent_transcript_entries",
       "when": 1796084739943,
-      "tag": "0170_subagent_transcript_entries",
+      "version": "6",
       "breakpoints": true
     }
   ]
