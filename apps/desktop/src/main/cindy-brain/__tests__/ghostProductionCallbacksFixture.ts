@@ -61,6 +61,9 @@ const productionIdentityDeps = {
   pluginPageActivityCleaner: null as ((pluginId: string, sourceKey: string) => Promise<void>) | null,
   // Broadcast refreshes the default-on snapshot the request path reads.
   setRuntimePluginDefaultsFrom: (): void => {},
+  // Side-effect-only singleton `broadcastGhostsChanged` clears when the roster
+  // changes; the slice never asserts on it.
+  paletteSkillListReuse: { clear: (): void => {} },
 };
 
 /**
