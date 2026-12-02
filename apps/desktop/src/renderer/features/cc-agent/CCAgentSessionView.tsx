@@ -7,6 +7,7 @@ import { getLiveErrorMessageClientId, type ChatMessage } from '@/lib/makerChatSt
 import { buildUserMessageAttachmentPayload } from '@/lib/messageAttachmentPayload';
 import { findDismissedErrorTailMessage, findErrorTailMessage } from '@/lib/errorTailMessage';
 import { PendingQueueBubble } from '@/components/chat/PendingQueueBubble';
+import { findStopIndex } from '@/components/new-chat/pendingQueueHold';
 import { McpAppPermissionPrompt } from '@/components/chat/McpAppPermissionPrompt';
 import { PluginUiEnablePrompt } from '@/components/new-chat/PluginUiEnablePrompt';
 import { McpSetupPrompt, useMcpSetupRequest } from '@/components/new-chat/McpSetupPrompt';
@@ -2133,6 +2134,7 @@ function CCAgentSessionContent({
     queueInteractionLocks,
     queueAbortPending,
     resumeQueue,
+    setQueueHold,
     moveQueueItem,
     setQueueEditLock,
     removeFromQueue,
@@ -6552,6 +6554,7 @@ function CCAgentSessionContent({
     })),
     ...pendingQueue.map((entry) => entry.chatMessage),
   ], [pendingQueue, unsentInputs]);
+  const queueStopIndex = findStopIndex(pendingQueue);
   const pendingQueueClientIds = useMemo(() => pendingQueue.map((entry) => entry.clientId), [pendingQueue]);
   const pendingAskSourceTarget = useMemo(() => {
     if (!pendingAskUser) return null;
@@ -6580,6 +6583,7 @@ function CCAgentSessionContent({
         .catch(() => toast.error(t('newChat.remoteOutbox.other')));
     };
     return entry ? <PendingQueueBubble pluginUi={pluginUi} entry={entry} sessionId={sessionId} index={index} count={pendingQueue.length}
+      stopIndex={queueStopIndex} onHold={setQueueHold} onReleaseHold={() => setQueueHold(null)}
       editingClientId={activeQueueComposerEdit?.clientId ?? null}
       steeringClientIds={steeringQueueClientIds} editLocks={queueEditLocks} interactionLocks={queueInteractionLocks}
       readOnly={readOnly || queueAbortPending}
