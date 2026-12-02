@@ -208,7 +208,7 @@ CREATE TABLE subagent_runs (
   rewind_at INTEGER,
   deleted_at INTEGER
 );
-${fs.readFileSync(path.resolve('drizzle/0170_subagent_transcript_entries.sql'), 'utf8')}
+${fs.readFileSync(path.resolve('drizzle/0171_subagent_transcript_entries.sql'), 'utf8')}
 CREATE TABLE im_bindings (
   channel TEXT NOT NULL,
   bot_context_id TEXT NOT NULL,

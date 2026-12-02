@@ -240,10 +240,10 @@ describe('native usage currency upgrade', () => {
         const dir = mkdtempSync(path.join(tmpdir(), 'cindy-usage-currency-migration-'));
         try {
           mkdirSync(path.join(dir, 'scripts'));
-          const migration = listMigrations(drizzleDir()).find((item) => item.seq === 159)!;
+          const migration = listMigrations(drizzleDir()).find((item) => item.seq === 160)!;
           copyFileSync(migration.sqlPath, path.join(dir, migration.fileName));
           copyFileSync(migration.tsScriptPath!, path.join(dir, 'scripts', path.basename(migration.tsScriptPath!)));
-          runMigrationReplay(db, { drizzleDir: dir, currentVersion: 158 });
+          runMigrationReplay(db, { drizzleDir: dir, currentVersion: 159 });
         } finally { rmSync(dir, { recursive: true, force: true }); }
       };
       replay();
@@ -267,7 +267,7 @@ describeMigrationReplay('existing side-chat teams', () => {
     const oldMigrations = mkdtempSync(path.join(tmpdir(), 'cindy-previous-side-chat-migration-'));
     try {
       const oldName = '0156_promote_orca_side_chat';
-      const newName = '0157_promote_orca_side_chat';
+      const newName = '0158_promote_orca_side_chat';
       mkdirSync(path.join(oldMigrations, 'scripts'));
       copyFileSync(path.join(drizzleDir(), newName + '.sql'), path.join(oldMigrations, oldName + '.sql'));
       copyFileSync(
@@ -315,24 +315,23 @@ describeMigrationReplay('existing side-chat teams', () => {
         INSERT INTO orca_workers VALUES ('worker', 'team-live'), ('failed-worker', 'team-failed'), ('legacy-worker', 'team-legacy');
       `);
       if (columnPresent) db.exec('ALTER TABLE sessions ADD side_chat_promoted integer DEFAULT false NOT NULL');
-      const replay = runMigrationReplay(db, { drizzleDir: drizzleDir(), currentVersion: 155 });
+      const replay = runMigrationReplay(db, { drizzleDir: drizzleDir(), currentVersion: 156 });
       expect(replay.applied.map(migration => migration.fileName)).toEqual([
-        '0156_schedule_primary_host.sql',
-        '0157_promote_orca_side_chat.sql',
-        '0158_close_linked_side_chat.sql',
-        '0159_restore_native_usage_currency.sql',
-        '0160_native_usage_amount_metadata.sql',
-        '0161_schedule_model_group.sql',
-        '0162_schedule_mr_observation.sql',
-        '0163_purge_deleted_task_history.sql',
-        '0164_flat_prism.sql',
-        '0165_whole_nemesis.sql',
-        '0166_schedule_revision.sql',
-        '0167_token_usage_harness.sql',
-        '0168_acp_usage_reference_price.sql',
-        '0169_pending-session-model-choice.sql',
-        '0170_subagent_transcript_entries.sql',
-        '0172_classy_the_renegades.sql',
+        '0157_schedule_primary_host.sql',
+        '0158_promote_orca_side_chat.sql',
+        '0159_close_linked_side_chat.sql',
+        '0160_restore_native_usage_currency.sql',
+        '0161_native_usage_amount_metadata.sql',
+        '0162_schedule_model_group.sql',
+        '0163_schedule_mr_observation.sql',
+        '0164_purge_deleted_task_history.sql',
+        '0165_flat_prism.sql',
+        '0166_whole_nemesis.sql',
+        '0167_schedule_revision.sql',
+        '0168_token_usage_harness.sql',
+        '0169_acp_usage_reference_price.sql',
+        '0170_pending-session-model-choice.sql',
+        '0171_subagent_transcript_entries.sql',
       ]);
       expect(columnNames(db, 'schedules')).toContain('model_group');
       expect(columnNames(db, 'schedules')).toContain('schedule_revision');
@@ -565,8 +564,7 @@ describeMigrationReplay('migration replay', () => {
         db.exec(readFileSync(path.join(drizzleDir(), '0045_living_namor.sql'), 'utf-8'));
         const result = runMigrationReplay(db, { drizzleDir: drizzleDir(), currentVersion: 124 });
         expect(result.applied.map((migration) => migration.seq)).toEqual([
-          125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 142,
-          143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, 163, 164, 165, 166, 167, 168, 169, 170, 172,
+          125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, 163, 164, 165, 166, 167, 168, 169, 170, 171,
         ]);
         expect(columnNames(db, 'chat_cache_rooms')).toEqual(['namespace', 'room_id', 'state', 'version']);
         expect(columnNames(db, 'sessions')).toContain('scheduled_model_baseline');
@@ -746,7 +744,7 @@ describeMigrationReplay('migration replay', () => {
       db.exec(readFileSync(path.join(drizzleDir(), '0045_living_namor.sql'), 'utf-8'));
       const result = runMigrationReplay(db, { drizzleDir: drizzleDir(), currentVersion: 129 });
       expect(result.applied.map((migration) => migration.seq)).toEqual([
-        130, 131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, 163, 164, 165, 166, 167, 168, 169, 170, 172,
+        130, 131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, 163, 164, 165, 166, 167, 168, 169, 170, 171,
       ]);
       expect(columnNames(db, 'sessions')).toContain('notifications_muted');
       // 存量任务全部回填为「未静音」：升级不能替用户少发提醒。
@@ -1262,8 +1260,8 @@ describeMigrationReplay('migration replay', () => {
         CREATE TABLE daily_model_usage (input_tokens INTEGER, cost_amount REAL${alreadyPresent ? ', acp_missing_price INTEGER' : ''});
         INSERT INTO daily_model_usage VALUES (12, 0.75${alreadyPresent ? ', 1' : ''});
       `);
-      const replay = runMigrationReplay(db, { drizzleDir: drizzleDir(), currentVersion: 164 });
-      expect(replay.applied.map((migration) => migration.seq)).toEqual([165, 166, 167, 168, 169, 170]); 172,
+      const replay = runMigrationReplay(db, { drizzleDir: drizzleDir(), currentVersion: 165 });
+      expect(replay.applied.map((migration) => migration.seq)).toEqual([166, 167, 168, 169, 170, 171]);
       expect(db.prepare('SELECT schedule_revision FROM schedules').pluck().get()).toBe(alreadyPresent ? 5 : 0);
       expect(db.prepare('SELECT input_tokens, cost_amount, acp_missing_price FROM daily_model_usage').get()).toEqual({
         input_tokens: 12, cost_amount: 0.75, acp_missing_price: alreadyPresent ? 1 : null,
@@ -1286,8 +1284,8 @@ describeMigrationReplay('migration replay', () => {
         CREATE TABLE migration_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
         CREATE TABLE migration_history (seq INTEGER PRIMARY KEY, file_name TEXT NOT NULL, content_hash TEXT NOT NULL, applied_at INTEGER NOT NULL);
       `);
-      db.exec(readFileSync(path.join(drizzleDir(), '0154_daily_token_attribution.sql'), 'utf-8'));
-      db.exec(readFileSync(path.join(drizzleDir(), '0155_account_usage_first_day.sql'), 'utf-8'));
+      db.exec(readFileSync(path.join(drizzleDir(), '0155_daily_token_attribution.sql'), 'utf-8'));
+      db.exec(readFileSync(path.join(drizzleDir(), '0156_account_usage_first_day.sql'), 'utf-8'));
       db.exec(`CREATE TABLE auxiliary_usage_receipts (
         receipt_id TEXT PRIMARY KEY, provider_id TEXT NOT NULL, model TEXT NOT NULL, source TEXT NOT NULL,
         session_id TEXT, transport TEXT NOT NULL, day TEXT NOT NULL, recorded_at INTEGER NOT NULL,
@@ -1302,7 +1300,7 @@ describeMigrationReplay('migration replay', () => {
       db.prepare('INSERT INTO auxiliary_usage_receipts VALUES(?,?,?,?,?,?,?,?,?,?,?,?)').run(
         'aux-1', 'xd', 'gpt-5.4', 'title', null, 'http', '2026-11-27', 1000, 50, 10, 0, 0,
       );
-      runMigrationReplay(db, { drizzleDir: drizzleDir(), currentVersion: 166 });
+      runMigrationReplay(db, { drizzleDir: drizzleDir(), currentVersion: 167 });
       expect(db.prepare('SELECT * FROM daily_token_attribution').all()).toEqual([{
         day: '2026-11-27', provider: 'xd', billing_source: 'cindy-ai', model: 'gpt-5.4', harness: 'unknown',
         input_tokens: 100, output_tokens: 20, cache_read_tokens: 30, cache_create_tokens: 5,
