@@ -750,7 +750,7 @@ function loadRejectedToolCallFilter(): (
 // shortening, so the test observes the payload handed to the provider hook.
 function loadRejectedRequestHooks(): Map<string, (event: any, ctx: any) => any> {
   const source = CINDY_BRIDGE_EXTENSION_SOURCE;
-  const helperStart = source.indexOf('function boundedChatToolIds(');
+  const helperStart = source.indexOf('function completeChatToolHistory(');
   const helperEnd = source.indexOf('async function nativeFastPayload(', helperStart);
   const hookStart = source.lastIndexOf('const REJECTED_TOOL_CALL_LIMIT');
   const hookEnd = source.indexOf('  const mcpGateway', hookStart);
@@ -2151,8 +2151,8 @@ describe('cindy-bridge extension source', () => {
       messages: [
         { role: 'user', content: 'go' },
         { role: 'assistant', content: null, tool_calls: [
-          { id: longId, type: 'function' },
-          { id: 'ok', type: 'function' },
+          { id: longId, type: 'function', function: { name: 'codemode' } },
+          { id: 'ok', type: 'function', function: { name: 'read' } },
         ] },
         { role: 'tool', tool_call_id: longId, content: rejectionText },
         { role: 'tool', tool_call_id: 'ok', content: 'ordinary failure' },
@@ -2160,7 +2160,7 @@ describe('cindy-bridge extension source', () => {
     });
     const expectedMessages = [
       { role: 'user', content: 'go' },
-      { role: 'assistant', content: null, tool_calls: [{ id: 'ok', type: 'function' }] },
+      { role: 'assistant', content: null, tool_calls: [{ id: 'ok', type: 'function', function: { name: 'read' } }] },
       { role: 'tool', tool_call_id: 'ok', content: 'ordinary failure' },
     ];
     const model = { api: 'openai-completions', compat: { maxToolCallIdLength: 64 } };

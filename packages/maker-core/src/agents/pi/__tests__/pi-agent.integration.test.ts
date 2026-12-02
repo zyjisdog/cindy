@@ -88,6 +88,14 @@ function jsonStringContent(value: string): string {
   return JSON.stringify(value).slice(1, -1);
 }
 
+// Codemode appends its own prompt guidelines; task-fragment assertions compare the
+// stable task prompt rather than freezing Pi's built-in tool instructions.
+function withoutCodemodeGuidelines(system: string): string {
+  return system.split('\n').filter((line) =>
+    !/^- (?:Put independent tool calls|A codemode script)\b/.test(line),
+  ).join('\n');
+}
+
 const noopLogger: Logger = {
   trace: () => {},
   debug: () => {},
@@ -494,7 +502,7 @@ describe.skipIf(!piAvailable)('PiAgent integration (real pi binary + fake gatewa
       const requests = seenRequests.slice(offset).map(request => JSON.parse(request.body));
       expect(requests).toHaveLength(2);
       expect(requests[0].tools).toContainEqual(expect.objectContaining({
-        name: 'subagent', description: 'SYNTHETIC_USER_SUBAGENT_11339',
+        name: 'subagent', description: expect.stringContaining('SYNTHETIC_USER_SUBAGENT_11339'),
       }));
       expect(JSON.stringify(requests[1].messages)).toContain('synthetic-user-result-11339');
       if (enabled) expect(requests[0].tools).toContainEqual(expect.objectContaining({ name: 'cindy_subagent' }));
@@ -772,9 +780,14 @@ describe.skipIf(!piAvailable)('PiAgent integration (real pi binary + fake gatewa
         },
       });
       expect((await done)?.data).toMatchObject({ status: 'completed' });
-      expect(payloads).toEqual([expect.objectContaining({ phase: 'payload', failure: 'request-too-large' })]);
-      expect(JSON.stringify(payloads).length).toBeLessThan(1024);
+      expect(payloads).toHaveLength(1);
+      const payload = payloads[0] as { phase?: string; failure?: string; request?: unknown; retained?: unknown };
+      expect(payload).toMatchObject({ phase: 'payload' });
+      expect(payload).not.toHaveProperty('failure');
+      expect(JSON.stringify(payload.request)).toContain('__cindy_retained__');
+      expect(JSON.stringify(payload.retained)).toContain('tool-retention');
       expect(seenRequests.slice(before)).toHaveLength(1);
+      expect(JSON.stringify(payload).length).toBeLessThan(4 * 1024 * 1024);
     } finally {
       await handle?.close();
       rmSync(workingDir, { recursive: true, force: true });
@@ -873,7 +886,9 @@ describe.skipIf(!piAvailable)('PiAgent integration (real pi binary + fake gatewa
           expect(JSON.stringify(body.messages)).not.toContain('EARLY {{literal}} FRAGMENT');
         } finally { await handle.close(); }
       }
-      expect(systems[1]).toBe(systems[0] + '\n\n' + early + '\n\nLATE FRAGMENT');
+      expect(withoutCodemodeGuidelines(systems[1])).toBe(
+        withoutCodemodeGuidelines(systems[0]) + '\n\n' + early + '\n\nLATE FRAGMENT',
+      );
     } finally { rmSync(workingDir, { recursive: true, force: true }); }
   });
 
@@ -920,8 +935,10 @@ describe.skipIf(!piAvailable)('PiAgent integration (real pi binary + fake gatewa
         expect(existsSync(promptFile)).toBe(false);
         handle = undefined;
       }
-      expect(systems[0]).toBe(systems[1] + '\n\n' + fragment);
-      expect(systems[2]).toBe(systems[0]);
+      expect(withoutCodemodeGuidelines(systems[0])).toBe(
+        withoutCodemodeGuidelines(systems[1]) + '\n\n' + fragment,
+      );
+      expect(withoutCodemodeGuidelines(systems[2])).toBe(withoutCodemodeGuidelines(systems[0]));
     } finally {
       await handle?.close();
       rmSync(workingDir, { recursive: true, force: true });
@@ -3809,15 +3826,18 @@ describe.skipIf(!piAvailable)('PiAgent integration (real pi binary + fake gatewa
           anthropicStreamBody('timeout turn finished'),
         );
         const reqBefore = seenRequests.length;
+        const deps = buildDeps();
+        deps.resolvePiAgentHome = () => path.join(workingDir, 'agent');
         const { resolverTools, finalText } = await runPermissionTurn({
           sessionId: 'perm-bash-timeout',
           workingDir,
           permissionMode: 'bypassPermissions',
           resolverBehavior: 'deny',
+          deps,
         });
         expect(resolverTools).toEqual([]);
         const followUp = seenRequests.slice(reqBefore).map((r) => r.body);
-        expect(followUp.some((body) => body.includes('Command timed out after 1 seconds'))).toBe(
+        expect(followUp.some((body) => body.includes('Command timed out after 1 seconds')), JSON.stringify(followUp)).toBe(
           true,
         );
         expect(finalText).toContain('timeout turn finished');
@@ -3835,6 +3855,7 @@ describe.skipIf(!piAvailable)('PiAgent integration (real pi binary + fake gatewa
       const workingDir = mkdtempSync(path.join(tmpdir(), 'pi-env-isolation-'));
       try {
         const deps = buildDeps();
+        deps.resolvePiAgentHome = () => path.join(workingDir, 'agent');
         deps.preparePiExtraSpawnConfig = async () => ({
           mcpBridge: { token: '', servers: [] },
           mcpEnv: { CINDY_PI_REMOTE_MCP_SECRET_0: 'remote-mcp-secret-canary' },
