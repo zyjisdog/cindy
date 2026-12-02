@@ -750,11 +750,25 @@ function loadRejectedToolCallFilter(): (
   if (start < 0 || end <= start) {
     throw new Error('rejected tool call filter was not found in the generated bridge');
   }
-  return new Function(
+  const joinTextBlocks = (content: any): string => (Array.isArray(content) ? content : [])
+    .filter((block: any) => block && block.type === 'text' && typeof block.text === 'string')
+    .map((block: any) => block.text)
+    .join('\n')
+    .trim();
+  // 校验前缀与文本提取由生产调用点从闭包注入（切片装载拿不到闭包常量），
+  // 测试侧传入与生产 tool_result 记录器一致的字面量与提取逻辑。
+  const raw = new Function(
     `${ts.transpileModule(source.slice(start, end), {
       compilerOptions: { module: ts.ModuleKind.None, target: ts.ScriptTarget.ES2022 },
     }).outputText}; return dropRejectedToolCalls;`,
-  )() as (payload: any, rejectedIds: Set<string>) => any;
+  )() as (
+    payload: any,
+    rejectedIds: Set<string>,
+    prefix: string,
+    join: (content: any) => string,
+  ) => any;
+  return (payload: any, rejectedIds: Set<string>) =>
+    raw(payload, rejectedIds, 'Validation failed for tool "', joinTextBlocks);
 }
 
 // Load the generated bridge's real native hooks, including the Chat wire ID
@@ -2120,7 +2134,7 @@ describe('cindy-bridge extension source', () => {
           { type: 'text', text: 'trying' },
           { type: 'tool_use', id: 'call_bad', name: 'codemode', input: { '': '' } },
         ] },
-        { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'call_bad', content: 'invalid' }] },
+        { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'call_bad', content: 'Validation failed for tool "codemode": bad' }] },
         { role: 'assistant', content: [{ type: 'tool_use', id: 'call_ok', name: 'bash', input: { command: 'ls' } }] },
         { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'call_ok', content: 'a.txt' }] },
       ],
@@ -2139,7 +2153,7 @@ describe('cindy-bridge extension source', () => {
     const chat = {
       messages: [
         { role: 'assistant', content: null, tool_calls: [{ id: 'call_bad', type: 'function' }] },
-        { role: 'tool', tool_call_id: 'call_bad', content: 'invalid' },
+        { role: 'tool', tool_call_id: 'call_bad', content: 'Validation failed for tool "codemode": bad' },
         { role: 'assistant', content: null, tool_calls: [{ id: 'call_ok', type: 'function' }] },
       ],
     };
@@ -2162,7 +2176,7 @@ describe('cindy-bridge extension source', () => {
       input: [
         { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'go' }] },
         { type: 'function_call', call_id: 'call_bad', name: 'codemode', arguments: '{' },
-        { type: 'function_call_output', call_id: 'call_bad', output: 'Validation failed' },
+        { type: 'function_call_output', call_id: 'call_bad', output: 'Validation failed for tool "codemode": bad' },
         { type: 'function_call', call_id: 'call_ok', name: 'bash', arguments: '{"command":"ls"}' },
         { type: 'function_call_output', call_id: 'call_ok', output: 'a.txt' },
       ],
@@ -2176,7 +2190,7 @@ describe('cindy-bridge extension source', () => {
     const chatWithText = {
       messages: [
         { role: 'assistant', content: '先说明一下现状。', tool_calls: [{ id: 'call_bad', type: 'function' }] },
-        { role: 'tool', tool_call_id: 'call_bad', content: 'invalid' },
+        { role: 'tool', tool_call_id: 'call_bad', content: 'Validation failed for tool "codemode": bad' },
       ],
     };
     expect(filter(chatWithText, rejected).messages).toEqual([
@@ -2208,7 +2222,7 @@ describe('cindy-bridge extension source', () => {
           { functionCall: { id: 'call_ok', name: 'bash', args: {} } },
         ] },
         { role: 'user', parts: [
-          { functionResponse: { id: 'call_bad', name: 'codemode', response: { error: 'Validation failed' } } },
+          { functionResponse: { id: 'call_bad', name: 'codemode', response: { error: 'Validation failed for tool "codemode": bad' } } },
           { functionResponse: { id: 'call_ok', name: 'bash', response: { output: 'a.txt' } } },
         ] },
       ],
@@ -2240,6 +2254,58 @@ describe('cindy-bridge extension source', () => {
       contents: [{ role: 'model', parts: [{ functionCall: { name: 'codemode', args: {} } }] }],
     };
     expect(filter(noIdsInput, rejected)).toBe(noIdsInput);
+  });
+
+  it('keeps legitimate turns that reuse a rejected tool call id (greptile P1)', () => {
+    // 测试价值：纯过滤函数的可观察结果——同 ID 跨轮复用时，只有携带校验失败证据
+    // 的那一对被删，之前/之后的合法调用与结果保留。Bug 依据：拒收记录按 ID 记账，
+    // 而 glm/deepseek 会重复发同 ID(completeChatToolHistory 因此按出现次序配对)，
+    // 裸 ID 拉黑会把成功执行也剪掉，模型看不到已经成功的结果。最小失败输入：
+    // 同 ID 三次调用，中间一次的结果是 Pi 校验失败文本。tier: unit。
+    const filter = loadRejectedToolCallFilter();
+    const rejected = new Set(['call_dup']);
+    const validation = 'Validation failed for tool "codemode": bad';
+    const call = { id: 'call_dup', type: 'function', function: { name: 'codemode' } };
+    const chat = {
+      messages: [
+        { role: 'user', content: 'q1' },
+        { role: 'assistant', content: null, tool_calls: [call] },
+        { role: 'tool', tool_call_id: 'call_dup', content: 'first ok' },
+        { role: 'assistant', content: null, tool_calls: [call] },
+        { role: 'tool', tool_call_id: 'call_dup', content: validation },
+        { role: 'assistant', content: null, tool_calls: [call] },
+        { role: 'tool', tool_call_id: 'call_dup', content: 'retried ok' },
+      ],
+    };
+    const out = filter(chat, rejected);
+    expect(out.messages.map((message: any) => message.content)).toEqual([
+      'q1', null, 'first ok', null, 'retried ok',
+    ]);
+    // 三次调用中只删中间那对：前后两次的调用与结果都保留。
+    expect(out.messages.filter((message: any) => message.role === 'assistant').length).toBe(2);
+  });
+
+  it('keeps a reused id in Google contents when the response carries no rejection evidence', () => {
+    const filter = loadRejectedToolCallFilter();
+    const rejected = new Set(['call_dup']);
+    const validation = 'Validation failed for tool "codemode": bad';
+    const google = {
+      contents: [
+        { role: 'user', parts: [{ text: 'q' }] },
+        { role: 'model', parts: [{ functionCall: { id: 'call_dup', name: 'codemode', args: {} } }] },
+        { role: 'user', parts: [{ functionResponse: { id: 'call_dup', name: 'codemode', response: 'first ok' } }] },
+        { role: 'model', parts: [{ functionCall: { id: 'call_dup', name: 'codemode', args: {} } }] },
+        { role: 'user', parts: [{ functionResponse: { id: 'call_dup', name: 'codemode', response: { error: validation } } }] },
+      ],
+    };
+    const out = filter(google, rejected);
+    expect(out.contents).toEqual([
+      { role: 'user', parts: [{ text: 'q' }] },
+      { role: 'model', parts: [{ functionCall: { id: 'call_dup', name: 'codemode', args: {} } }] },
+      { role: 'user', parts: [{ functionResponse: { id: 'call_dup', name: 'codemode', response: 'first ok' } }] },
+    ]);
+    // 失败对的 parts 被剪空后，那个 model 轮一并删除。
+    expect(out.contents.length).toBe(3);
   });
 
   it('excludes a persisted native tool rejection from the first request after restart (pi#12150)', async () => {
