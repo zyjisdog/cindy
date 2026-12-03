@@ -605,7 +605,11 @@ export function registerSkillhubIpc(options: RegisterSkillhubIpcOptions): void {
         return { success: false, error: 'Cindy built-in Skills are read-only' };
       }
       const result = await writeSkillFile(params);
-      if (result.success) bumpSkillFactsGeneration();
+      // 本地适配：写成功后既丢 facts 缓存，也让调色板名单立刻重扫（无输入框时同样要收）。
+      if (result.success) {
+        bumpSkillFactsGeneration();
+        broadcastLocalChange();
+      }
       return result;
     },
   );
