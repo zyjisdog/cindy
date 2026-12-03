@@ -52,7 +52,8 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
-  await rm(logDir, { recursive: true, force: true });
+  // Windows 上杀树后句柄释放滞后，并发批次里 rm 会碰到 EBUSY；重试即可，断言不动。
+  await rm(logDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
 });
 
 function buildService(
