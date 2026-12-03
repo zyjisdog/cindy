@@ -1,8 +1,8 @@
 {
   "version": "6",
   "dialect": "sqlite",
-  "id": "13b1719f-e20d-423d-bf07-cb50c4796e9c",
-  "prevId": "bf760ffb-b44b-4425-bc29-65dcede97952",
+  "id": "bf760ffb-b44b-4425-bc29-65dcede97952",
+  "prevId": "d917d993-dd4d-4547-84ba-a4636a221f7d",
   "tables": {
     "account_usage_snapshots": {
       "name": "account_usage_snapshots",
@@ -6243,14 +6243,6 @@
         },
         "side_chat_promoted": {
           "name": "side_chat_promoted",
-          "type": "integer",
-          "primaryKey": false,
-          "notNull": true,
-          "autoincrement": false,
-          "default": false
-        },
-        "side_chat_close_pending": {
-          "name": "side_chat_close_pending",
           "type": "integer",
           "primaryKey": false,
           "notNull": true,

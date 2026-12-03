@@ -1,8 +1,8 @@
 {
   "version": "6",
   "dialect": "sqlite",
-  "id": "b11f478d-1cd5-4aec-bebb-423047da9fe0",
-  "prevId": "0f15935b-db8f-4d08-9709-9ce774d036e8",
+  "id": "0f15935b-db8f-4d08-9709-9ce774d036e8",
+  "prevId": "6af9854d-342b-40b4-b44d-5d00ae72f1d3",
   "tables": {
     "account_usage_snapshots": {
       "name": "account_usage_snapshots",
@@ -5257,13 +5257,6 @@
         },
         "effort": {
           "name": "effort",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false,
-          "autoincrement": false
-        },
-        "model_group": {
-          "name": "model_group",
           "type": "text",
           "primaryKey": false,
           "notNull": false,
