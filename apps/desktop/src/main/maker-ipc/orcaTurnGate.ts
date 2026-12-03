@@ -11,6 +11,22 @@ import {
 
 const log = createLogger('orca-turn-gate');
 
+/** 判定请求所需的 maker 形状（跟随 requestUtilityText 的首个参数）。 */
+export type TurnGateMaker = Parameters<typeof requestUtilityText>[0];
+
+let turnGateMakerProvider: (() => TurnGateMaker) | null = null;
+
+/**
+ * 注入 maker 取用器，由桌面主装配（maker-host/index）启动时注册。
+ *
+ * 本模块若直接（哪怕动态）import maker-host，整棵桌面主模块图会被拉进
+ * 宿主图，违反 hostDesktopSourceContracts guard 的分层契约（#12418 教训）。
+ * 未注册（宿主进程尚未装配 maker）时判定按不可用放行。
+ */
+export function setOrcaTurnGateMakerProvider(provider: (() => TurnGateMaker) | null): void {
+  turnGateMakerProvider = provider;
+}
+
 /**
  * 判定器预算。取 10 秒:这是「收口最多等多久」的产品阈值,不是模型平均延迟。
  * 超时一律放行——卡住会话的代价高于放过一句假话。
@@ -185,9 +201,15 @@ async function judgeOneText(params: {
   timeoutMs: number;
 }): Promise<DispatchClaimVerdict> {
   try {
-    // 动态取 maker：静态 import 会把整棵 maker-host 模块图拉进任何间接引用
-    // 本模块的测试里（它们的 orcaTeamStore mock 不全），collect 阶段就会失败。
-    const { getMaker } = await import('../maker-host/index.js');
+    // maker 由宿主装配注入（setOrcaTurnGateMakerProvider）：本模块若直接
+    // import maker-host，整棵桌面主模块图会经宿主图被拉进 bundle。
+    const getMaker = turnGateMakerProvider;
+    if (!getMaker) {
+      log.info('orca turn gate judge unavailable', {
+        error: 'maker provider not registered',
+      });
+      return 'unavailable';
+    }
     const result = await requestUtilityTextWithinTimeout(
       (signal) =>
         requestUtilityText(
@@ -376,6 +398,29 @@ export async function evaluateTurnGate(input: {
   if (verdict !== 'claim') return undefined;
   if (!consumeDispatchClaimReminder(input.leadSessionId, input.turnSeq)) return undefined;
   return JUDGED_CLAIM_REASON;
+}
+
+/**
+ * 引擎侧 Stop hook 转发层的判定入口签名（maker-host/claude-hooks/orca-turn-gate-hook.ts
+ * 的 setOrcaTurnGateEvaluator 同形）。这里只声明类型，不引入那个模块。
+ */
+export type OrcaTurnGateStopHookBinding = (
+  next: ((sessionId: string, finalText: string | undefined) => Promise<string | undefined>) | null,
+) => void;
+
+/**
+ * orcaTeamService 对闸门实现的依赖端口。orcaTeamService 会被宿主侧模块
+ * （apps/host auto-resume）间接加载，静态引入闸门会把整棵桌面主树
+ * （cindy-brain → maker-host → register）拖进宿主 bundle，违反宿主源码契约
+ * （hostDesktopSourceContracts.guard）。桌面装配点（maker-ipc/register.ts）
+ * 负责接线；宿主侧不接线时判定一律放行。
+ */
+export interface OrcaTurnGatePort {
+  evaluateTurnGate: typeof evaluateTurnGate;
+  noteTurnEvent: typeof noteTurnEvent;
+  currentTurnSeq: typeof currentTurnSeq;
+  forgetTurnGate: typeof forgetTurnGate;
+  setStopHookEvaluator: OrcaTurnGateStopHookBinding;
 }
 
 export { MAX_PRIOR_DISPATCH_LINES, JUDGE_TEXT_LIMIT };

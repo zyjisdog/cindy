@@ -1,4 +1,5 @@
 import { applyProjectDirectoriesForTurn } from '../projectDirectoryRuntime.js';
+import { setOrcaTurnGateMakerProvider } from '../maker-ipc/orcaTurnGate.js';
 import { evaluateOrcaTurnGate } from './claude-hooks/orca-turn-gate-hook.js';
 import { createOneShotUsageRecorder } from '../usage/auxiliaryUsage.js';
 import { attachmentPreservation, attachmentStorageRoots } from './oversized-attachment-recovery.js';
@@ -1060,6 +1061,10 @@ export function setMakerClientMode(active: boolean): void {
 export function isMakerClientMode(): boolean {
   return makerClientMode;
 }
+
+// orca 回合收口闸门按需取 maker：桌面装配启动时注册取用器，
+// 闸门模块不直接 import maker-host（会把整棵桌面主模块图拉进宿主图）。
+setOrcaTurnGateMakerProvider(getMaker);
 
 export function getMaker(): Maker {
   if (makerClientMode) {

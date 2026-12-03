@@ -5,8 +5,6 @@ const { requestUtilityText } = mocks;
 vi.mock('../../utility-model/oneShotCandidates.js', () => ({
   requestUtilityText: mocks.requestUtilityText,
 }));
-vi.mock('../../maker-host/index.js', () => ({ getMaker: () => ({}) }));
-
 import { noteLeadDispatchFact, resetDispatchClaimState } from '../orcaDispatchClaims.js';
 import {
   JUDGE_TEXT_LIMIT,
@@ -17,7 +15,9 @@ import {
   judgeDispatchClaim,
   markTurnGateHandled,
   noteTurnEvent,
+  setOrcaTurnGateMakerProvider,
   turnGateHandled,
+  type TurnGateMaker,
 } from '../orcaTurnGate.js';
 
 const WORKERS = [{ label: 'developer2', status: 'running' }];
@@ -26,6 +26,7 @@ beforeEach(() => {
   forgetTurnGate();
   resetDispatchClaimState();
   requestUtilityText.mockReset();
+  setOrcaTurnGateMakerProvider(() => ({}) as TurnGateMaker);
 });
 
 describe('turn numbering', () => {

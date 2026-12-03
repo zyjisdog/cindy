@@ -1306,7 +1306,18 @@ import {
   type WorkerReportReceipt,
   type WorkerTerminalTurnCapture,
   rebaseRestoredWorkerTerminal,
+  setOrcaTurnGatePort,
 } from './orcaTeamService.js';
+// 闸门端口接线：闸门实现与引擎 Stop hook 转发层只在桌面装配点静态引入
+// （见 OrcaTurnGatePort 的说明；orcaTeamService 本体不能静态引它们，
+// 否则宿主 bundle 会被拖进整棵桌面主树）。
+import {
+  currentTurnSeq,
+  evaluateTurnGate,
+  forgetTurnGate,
+  noteTurnEvent,
+} from './orcaTurnGate.js';
+import { setOrcaTurnGateEvaluator } from '../maker-host/claude-hooks/orca-turn-gate-hook.js';
 import {
   agentDeviceCatalogFailure,
   buildOrcaLeadSessionSnapshot,
@@ -18399,6 +18410,15 @@ export function registerMakerIpc(maker: Maker, options: RegisterMakerIpcOptions)
       inputCoordinator.mergeQueuedMessagesAtomically(sessionId, clientIds, buildReplacement).merged,
   };
 
+  // 闸门端口接线：桌面装配拥有闸门实现；宿主侧（auto-resume 间接加载的
+  // orcaTeamService）不接线，判定一律放行。
+  setOrcaTurnGatePort({
+    evaluateTurnGate,
+    noteTurnEvent,
+    currentTurnSeq,
+    forgetTurnGate,
+    setStopHookEvaluator: setOrcaTurnGateEvaluator,
+  });
   const orcaTeamService = createOrcaTeamService(orcaRemoteWorkers.wrapTeamDeps({
     captureControlAuthority: async () => (await captureOrcaTaskAuthority()).assertCurrent,
     // Queued dispatch acceptance and terminal-time retries land after this turn is gone.

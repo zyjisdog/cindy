@@ -5,7 +5,17 @@ import {readFileSync} from 'node:fs';
 import ts from 'typescript';
 import { AcceptedCallbackDispatchCancelled, runAcceptedCallback } from '../acceptedCallbackRunner';
 import { dispatchFactsForTurn, resetDispatchClaimState } from '../orcaDispatchClaims';
-import { evaluateTurnGate, forgetTurnGate } from '../orcaTurnGate';
+import { currentTurnSeq, evaluateTurnGate, forgetTurnGate, noteTurnEvent } from '../orcaTurnGate';
+
+// 闸门实现经端口注入（桌面装配点接线同款）：服务测试直接接真实现，
+// 保持原有的经服务闸门行为断言不变。
+setOrcaTurnGatePort({
+  evaluateTurnGate,
+  noteTurnEvent,
+  currentTurnSeq,
+  forgetTurnGate,
+  setStopHookEvaluator: () => {},
+});
 
 import type { AgentInputQueuedMessage } from '../../../shared/agentInputQueue';
 import type { OrcaStructuredWorkerReport } from '@cindy/orca-workflow';
@@ -14,6 +24,7 @@ import {
   createOrcaTeamService,
   evaluateOrcaDeliveryScope,
   findFocusTargetWorker,
+  setOrcaTurnGatePort,
   type DispatchWorkerMessageResult,
   type OrcaTeamServiceDeps,
   type OrcaWorkerRecordSnapshot,

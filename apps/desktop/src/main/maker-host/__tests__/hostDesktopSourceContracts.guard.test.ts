@@ -1039,7 +1039,7 @@ function hostImportGraph(): Promise<string[]> {
       entryPoints: ['apps/host/src/main.ts', 'apps/host/src/plugins/node-worker.ts', 'apps/host/src/agent/pi-subagent-runner-process.cts',
         'apps/desktop/src/main/cindy-brain/libraryDbWorker.ts', 'apps/desktop/src/main/cindy-brain/ghostSnapshotWorkerProcess.ts', ...scripts],
       plugins: [{ name: 'host-graph', setup(builder) {
-        builder.onResolve({ filter: /\?raw$/ }, () => ({ path: 'raw', namespace: 'raw' }));
+        builder.onResolve({ filter: /\?(raw|inline)$/ }, () => ({ path: 'raw', namespace: 'raw' }));
         builder.onLoad({ filter: /.*/, namespace: 'raw' }, () => ({ contents: '', loader: 'text' }));
         builder.onResolve({ filter: /^[^./]/ }, args => (isBuiltin(args.path)
           || !(args.path.startsWith('@cindy/') || /^cindy-tools(\/|$)/.test(args.path) || args.path.startsWith('#'))

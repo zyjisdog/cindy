@@ -17,13 +17,11 @@ import {
   resetDispatchClaimState,
   sessionInstanceToken,
 } from './orcaDispatchClaims.js';
-import {
-  currentTurnSeq,
-  evaluateTurnGate,
-  forgetTurnGate,
-  noteTurnEvent,
-} from './orcaTurnGate.js';
-import { setOrcaTurnGateEvaluator } from '../maker-host/claude-hooks/orca-turn-gate-hook.js';
+// 闸门实现经端口注入（见 OrcaTurnGatePort 的说明）：本模块会被宿主侧
+// （apps/host auto-resume）间接加载，静态引入闸门会把整棵桌面主树拖进宿主
+// bundle，违反宿主源码契约（hostDesktopSourceContracts.guard）。桌面装配点
+// （maker-ipc/register.ts）负责接线；宿主侧不接线时判定一律放行。
+import type { OrcaTurnGatePort } from './orcaTurnGate.js';
 import { rebuildQueuedOrcaLeadMessage } from './orcaInterAgentDispatcher.js';
 import { isOrcaCollaborationMessage } from './orcaQueueNote.js';
 import {
@@ -34,6 +32,14 @@ import {
   type SessionQueueHoldGate,
 } from './sessionQueueControl.js';
 import type { OrcaSteerFallbackReason } from './orcaInterAgentDispatcher.js';
+
+// 闸门实现经端口注入：宿主侧不接线、判定放行。
+let orcaTurnGatePort: OrcaTurnGatePort | null = null;
+
+/** 桌面装配点（maker-ipc/register.ts）接线闸门实现；宿主侧保持 null。 */
+export function setOrcaTurnGatePort(port: OrcaTurnGatePort | null): void {
+  orcaTurnGatePort = port;
+}
 
 /**
  * OrcaTeamService 只接管已存在 worker 的派活、释放、归档与 auto-bridge。
@@ -849,13 +855,17 @@ async function evaluateLeadTurnGateFor(
   if (workers.length === 0) return undefined;
 
   // 回合归属只认引擎代次:同一段文字在连续回合里出现时,文本无法区分它们。
+  const gate = orcaTurnGatePort;
+  // 宿主侧（未接线）没有闸门：放行。
+  if (!gate) return undefined;
+
   if (typeof params.turnGeneration === 'number') {
-    noteTurnEvent(params.leadSessionId, params.turnGeneration);
+    gate.noteTurnEvent(params.leadSessionId, params.turnGeneration);
   }
 
-  return evaluateTurnGate({
+  return gate.evaluateTurnGate({
     leadSessionId: params.leadSessionId,
-    turnSeq: currentTurnSeq(params.leadSessionId),
+    turnSeq: gate.currentTurnSeq(params.leadSessionId),
     finalText: text,
     workers: workers
       .filter((worker): worker is typeof worker & { label: string } => Boolean(worker.label))
@@ -1082,7 +1092,7 @@ export function createOrcaTeamService(deps: OrcaTeamServiceDeps): OrcaTeamServic
 
   function clearRuntimeState(sessionId: string): void {
     deletePendingReport(sessionId);
-    forgetTurnGate(sessionId);
+    orcaTurnGatePort?.forgetTurnGate(sessionId);
     deps.clearManualInterrupt(sessionId);
     const provisional = provisionalDispatches.get(sessionId);
     if (provisional) {
@@ -1720,7 +1730,7 @@ export function createOrcaTeamService(deps: OrcaTeamServiceDeps): OrcaTeamServic
       const delivery = result.mode === 'queued' ? 'queued' : 'direct';
       noteLeadDispatchFact(link.leadSessionId, {
         dispatchId: result.clientId,
-        turnSeq: currentTurnSeq(link.leadSessionId),
+        turnSeq: orcaTurnGatePort?.currentTurnSeq(link.leadSessionId) ?? 0,
         workerId: target.id,
         workerLabel,
         delivery,
@@ -3206,8 +3216,9 @@ export function createOrcaTeamService(deps: OrcaTeamServiceDeps): OrcaTeamServic
     },
   };
   // 闸门判定入口交给引擎侧 Stop hook 的转发层；hook 绑的是 Cindy session id，
-  // 与宿主 settle 共用同一份判定，一个会话一个否决点。
-  setOrcaTurnGateEvaluator((sessionId, finalText) =>
+  // 与宿主 settle 共用同一份判定，一个会话一个否决点。转发层本身经端口注入
+  // （宿主侧未接线时不注册，引擎 hook 自然放行）。
+  orcaTurnGatePort?.setStopHookEvaluator((sessionId, finalText) =>
     // 回合号由宿主发；拿不到就是宿主还没见过这一回合，闸门据此静默放行。
     evaluateLeadTurnGateFor(deps, { leadSessionId: sessionId, finalText }),
   );
