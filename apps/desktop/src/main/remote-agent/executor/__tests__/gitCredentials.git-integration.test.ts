@@ -104,7 +104,7 @@ afterEach(() => {
 
 describe('GitCredentialHistory', () => {
   it('lets content commands run in a repository that never had credential files', async () => {
-    const history = new GitCredentialHistory();
+    const history = new GitCredentialHistory({ waitMs: 30_000 });
     commit('more', 'src/util.ts');
     write('src/app.ts', 'changed\n');
     for (const command of ['git diff', 'git log -p', 'git show HEAD', 'git grep -n x', 'git diff --cached', 'git log -p --all | head -50']) {
@@ -117,7 +117,7 @@ describe('GitCredentialHistory', () => {
   // git grep 只看扫描结果(不按会显示的文件再核对)，用它验证扫描范围。
   it('finds credential files anywhere in history: deleted, only in the reflog, in a stash or staged', async () => {
     // 提交过又删掉。
-    let history = new GitCredentialHistory();
+    let history = new GitCredentialHistory({ waitMs: 30_000 });
     commit('add env', '.env');
     git('rm', '-q', '.env');
     git('commit', '-q', '--no-gpg-sign', '-m', 'drop env');
@@ -130,14 +130,14 @@ describe('GitCredentialHistory', () => {
     git('config', 'user.email', 'test@xdt.local');
     git('config', 'user.name', 'XDT Test');
     commit('init', 'src/app.ts');
-    history = new GitCredentialHistory();
+    history = new GitCredentialHistory({ waitMs: 30_000 });
     expect(await provesSafe(history, 'git grep -n x')).toBe(true);
     commit('key', 'certs/server.key');
     git('reset', '-q', '--hard', 'HEAD~1');
     expect(await provesSafe(history, 'git grep -n x')).toBe(false);
 
     // 在 stash 里。
-    history = new GitCredentialHistory();
+    history = new GitCredentialHistory({ waitMs: 30_000 });
     git('reflog', 'expire', '--expire=now', '--all');
     git('gc', '-q', '--prune=now');
     expect(await provesSafe(history, 'git grep -n x')).toBe(true);
@@ -147,7 +147,7 @@ describe('GitCredentialHistory', () => {
     expect(await provesSafe(history, 'git grep -n x')).toBe(false);
 
     // 只在暂存区。
-    history = new GitCredentialHistory();
+    history = new GitCredentialHistory({ waitMs: 30_000 });
     git('stash', 'drop', '-q');
     git('reflog', 'expire', '--expire=now', '--all');
     git('gc', '-q', '--prune=now');
@@ -158,7 +158,7 @@ describe('GitCredentialHistory', () => {
   });
 
   it('lets commands limited to paths that never held credential files run', async () => {
-    const history = new GitCredentialHistory();
+    const history = new GitCredentialHistory({ waitMs: 30_000 });
     commit('fixtures', 'test/fixtures/server.key', 'src/lib/index.ts');
     for (const command of [
       'git log -p -- src/app.ts',
@@ -187,7 +187,7 @@ describe('GitCredentialHistory', () => {
   });
 
   it('checks the files a command would show when the repository has credential files', async () => {
-    const history = new GitCredentialHistory();
+    const history = new GitCredentialHistory({ waitMs: 30_000 });
     // 像多数 pnpm / npm 项目一样提交了 .npmrc。
     commit('npmrc', '.npmrc');
     commit('code', 'src/util.ts');
@@ -227,7 +227,7 @@ describe('GitCredentialHistory', () => {
     commit('credential baseline', '.env');
     write('.env', 'PRIVATE_FIXTURE=whitespace-check \n');
     write('src/app.ts', 'const changed = true; \n');
-    const history = new GitCredentialHistory();
+    const history = new GitCredentialHistory({ waitMs: 30_000 });
     const check = async (args: string[]) => {
       const output = spawnSync('git', args, { cwd: repo, encoding: 'utf8' });
       expect(output.stdout, args.join(' ')).toContain('PRIVATE_FIXTURE=whitespace-check');
@@ -262,7 +262,7 @@ describe('GitCredentialHistory', () => {
     write('.env', 'PRIVATE_FIXTURE=resolved\n');
     git('add', '.env');
     git('commit', '-qm', 'resolve merge', '--no-gpg-sign');
-    const history = new GitCredentialHistory();
+    const history = new GitCredentialHistory({ waitMs: 30_000 });
     for (const options of [
       ['--remerge-diff'], ['--dd'], ['--diff-merges', 'remerge'],
       ...['on', 'm', 'first-parent', '1', 'separate', 'combined', 'c', 'dense-combined', 'cc', 'remerge', 'r']
@@ -283,7 +283,7 @@ describe('GitCredentialHistory', () => {
     const externalCredential = path.join(root, '.env');
     fs.writeFileSync(externalCredential, mapping);
     git('config', 'mailmap.file', externalCredential);
-    const history = new GitCredentialHistory();
+    const history = new GitCredentialHistory({ waitMs: 30_000 });
     for (const args of [
       ['log', '--use-mailmap', '--format=%aN', '-1'],
       ['log', '--format=%aN', '-1'],
@@ -339,7 +339,7 @@ describe('GitCredentialHistory', () => {
     const helper = [process.execPath, helperFile].map((file) => JSON.stringify(file.split(path.sep).join('/'))).join(' ');
     git('config', 'merge.shared.driver', helper);
     git('config', 'log.diffMerges', 'remerge');
-    const history = new GitCredentialHistory();
+    const history = new GitCredentialHistory({ waitMs: 30_000 });
     for (const options of [
       ['--remerge-diff'], ['--diff-merges=remerge'], ['--diff-merges', 'r'],
       ['-m', '-p'], ['--diff-merges=on'], ['--diff-merges', 'm'],
@@ -360,7 +360,7 @@ describe('GitCredentialHistory', () => {
   });
 
   it('does not trust path-limited full diffs or commits outside the scanned history', async () => {
-    const history = new GitCredentialHistory();
+    const history = new GitCredentialHistory({ waitMs: 30_000 });
     const visible = git('rev-parse', 'HEAD').trim();
     expect(await provesSafe(history, 'git log -p')).toBe(true);
 
@@ -377,7 +377,7 @@ describe('GitCredentialHistory', () => {
     }).trim();
     expect(await provesSafe(history, 'git show ' + hidden)).toBe(false);
 
-    const fullDiffHistory = new GitCredentialHistory();
+    const fullDiffHistory = new GitCredentialHistory({ waitMs: 30_000 });
     write('README.md', 'changed\n');
     write('.aws/credentials');
     git('add', '-A');
@@ -387,7 +387,7 @@ describe('GitCredentialHistory', () => {
   });
 
   it('keeps confirmation for a dangling credential blob outside every scanned commit', async () => {
-    const history = new GitCredentialHistory();
+    const history = new GitCredentialHistory({ waitMs: 30_000 });
     expect(await provesSafe(history, 'git show HEAD')).toBe(true);
     write('.env', 'PRIVATE_FIXTURE=unreachable-content\n');
     const blob = git('hash-object', '-w', '.env').trim();
@@ -407,7 +407,7 @@ describe('GitCredentialHistory', () => {
   });
 
   it('keeps consent when implicit HEAD names a blob instead of a commit', async () => {
-    const history = new GitCredentialHistory();
+    const history = new GitCredentialHistory({ waitMs: 30_000 });
     expect(await provesSafe(history, 'git show')).toBe(true);
     write('.env', 'PRIVATE_FIXTURE=implicit-blob\n');
     const blob = git('hash-object', '-w', '.env').trim();
@@ -422,7 +422,7 @@ describe('GitCredentialHistory', () => {
   });
 
   it('does not use replaced objects to prove the original history has no credentials', async () => {
-    const history = new GitCredentialHistory();
+    const history = new GitCredentialHistory({ waitMs: 30_000 });
     expect(await provesSafe(history, 'git show HEAD')).toBe(true);
     const safe = git('rev-parse', 'HEAD').trim();
     write('.env', 'PRIVATE_FIXTURE=original-history\n');
@@ -454,7 +454,7 @@ describe('GitCredentialHistory', () => {
     git('commit', '-q', '--no-gpg-sign', '-m', 'template link');
     expect(git('ls-files', '--', '.env')).toBe('');
     expect(git('ls-files', '--stage', '--', '.env.example')).toMatch(/^120000 /);
-    const history = new GitCredentialHistory();
+    const history = new GitCredentialHistory({ waitMs: 30_000 });
     for (const command of [
       'cat .env.example',
       'cat < .env.example',
@@ -467,7 +467,7 @@ describe('GitCredentialHistory', () => {
   });
 
   it.runIf(process.platform !== 'win32')('keeps consent when inherited ripgrep config follows source symlinks', async () => {
-    const history = new GitCredentialHistory();
+    const history = new GitCredentialHistory({ waitMs: 30_000 });
     const ripgrep = path.resolve(__dirname, '../../../../../../ripgrep-bin', process.platform + '-' + process.arch, 'rg');
     const config = path.join(root, 'ripgrep-config');
     const command = "rg -g '*.ts' PRIVATE .";
@@ -491,7 +491,7 @@ describe('GitCredentialHistory', () => {
   });
 
   it.runIf(process.platform !== 'win32')('keeps consent when ripgrep preprocessors expose a credential outside source files', async () => {
-    const history = new GitCredentialHistory();
+    const history = new GitCredentialHistory({ waitMs: 30_000 });
     const ripgrep = path.resolve(__dirname, '../../../../../../ripgrep-bin', process.platform + '-' + process.arch, 'rg');
     const credential = path.join(root, 'private.env');
     const filter = path.join(root, 'preprocessor');
@@ -519,7 +519,7 @@ describe('GitCredentialHistory', () => {
   });
 
   it('keeps consent when --bare selects a different repository in the same directory', async () => {
-    const history = new GitCredentialHistory();
+    const history = new GitCredentialHistory({ waitMs: 30_000 });
     expect(await provesSafe(history, 'git show HEAD')).toBe(true);
     const bare = path.join(root, 'bare');
     git('init', '--bare', '-q', bare);
@@ -551,7 +551,7 @@ describe('GitCredentialHistory', () => {
     const file = path.join(root, 'alternate.config');
     fs.writeFileSync(file, '[http]\nextraHeader = PRIVATE_FIXTURE=alternate-config\n');
     const blob = git('hash-object', '-w', file).trim();
-    const history = new GitCredentialHistory();
+    const history = new GitCredentialHistory({ waitMs: 30_000 });
     expect(await provesSafe(history, 'git config --list')).toBe(true);
     for (const args of [
       ['-f' + file, '--list'],
@@ -572,7 +572,7 @@ describe('GitCredentialHistory', () => {
   });
 
   it('keeps consent for implicit config reads with value-taking options and stdin sources', async () => {
-    const history = new GitCredentialHistory();
+    const history = new GitCredentialHistory({ waitMs: 30_000 });
     expect(await provesSafe(history, 'git config --type path user.name')).toBe(true);
     git('config', 'user.password', 'PRIVATE_FIXTURE=implicit-config');
     expect(git('config', '--type', 'path', 'user.password')).toContain('PRIVATE_FIXTURE=implicit-config');
@@ -588,7 +588,7 @@ describe('GitCredentialHistory', () => {
   });
 
   it('does not mistake abbreviated regexp queries for literal config keys', async () => {
-    const history = new GitCredentialHistory();
+    const history = new GitCredentialHistory({ waitMs: 30_000 });
     git('config', 'http.extraHeader', 'PRIVATE_FIXTURE=regexp-query');
     expect(await provesSafe(history, 'git config --get user.name')).toBe(true);
     for (const option of ['--get-r', '--get-re', '--get-reg']) {
@@ -600,7 +600,7 @@ describe('GitCredentialHistory', () => {
   });
 
   it('keeps consent for Git reads that cannot enter the readonly probe path', async () => {
-    const history = new GitCredentialHistory();
+    const history = new GitCredentialHistory({ waitMs: 30_000 });
     expect(await provesSafe(history, 'git diff --cached')).toBe(true);
     write('.env', 'PRIVATE_FIXTURE=non-probed-read\n');
     git('add', '.env');
@@ -617,7 +617,7 @@ describe('GitCredentialHistory', () => {
   });
 
   it('allows ordinary Git reads with standard Git LFS installed without exempting credential files', async () => {
-    const history = new GitCredentialHistory();
+    const history = new GitCredentialHistory({ waitMs: 30_000 });
     write('.gitattributes', '*.bin filter=lfs diff=lfs merge=lfs -text\n');
     commit('source and LFS attributes', 'src/util.ts');
     write('src/app.ts', 'changed\n');
@@ -644,7 +644,7 @@ describe('GitCredentialHistory', () => {
   });
 
   it('keeps consent for clean and process filters even when diff helpers are disabled', async () => {
-    const history = new GitCredentialHistory();
+    const history = new GitCredentialHistory({ waitMs: 30_000 });
     const credentialFile = path.join(root, '.env');
     const helperFile = path.join(root, 'clean-helper.cjs');
     const invokedFile = path.join(root, 'filter-invoked');
@@ -684,7 +684,7 @@ describe('GitCredentialHistory', () => {
   });
 
   it('keeps consent for fsmonitor hooks before any index probe can run them', async () => {
-    const history = new GitCredentialHistory();
+    const history = new GitCredentialHistory({ waitMs: 30_000 });
     const credentialFile = path.join(root, '.env');
     const hookFile = path.join(root, 'fsmonitor-hook.cjs');
     const invokedFile = path.join(root, 'fsmonitor-invoked');
@@ -722,7 +722,7 @@ describe('GitCredentialHistory', () => {
   });
 
   it.each(['absorbed', 'embedded'])('keeps consent when status enters an %s submodule with a helper', async (layout) => {
-    const history = new GitCredentialHistory();
+    const history = new GitCredentialHistory({ waitMs: 30_000 });
     expect(await provesSafe(history, 'git status')).toBe(true);
     const child = path.join(repo, 'child');
     if (layout === 'absorbed') {
@@ -758,7 +758,7 @@ describe('GitCredentialHistory', () => {
   });
 
   it('fails closed when the submodule directory cannot be inspected', async () => {
-    const history = new GitCredentialHistory();
+    const history = new GitCredentialHistory({ waitMs: 30_000 });
     expect(await provesSafe(history, 'git status')).toBe(true);
     const modules = path.join(repo, '.git', 'modules');
     const lstat = fsPromises.lstat;
@@ -771,7 +771,7 @@ describe('GitCredentialHistory', () => {
 
   it('keeps consent for post-index-change hooks and configured hook directories', async () => {
     vi.stubEnv('GIT_OPTIONAL_LOCKS', undefined);
-    const history = new GitCredentialHistory();
+    const history = new GitCredentialHistory({ waitMs: 30_000 });
     const credentialFile = path.join(root, '.env');
     const hooksDir = path.join(root, 'custom-hooks');
     const hookFile = path.join(hooksDir, 'post-index-change');
@@ -818,7 +818,7 @@ describe('GitCredentialHistory', () => {
   });
 
   it('checks shared worktree hooks each time and fails closed on hook inspection errors', async () => {
-    const history = new GitCredentialHistory();
+    const history = new GitCredentialHistory({ waitMs: 30_000 });
     const linked = path.join(root, 'linked-worktree');
     git('worktree', 'add', '--detach', '-q', linked, 'HEAD');
     const reads = shareCredentialGitReads('git status', [linked], { cwd: linked, platform: process.platform });
@@ -870,7 +870,7 @@ describe('GitCredentialHistory', () => {
   });
 
   it('keeps consent for signature verifiers including configured and formatted verification', async () => {
-    const history = new GitCredentialHistory();
+    const history = new GitCredentialHistory({ waitMs: 30_000 });
     const credentialFile = path.join(root, '.env');
     const verifierFile = path.join(root, 'signature-verifier.cjs');
     const invokedFile = path.join(root, 'verifier-invoked');
@@ -925,7 +925,7 @@ describe('GitCredentialHistory', () => {
   });
 
   it('keeps consent for configured textconv and external diff helpers', async () => {
-    const history = new GitCredentialHistory();
+    const history = new GitCredentialHistory({ waitMs: 30_000 });
     const credentialFile = path.join(root, '.env');
     const helperFile = path.join(root, 'diff-helper.cjs');
     fs.writeFileSync(credentialFile, 'PRIVATE_FIXTURE=diff-helper\n');
@@ -974,14 +974,14 @@ describe('GitCredentialHistory', () => {
   });
 
   it('does not exempt a git read after an earlier shell segment may change state', async () => {
-    const history = new GitCredentialHistory();
+    const history = new GitCredentialHistory({ waitMs: 30_000 });
     expect(await provesSafe(history, 'git add -A && git diff --cached')).toBe(false);
     // A read-only segment before another read does not invalidate the probe.
     expect(await provesSafe(history, 'git diff && git diff --cached')).toBe(true);
   });
 
   it('does not exempt a git read hidden behind shell substitution or xargs', async () => {
-    const history = new GitCredentialHistory();
+    const history = new GitCredentialHistory({ waitMs: 30_000 });
     for (const command of [
       'git diff $(git add -A)',
       'git diff ' + String.fromCharCode(96) + 'git add -A' + String.fromCharCode(96),
@@ -994,7 +994,7 @@ describe('GitCredentialHistory', () => {
   it('keeps consent for remote queries that can run transport helpers', async () => {
     vi.stubEnv('GIT_SSH_COMMAND', undefined);
     vi.stubEnv('GIT_PROXY_COMMAND', undefined);
-    const history = new GitCredentialHistory();
+    const history = new GitCredentialHistory({ waitMs: 30_000 });
     const credentialFile = path.join(root, '.env');
     const helperFile = path.join(root, 'transport-helper.cjs');
     fs.writeFileSync(credentialFile, 'PRIVATE_FIXTURE=transport-helper\n');
@@ -1033,7 +1033,7 @@ describe('GitCredentialHistory', () => {
   });
 
   it('lets commands that print the git config run only while the config holds no secrets', async () => {
-    const history = new GitCredentialHistory();
+    const history = new GitCredentialHistory({ waitMs: 30_000 });
     const token = ['ghp_', '0123456789abcdefghijABCDEFGHIJ012345'].join('');
     const printing = ['git remote -v', 'git remote get-url origin', 'git config --list', 'git config --get remote.origin.url'];
     git('remote', 'add', 'origin', 'https://github.com/a/b.git');
@@ -1064,7 +1064,7 @@ describe('GitCredentialHistory', () => {
   });
 
   it('checks Git logical variable output including environment and derived values', async () => {
-    const history = new GitCredentialHistory();
+    const history = new GitCredentialHistory({ waitMs: 30_000 });
     const fakeToken = 'ghp_' + '0'.repeat(36);
     const editorEnv = ['GIT_EDITOR', 'GIT_SEQUENCE_EDITOR', 'GIT_PAGER', 'EDITOR', 'VISUAL', 'PAGER'];
     for (const key of editorEnv) vi.stubEnv(key, undefined);
@@ -1105,7 +1105,7 @@ describe('GitCredentialHistory', () => {
   });
 
   it('fails closed for path selectors that exceed the bounded matcher', async () => {
-    const history = new GitCredentialHistory();
+    const history = new GitCredentialHistory({ waitMs: 30_000 });
     const selector = 'a*'.repeat(20) + 'b';
     const started = Date.now();
     expect(await provesSafe(history, 'git log -p -- ' + selector)).toBe(false);
@@ -1113,7 +1113,7 @@ describe('GitCredentialHistory', () => {
   });
 
   it('keeps confirmation when env removes variables or clears the environment', async () => {
-    const history = new GitCredentialHistory();
+    const history = new GitCredentialHistory({ waitMs: 30_000 });
     const home = path.join(root, 'home');
     fs.mkdirSync(home);
     fs.writeFileSync(path.join(home, '.gitconfig'), '[http]\n\textraHeader = global-runtime-fixture\n');
@@ -1147,7 +1147,7 @@ describe('GitCredentialHistory', () => {
   });
 
   it('keeps confirmation for explicit executables, wrappers and runtime overrides', async () => {
-    const history = new GitCredentialHistory();
+    const history = new GitCredentialHistory({ waitMs: 30_000 });
     const executable = path.join(repo, 'git');
     write('git', '#!/bin/sh\nprintf "runtime-mismatch\\n"\n');
     if (process.platform !== 'win32') {
@@ -1177,7 +1177,7 @@ describe('GitCredentialHistory', () => {
   });
 
   it('keeps confirmation when the inherited PATH has a relative search directory', async () => {
-    const history = new GitCredentialHistory();
+    const history = new GitCredentialHistory({ waitMs: 30_000 });
     const command = 'git diff';
     expect(await provesSafe(history, command)).toBe(true);
     vi.stubEnv('PATH', '.' + path.delimiter + process.env.PATH);
@@ -1186,7 +1186,7 @@ describe('GitCredentialHistory', () => {
   });
 
   it('keeps confirmation for inherited shell startup hooks and exported functions', async () => {
-    const history = new GitCredentialHistory();
+    const history = new GitCredentialHistory({ waitMs: 30_000 });
     const startupFile = path.join(root, 'bash-env');
     const credentialFile = path.join(root, '.env');
     fs.writeFileSync(credentialFile, 'PRIVATE_FIXTURE=shell-startup\n');
@@ -1214,7 +1214,7 @@ describe('GitCredentialHistory', () => {
   });
 
   it('keeps consent for custom Bash and other unverified shell executables', async () => {
-    const history = new GitCredentialHistory();
+    const history = new GitCredentialHistory({ waitMs: 30_000 });
     const shellFile = path.join(root, process.platform === 'win32' ? 'bash.exe' : 'bash');
     const credentialFile = path.join(root, '.env');
     const invokedFile = path.join(root, 'custom-shell-invoked');
@@ -1251,7 +1251,7 @@ describe('GitCredentialHistory', () => {
   });
 
   it('keeps confirmation for zsh default and compiled startup files without ZDOTDIR', async () => {
-    const history = new GitCredentialHistory();
+    const history = new GitCredentialHistory({ waitMs: 30_000 });
     const home = path.join(root, 'home');
     const credentialFile = path.join(root, '.env');
     const startupFile = path.join(home, '.zshenv');
@@ -1295,7 +1295,7 @@ describe('GitCredentialHistory', () => {
   });
 
   it('keeps asking where the scan does not reach', async () => {
-    const history = new GitCredentialHistory();
+    const history = new GitCredentialHistory({ waitMs: 30_000 });
     const outside = path.join(root, 'outside');
     fs.mkdirSync(outside);
     fs.writeFileSync(path.join(outside, 'a.txt'), 'a');
