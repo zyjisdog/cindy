@@ -7490,6 +7490,8 @@ export class PiAgent extends BaseAgent {
           piCompactionPct: sessionPiAutoCompactPct,
           packages: nativePackagePaths,
           disabledSkills: disabledSkillLaunch,
+          // 写 settings.json 的路径一律显式携带授予资格：settings 与 argv 共用同一判定。
+          codemode: appendCodemodeTool,
         },
       );
       nativeProviders = previousProviders;
@@ -8250,6 +8252,8 @@ export class PiAgent extends BaseAgent {
               piCompactionPct: sessionPiAutoCompactPct,
               packages: nativePackagePaths,
               disabledSkills: disabledSkillLaunch,
+              // 写 settings.json 的路径一律显式携带授予资格：settings 与 argv 共用同一判定。
+              codemode: appendCodemodeTool,
             },
           );
           nativeProviders = nextProviders;
