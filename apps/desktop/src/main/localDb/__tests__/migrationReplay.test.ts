@@ -240,10 +240,10 @@ describe('native usage currency upgrade', () => {
         const dir = mkdtempSync(path.join(tmpdir(), 'cindy-usage-currency-migration-'));
         try {
           mkdirSync(path.join(dir, 'scripts'));
-          const migration = listMigrations(drizzleDir()).find((item) => item.seq === 161)!;
+          const migration = listMigrations(drizzleDir()).find((item) => item.seq === 160)!;
           copyFileSync(migration.sqlPath, path.join(dir, migration.fileName));
           copyFileSync(migration.tsScriptPath!, path.join(dir, 'scripts', path.basename(migration.tsScriptPath!)));
-          runMigrationReplay(db, { drizzleDir: dir, currentVersion: 160 });
+          runMigrationReplay(db, { drizzleDir: dir, currentVersion: 159 });
         } finally { rmSync(dir, { recursive: true, force: true }); }
       };
       replay();
@@ -262,11 +262,11 @@ describe('native usage currency upgrade', () => {
 // Migration tier: a follow-up that already has an Orca worker becomes visible after upgrading.
 // A team with no worker stays attached, and replay after reopening must not touch native IDs.
 describeMigrationReplay('existing side-chat teams', () => {
-  it('rejects a development database that already ran the unpublished migration at 0156', () => {
+  it('rejects a development database that already ran the unpublished migration at 0157', () => {
     const { db, cleanup } = createTempDb();
     const oldMigrations = mkdtempSync(path.join(tmpdir(), 'cindy-previous-side-chat-migration-'));
     try {
-      const oldName = '0156_promote_orca_side_chat';
+      const oldName = '0157_promote_orca_side_chat';
       const newName = '0158_promote_orca_side_chat';
       mkdirSync(path.join(oldMigrations, 'scripts'));
       copyFileSync(path.join(drizzleDir(), newName + '.sql'), path.join(oldMigrations, oldName + '.sql'));
@@ -284,10 +284,10 @@ describeMigrationReplay('existing side-chat teams', () => {
       runMigrationReplay(db, { drizzleDir: oldMigrations });
       const oldManifest = readFileSync(migrationRuntimeManifestPath(db.name), 'utf-8');
 
-      expect(readSchemaVersion(db)).toBe(156);
+      expect(readSchemaVersion(db)).toBe(157);
       expect(() => prepareMigrationRuntimeManifest(db.name, drizzleDir(), readSchemaVersion(db)))
-        .toThrow('applied migration runtime identity changed at seq 156 (0156_promote_orca_side_chat.sql)');
-      expect(readSchemaVersion(db)).toBe(156);
+        .toThrow('applied migration runtime identity changed at seq 157 (0157_promote_orca_side_chat.sql)');
+      expect(readSchemaVersion(db)).toBe(157);
       expect(readFileSync(migrationRuntimeManifestPath(db.name), 'utf-8')).toBe(oldManifest);
       expect(columnNames(db, 'sessions')).toContain('side_chat_promoted');
       expect(columnNames(db, 'schedules')).not.toContain('primary_host_key');
@@ -315,7 +315,7 @@ describeMigrationReplay('existing side-chat teams', () => {
         INSERT INTO orca_workers VALUES ('worker', 'team-live'), ('failed-worker', 'team-failed'), ('legacy-worker', 'team-legacy');
       `);
       if (columnPresent) db.exec('ALTER TABLE sessions ADD side_chat_promoted integer DEFAULT false NOT NULL');
-      const replay = runMigrationReplay(db, { drizzleDir: drizzleDir(), currentVersion: 157 });
+      const replay = runMigrationReplay(db, { drizzleDir: drizzleDir(), currentVersion: 156 });
       expect(replay.applied.map(migration => migration.fileName)).toEqual([
         '0157_schedule_primary_host.sql',
         '0158_promote_orca_side_chat.sql',
@@ -744,8 +744,8 @@ describeMigrationReplay('migration replay', () => {
       db.exec(readFileSync(path.join(drizzleDir(), '0045_living_namor.sql'), 'utf-8'));
       const result = runMigrationReplay(db, { drizzleDir: drizzleDir(), currentVersion: 129 });
       expect(result.applied.map((migration) => migration.seq)).toEqual([
-        130, 131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, 163, 164, 165, 166, 167, 168, 169, 170, 171,
-      ]);
+          130, 131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, 163, 164, 165, 166, 167, 168, 169, 170, 171,
+        ]);
       expect(columnNames(db, 'sessions')).toContain('notifications_muted');
       // 存量任务全部回填为「未静音」：升级不能替用户少发提醒。
       expect(db.prepare('SELECT id, notifications_muted FROM sessions ORDER BY id').all()).toEqual([
@@ -1241,10 +1241,10 @@ describeMigrationReplay('migration replay', () => {
     }
   });
 
-  // Migration tier: verify 0165 adds nullable sessions.archived_at without mutating
+  // Migration tier: verify 0166 adds nullable sessions.archived_at without mutating
   // existing archived rows (legacy rows must fall back to activity time rather than
   // receiving an artificial archive timestamp) and stays idempotent when already present.
-  // 0168 follows the token harness migration. An old usage row must keep both tokens and spend,
+  // 0169 follows the token harness migration. An old usage row must keep both tokens and spend,
   // and an existing missing-price marker must survive idempotent replay as well.
   it.each([false, true])('upgrades archive timestamps and ACP pricing markers without changing existing rows (present=%s)', (alreadyPresent) => {
     const { db, cleanup } = createTempDb();
@@ -1260,7 +1260,7 @@ describeMigrationReplay('migration replay', () => {
         CREATE TABLE daily_model_usage (input_tokens INTEGER, cost_amount REAL${alreadyPresent ? ', acp_missing_price INTEGER' : ''});
         INSERT INTO daily_model_usage VALUES (12, 0.75${alreadyPresent ? ', 1' : ''});
       `);
-      const replay = runMigrationReplay(db, { drizzleDir: drizzleDir(), currentVersion: 166 });
+      const replay = runMigrationReplay(db, { drizzleDir: drizzleDir(), currentVersion: 165 });
       expect(replay.applied.map((migration) => migration.seq)).toEqual([166, 167, 168, 169, 170, 171]);
       expect(db.prepare('SELECT schedule_revision FROM schedules').pluck().get()).toBe(alreadyPresent ? 5 : 0);
       expect(db.prepare('SELECT input_tokens, cost_amount, acp_missing_price FROM daily_model_usage').get()).toEqual({
@@ -1300,7 +1300,7 @@ describeMigrationReplay('migration replay', () => {
       db.prepare('INSERT INTO auxiliary_usage_receipts VALUES(?,?,?,?,?,?,?,?,?,?,?,?)').run(
         'aux-1', 'xd', 'gpt-5.4', 'title', null, 'http', '2026-11-27', 1000, 50, 10, 0, 0,
       );
-      runMigrationReplay(db, { drizzleDir: drizzleDir(), currentVersion: 168 });
+      runMigrationReplay(db, { drizzleDir: drizzleDir(), currentVersion: 167 });
       expect(db.prepare('SELECT * FROM daily_token_attribution').all()).toEqual([{
         day: '2026-11-27', provider: 'xd', billing_source: 'cindy-ai', model: 'gpt-5.4', harness: 'unknown',
         input_tokens: 100, output_tokens: 20, cache_read_tokens: 30, cache_create_tokens: 5,
