@@ -15,7 +15,7 @@ import { runTs7Typecheck } from '../../../scripts/run-ts7-typecheck.mjs';
 
 // 公开仓 ubuntu-latest runner 16 GB 内存，每个 typecheck job 只跑一个 tsc；
 // 12288 MiB 软上限下单片峰值 RSS 约 6~9 GiB，给系统和 runner 留足余量。
-export const HEAP_LIMIT_MB = 12288;
+export const HEAP_LIMIT_MB = 16384;
 export const WARN_RATIO = 0.85;
 
 /** 从 --extendedDiagnostics 输出里取 `Memory used: 10858093K`，返回 MB；没有则 null。 */
