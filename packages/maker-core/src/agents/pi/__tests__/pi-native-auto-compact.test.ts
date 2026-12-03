@@ -157,7 +157,7 @@ vi.mock("../rpc-client.js", () => ({
   },
 }));
 
-import { buildPiSettingsJsonContent, PiAgent } from "../index.js";
+import { buildPiSettingsJsonContent, codemodeToolEligible, PiAgent } from "../index.js";
 import type { AgentDeps, AgentSessionHandle } from "../../base-agent.js";
 import { AgentStartupStoppedError } from "../../base-agent.js";
 import type { Logger } from "../../../interfaces/logger.js";
@@ -184,22 +184,42 @@ describe("Pi native settings", () => {
       baseDelayMs: 2000,
       provider: { maxRetries: 0 },
     };
+    const defaultTools = ["+codemode"];
     expect(JSON.parse(buildPiSettingsJsonContent(128_000, 75))).toEqual({
+      defaultTools,
       transport: "sse",
       retry,
       compaction: { reserveTokens: 32_000 },
     });
     expect(JSON.parse(buildPiSettingsJsonContent(200_000, 75))).toEqual({
+      defaultTools,
       transport: "sse",
       retry,
       compaction: { reserveTokens: 50_000 },
     });
     expect(JSON.parse(buildPiSettingsJsonContent(100_000, 75))).toEqual({
+      defaultTools,
       transport: "sse",
       retry,
       compaction: { reserveTokens: 25_000 },
     });
-    expect(JSON.parse(buildPiSettingsJsonContent(128_000))).toEqual({ transport: "sse", retry });
+    expect(JSON.parse(buildPiSettingsJsonContent(128_000))).toEqual({ defaultTools, transport: "sse", retry });
+  });
+
+  it("omits defaultTools when the codemode eligibility is false", () => {
+    // codex review：settings 单独写 defaultTools 会让 classic Bot 在 buildArgs
+    // 刻意排除 codemode 后仍经内置扩展拿到它。资格为 false 时 settings 不得携带该键。
+    const settings = JSON.parse(buildPiSettingsJsonContent(128_000, 75, [], undefined, false));
+    expect(settings.defaultTools).toBeUndefined();
+    expect(settings.transport).toBe("sse");
+
+    // 资格判定是唯一口径：review / 受邀者 / classic Bot / hostTools-only 都不合格。
+    expect(codemodeToolEligible({ reviewMode: true })).toBe(false);
+    expect(codemodeToolEligible({ hostedGuest: true })).toBe(false);
+    expect(codemodeToolEligible({ botRuntimeProfile: { projectContext: false } as never })).toBe(false);
+    expect(codemodeToolEligible({ hostToolsOnly: true })).toBe(false);
+    expect(codemodeToolEligible({})).toBe(true);
+    expect(codemodeToolEligible({ botRuntimeProfile: { projectContext: true } as never })).toBe(true);
   });
 });
 

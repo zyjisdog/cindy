@@ -15,6 +15,7 @@ import {
 } from 'node:fs';
 import { spawn } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
+import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import * as path from 'node:path';
 import { createInterface } from 'node:readline';
@@ -186,6 +187,259 @@ it('lets a shared user\'s Pi call only tools that Cindy extensions registered', 
   const gate = sandbox.gate as { blocks: (toolName: unknown) => boolean };
   for (const toolName of ['read', 'cindy_mcp_call_tool', 'cindy_subagent']) expect(gate.blocks(toolName)).toBe(false);
   expect(gate.blocks('subagent')).toBe(true);
+});
+
+it('asks once per concurrent tool call and never lets an unanswered call through', async () => {
+  const source = CINDY_BRIDGE_EXTENSION_SOURCE;
+  const handlerStart = source.indexOf("  pi.on('tool_call', async");
+  const handlerEnd = source.indexOf('\n  });', handlerStart) + '\n  });'.length;
+  const handlers = new Map<string, (event: any, ctx: any) => any>();
+  const decisions: unknown[] = [];
+  const compiled = ts.transpileModule(
+    source.slice(handlerStart, handlerEnd) + '\nresult = true;',
+    { compilerOptions: { target: ts.ScriptTarget.ES2022 } },
+  ).outputText;
+  const sandbox: Record<string, unknown> = {
+    pi: { on: (event: string, callback: (event: any, ctx: any) => any) => { handlers.set(event, callback); } },
+    result: undefined,
+    guestToolGate: null,
+    JSON, Set, Promise, path,
+    process: { env: {} },
+    PERMISSION_TITLE: 'cindy:permission',
+    TURN_CHANGE_CAPTURE_TITLE: 'cindy:turn-change-capture',
+    PERMISSION_ALLOW: 'allow',
+    SUBAGENT_RUN_DIR_ENV: 'CINDY_PI_SUBAGENT_RUN_DIR',
+    CINDY_HOSTED: null,
+    CINDY_MCP_LIST_TOOLS: 'cindy_mcp_list_tools',
+    CINDY_MCP_CALL_TOOL: 'cindy_mcp_call_tool',
+    CINDY_DIRECT_BOT_TOOLS: new Set<string>(),
+    CINDY_LIST_MACHINES_TOOL: 'list_machines',
+    CINDY_ASYNC_QUESTION_TOOL: 'ask_user_question_async',
+    CINDY_MANAGE_QUESTIONS_TOOL: 'manage_user_questions',
+    CINDY_INPUT_HANDOFF_TOOL: 'request_input_handoff',
+    CINDY_BOT_MEMORY_TOOL: 'cindy_memory',
+    toolsDisabledForTurn: () => false,
+    currentPermissionState: () => ({ reviewOnly: false, mode: 'default', writableRoots: [] }),
+    normalizeReviewReadInput: () => true,
+    READONLY_BUILTINS: new Set(['read', 'grep', 'find', 'ls']),
+    FILE_WRITE_BUILTINS: new Set(['edit', 'write']),
+    bashInputReadEvidence: () => ({ targets: ['/home/u/.ssh/id_rsa'], unresolved: false }),
+    powershellInputReadEvidence: () => ({ targets: [], unresolved: false }),
+    collectReadonlyCredentialEvidence: (name: string) => (name === 'read'
+      ? { paths: ['/home/u/.ssh/id_rsa'], touchesCredential: true }
+      : { paths: [], touchesCredential: false }),
+    collectResolvedCredentialPaths: (paths: string[]) => paths,
+    commandReadsProcessEnviron: () => false,
+    touchesCredentialPath: (paths: string[]) => paths.some((entry) => entry.endsWith('id_rsa')),
+    resolvedCredentialEvidenceForHost: () => ['/home/u/.ssh/id_rsa'],
+    isInsideRoot: () => false,
+    resolveFileWriteTargetPath: () => null,
+    isCindyShellTool: (name: unknown) => name === 'bash' || name === 'powershell',
+    resolveWritableRootsForHost: () => [],
+    mcpGateway: { resolveHookedCall: () => undefined },
+    permissionDenialReason: (decision: unknown) => { decisions.push(decision); return 'blocked by Cindy'; },
+  };
+  runInNewContext(compiled, sandbox);
+  const toolCall = handlers.get('tool_call')!;
+  const makeCtx = (answer: string, gate?: () => Promise<void>) => {
+    const asks: unknown[] = [];
+    return {
+      asks,
+      ctx: {
+        isIdle: () => true,
+        ui: {
+          confirm: async () => true,
+          input: async (_title: string, payload: string) => {
+            asks.push(JSON.parse(payload));
+            // 显式会合门而不是真实 sleep：两次询问都在途后才放行；谁把它串行化成
+            // 单槽，第二个询问永远不来，用例以超时/断言失败暴露。
+            await gate?.();
+            return typeof answer === 'function' ? (answer as any)(payload) : answer;
+          },
+        },
+      },
+    };
+  };
+  const rendezvous = (count: number) => {
+    let arrived = 0;
+    let release: (() => void) | undefined;
+    const ready = count > 1 ? new Promise<void>((r) => { release = r; }) : Promise.resolve();
+    return async () => {
+      arrived += 1;
+      if (arrived >= count) release?.();
+      await ready;
+    };
+  };
+
+  // ① 并发两次凭据读取：各自询问一次，互不覆盖。
+  const overlap = rendezvous(2);
+  const first = makeCtx('allow', overlap);
+  const second = makeCtx('allow', overlap);
+  const events = [
+    { toolName: 'bash', toolCallId: 'call-a', input: { command: 'cat ~/.ssh/id_rsa' } },
+    { toolName: 'bash', toolCallId: 'call-b', input: { command: 'cat ~/.ssh/id_rsa' } },
+  ];
+  const results = await Promise.all([
+    toolCall(events[0], first.ctx),
+    toolCall(events[1], second.ctx),
+  ]);
+  expect(first.asks).toHaveLength(1);
+  expect(second.asks).toHaveLength(1);
+  expect(results).toEqual([undefined, undefined]);
+  expect(decisions).toEqual([]);
+
+  // ② 一个批准一个拒绝：拒绝的那次被拦下，批准的那次照常放行。
+  const mixedOverlap = rendezvous(2);
+  const allowed = makeCtx('allow', mixedOverlap);
+  const denied = makeCtx('user-deny', mixedOverlap);
+  const mixed = await Promise.all([
+    toolCall({ toolName: 'bash', toolCallId: 'call-c', input: { command: 'cat ~/.ssh/id_rsa' } }, allowed.ctx),
+    toolCall({ toolName: 'bash', toolCallId: 'call-d', input: { command: 'cat ~/.ssh/id_rsa' } }, denied.ctx),
+  ]);
+  expect(mixed[0]).toBeUndefined();
+  expect(mixed[1]).toEqual({ block: true, reason: 'blocked by Cindy' });
+  expect(decisions).toEqual(['user-deny']);
+
+  // ③ 只读工具读到凭据也不能绕过审批。
+  const readonly = makeCtx('auto-review-deny');
+  const blocked = await toolCall({ toolName: 'read', toolCallId: 'call-e', input: { path: '/home/u/.ssh/id_rsa' } }, readonly.ctx);
+  expect(readonly.asks).toHaveLength(1);
+  expect(blocked).toEqual({ block: true, reason: 'blocked by Cindy' });
+  expect(decisions).toEqual(['user-deny', 'auto-review-deny']);
+});
+
+/**
+ * 装载 tool_call handler。
+ * 脚本内部调用在 Pi 里的 event 形状与顶层调用相同（没有「嵌套」字段），
+ * 所以这条测试同时用几种「可能被未来代码当作嵌套标记」的附加字段做对照：
+ * 只要某个附加字段能改变判定，就说明门可以用「包在脚本里」绕过。
+ */
+function loadToolCallHandlerForNested(options: {
+  mode: string;
+  agentHomeDir?: string;
+  asks: unknown[];
+  decisions: unknown[];
+}) {
+  const source = CINDY_BRIDGE_EXTENSION_SOURCE;
+  const handlerStart = source.indexOf("  pi.on('tool_call', async");
+  const handlerEnd = source.indexOf('\n  });', handlerStart) + '\n  });'.length;
+  const handlers = new Map<string, (event: any, ctx: any) => any>();
+  const compiled = ts.transpileModule(
+    source.slice(handlerStart, handlerEnd) + '\nresult = true;',
+    { compilerOptions: { target: ts.ScriptTarget.ES2022 } },
+  ).outputText;
+  const sandbox: Record<string, unknown> = {
+    pi: { on: (event: string, callback: (event: any, ctx: any) => any) => { handlers.set(event, callback); } },
+    result: undefined,
+    guestToolGate: null,
+    JSON, Set, Promise, path,
+    process: { env: options.agentHomeDir ? { PI_CODING_AGENT_DIR: options.agentHomeDir } : {} },
+    PERMISSION_TITLE: 'cindy:permission',
+    TURN_CHANGE_CAPTURE_TITLE: 'cindy:turn-change-capture',
+    PERMISSION_ALLOW: 'allow',
+    SUBAGENT_RUN_DIR_ENV: 'CINDY_PI_SUBAGENT_RUN_DIR',
+    CINDY_HOSTED: null,
+    CINDY_MCP_LIST_TOOLS: 'cindy_mcp_list_tools',
+    CINDY_MCP_CALL_TOOL: 'cindy_mcp_call_tool',
+    CINDY_DIRECT_BOT_TOOLS: new Set<string>(),
+    CINDY_LIST_MACHINES_TOOL: 'list_machines',
+    CINDY_ASYNC_QUESTION_TOOL: 'ask_user_question_async',
+    CINDY_MANAGE_QUESTIONS_TOOL: 'manage_user_questions',
+    CINDY_INPUT_HANDOFF_TOOL: 'request_input_handoff',
+    CINDY_BOT_MEMORY_TOOL: 'cindy_memory',
+    toolsDisabledForTurn: () => false,
+    currentPermissionState: () => ({ reviewOnly: false, mode: options.mode, writableRoots: [] }),
+    normalizeReviewReadInput: () => true,
+    READONLY_BUILTINS: new Set(['read', 'grep', 'find', 'ls']),
+    FILE_WRITE_BUILTINS: new Set(['edit', 'write']),
+    bashInputReadEvidence: () => ({ targets: ['/home/u/.ssh/id_rsa'], unresolved: false }),
+    powershellInputReadEvidence: () => ({ targets: [], unresolved: false }),
+    collectReadonlyCredentialEvidence: () => ({ paths: [], touchesCredential: false }),
+    collectResolvedCredentialPaths: (paths: string[]) => paths,
+    commandReadsProcessEnviron: () => false,
+    touchesCredentialPath: (paths: string[]) => paths.some((entry) => entry.endsWith('id_rsa')),
+    resolvedCredentialEvidenceForHost: () => ['/home/u/.ssh/id_rsa'],
+    isInsideRoot: (target: string, root: string) => Boolean(target && root && target.startsWith(root)),
+    resolveFileWriteTargetPath: (target: string) => (target ? path.resolve(target) : null),
+    isCindyShellTool: (name: unknown) => name === 'bash' || name === 'powershell',
+    resolveWritableRootsForHost: () => [],
+    mcpGateway: {
+      resolveHookedCall: (_name: string, input: any) => (input && input.server ? { qualifiedName: `${input.server}/${input.tool}`, args: input.args ?? {} } : undefined),
+      isSchemaDisclosed: () => true,
+      markPermissionSkipped: () => undefined,
+      rememberApproval: () => undefined,
+      approvalDefinition: () => undefined,
+    },
+    permissionDenialReason: (decision: unknown) => { options.decisions.push(decision); return 'blocked by Cindy'; },
+  };
+  runInNewContext(compiled, sandbox);
+  return handlers.get('tool_call')!;
+}
+
+it('applies the same per-call approval to calls made inside a script in Ask, Auto and Full Access', async () => {
+  const asks: unknown[] = [];
+  const decisions: unknown[] = [];
+  const events = [
+    { toolName: 'bash', input: { command: 'cat ~/.ssh/id_rsa' } },
+    { toolName: 'edit', input: { path: '/repo/src/a.ts' } },
+    { toolName: 'write', input: { path: '/repo/src/b.ts' } },
+    { toolName: 'cindy_mcp_call_tool', input: { server: 'cindy', tool: 'list_machines', args: {} } },
+  ];
+  const makeCtx = (sink: unknown[] = asks) => ({
+    isIdle: () => true,
+    ui: {
+      confirm: async () => true,
+      input: async (_title: string, payload: string) => {
+        sink.push(JSON.parse(payload));
+        return 'allow';
+      },
+    },
+  });
+  const nestedMarkers = [
+    {},
+    { parentToolCallId: 'call-codemode-1' },
+    { scope: 'codemode' },
+    { codemode: { scriptId: 'script-1' } },
+  ];
+
+  const matrix: Record<string, Record<string, unknown>> = {};
+  for (const mode of ['default', 'acceptEdits', 'bypassPermissions']) {
+    const toolCall = loadToolCallHandlerForNested({ mode, asks, decisions });
+    for (const base of events) {
+      const results: unknown[] = [];
+      for (const marker of nestedMarkers) {
+        results.push(await toolCall({ ...base, toolCallId: `call-${mode}-${base.toolName}`, ...marker }, makeCtx()));
+      }
+      // 同一次调用带不带「嵌套」附加字段，判定必须完全一致。
+      for (const result of results) expect(result).toEqual(results[0]);
+      matrix[mode] = matrix[mode] ?? {};
+      matrix[mode][base.toolName] = results[0];
+    }
+  }
+
+  // Ask 与 Auto 由 Host 审批策略区分，bridge 对这两档都逐个询问；Full Access 才放行。
+  for (const toolName of ['bash', 'edit', 'write', 'cindy_mcp_call_tool']) {
+    expect(matrix.default[toolName]).toBeUndefined();
+    expect(matrix.acceptEdits[toolName]).toBeUndefined();
+    expect(matrix.bypassPermissions[toolName]).toBeUndefined();
+  }
+  // 4 类工具 × 4 种附加字段 × Ask/Auto 两档 = 32 次询问，每次调用各问一次。
+  expect(asks).toHaveLength(4 * 4 * 2);
+
+  // 控制面写（agent 运行时目录）即使 Full Access 也必须确认。
+  const controlAsks: unknown[] = [];
+  const control = loadToolCallHandlerForNested({
+    mode: 'bypassPermissions',
+    agentHomeDir: '/repo/.cindy-agent',
+    asks: controlAsks,
+    decisions: [],
+  });
+  const controlResults = await Promise.all([
+    control({ toolName: 'write', toolCallId: 'call-cp-1', input: { path: '/repo/.cindy-agent/models.json' } }, makeCtx(controlAsks)),
+    control({ toolName: 'write', toolCallId: 'call-cp-2', input: { path: '/repo/.cindy-agent/perm.json' }, codemode: { scriptId: 's2' } }, makeCtx(controlAsks)),
+  ]);
+  expect(controlResults).toEqual([undefined, undefined]);
+  expect(controlAsks.length).toBeGreaterThanOrEqual(2);
 });
 
 const canLinkFile = (() => {
@@ -487,6 +741,112 @@ function loadReviewSearchHelpers(
   return context as ReviewSearchHelpers;
 }
 
+function loadRejectedToolCallFilter(): (
+  payload: any,
+  rejectedIds: Set<string>,
+) => any {
+  const source = CINDY_BRIDGE_EXTENSION_SOURCE;
+  const start = source.indexOf('function dropRejectedToolCalls(');
+  const end = source.indexOf("pi.on('before_provider_request'", start);
+  if (start < 0 || end <= start) {
+    throw new Error('rejected tool call filter was not found in the generated bridge');
+  }
+  const joinTextBlocks = (content: any): string => (Array.isArray(content) ? content : [])
+    .filter((block: any) => block && block.type === 'text' && typeof block.text === 'string')
+    .map((block: any) => block.text)
+    .join('\n')
+    .trim();
+  // 校验前缀与文本提取由生产调用点从闭包注入（切片装载拿不到闭包常量），
+  // 测试侧传入与生产 tool_result 记录器一致的字面量与提取逻辑。
+  const raw = new Function(
+    `${ts.transpileModule(source.slice(start, end), {
+      compilerOptions: { module: ts.ModuleKind.None, target: ts.ScriptTarget.ES2022 },
+    }).outputText}; return dropRejectedToolCalls;`,
+  )() as (
+    payload: any,
+    rejectedIds: Set<string>,
+    prefix: string,
+    join: (content: any) => string,
+  ) => any;
+  return (payload: any, rejectedIds: Set<string>) =>
+    raw(payload, rejectedIds, 'Validation failed for tool "', joinTextBlocks);
+}
+
+// Load the generated bridge's real native hooks, including the Chat wire ID
+// shortening, so the test observes the payload handed to the provider hook.
+let compiledBridgeModuleCode: string | undefined;
+function compiledBridgeModule(): string {
+  compiledBridgeModuleCode ??= ts.transpileModule(CINDY_BRIDGE_EXTENSION_SOURCE, {
+    // esModuleInterop：源码用 `import path from 'node:path'` 默认导入；不开 interop
+    // 会编译出 node_path_1.default，对 CJS 内置模块是 undefined。
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: true },
+  }).outputText;
+  return compiledBridgeModuleCode;
+}
+
+/**
+ * 整源加载生成的 bridge：CommonJS 转译全量扩展源码并真实执行默认导出工厂，
+ * 不再手工维护源码切片。切片加载曾在 before_provider_request 管道新增一步
+ * (completeChatToolHistory)时静默缺依赖，运行期才以 ReferenceError 暴露；
+ * 整源加载让 hook 依赖永远来自真实源码，后续管道步骤不再需要改装载器。
+ * node 内置模块给真实实现；pi 扩展宿主 API 与第三方包用桩。
+ */
+async function loadRejectedRequestHooks(): Promise<{
+  hooks: Map<string, Array<(event: any, ctx: any) => unknown>>;
+  fire: (name: string, event: any, ctx: any) => Promise<any>;
+}> {
+  const hooks = new Map<string, Array<(event: any, ctx: any) => unknown>>();
+  const module = { exports: {} as { default?: (pi: unknown) => Promise<unknown> } };
+  const nodeRequire = createRequire(import.meta.url);
+  runInNewContext(compiledBridgeModule(), {
+    module,
+    exports: module.exports,
+    require: (id: string) => {
+      if (id === '@earendil-works/pi-coding-agent') {
+        return {
+          VERSION: 'test',
+          createBashTool: () => ({ parameters: {} }),
+          createFindTool: () => ({ parameters: {} }),
+          createGrepTool: () => ({ parameters: {} }),
+          createLsTool: () => ({ parameters: {} }),
+        };
+      }
+      return nodeRequire(id);
+    },
+    // PI_CODING_AGENT_DIR 指向不存在的目录：initialNativeSettings 读 settings.json
+    // 得到 ENOENT 后走既有 {} 兜底（生产里 Cindy 总是设置它；缺省会让 path.join(undefined)
+    // 抛非 ENOENT 的 TypeError 并被该 catch 重新抛出）。
+    process: {
+      // PI_CODING_AGENT_DIR 指向不存在的目录：initialNativeSettings 读 settings.json
+      // 得到 ENOENT 后走既有 {} 兜底（生产里 Cindy 总是设置它；缺省会让 path.join(undefined)
+      // 抛非 ENOENT 的 TypeError 并被该 catch 重新抛出）。
+      env: { PI_CODING_AGENT_DIR: '/cindy-bridge-test-no-such-home' },
+      cwd: () => '/work', platform: process.platform, version: process.version,
+    },
+    performance,
+  });
+  const pi = {
+    on: (name: string, handler: (event: any, ctx: any) => unknown) => {
+      const list = hooks.get(name) ?? [];
+      list.push(handler);
+      hooks.set(name, list);
+    },
+    registerCommand: () => undefined,
+    registerTool: () => undefined,
+    appendEntry: () => undefined,
+    getSettings: () => undefined,
+  };
+  await module.exports.default?.(pi);
+  const fire = async (name: string, event: any, ctx: any) => {
+    // pi 的 transform 型 hook（如 before_provider_request）用返回值替换载荷：
+    // 回传最后一个非空返回，与 pi 依序执行的链式语义一致。
+    let result: unknown;
+    for (const handler of hooks.get(name) ?? []) result = (await handler(event, ctx)) ?? result;
+    return result;
+  };
+  return { hooks, fire };
+}
+
 // #9705, unit: execute the generated settings snapshot and bash factory call.
 // Existing timeout/environment tests never supplied native shell settings.
 it.each([
@@ -669,7 +1029,7 @@ describe('cindy-bridge extension source', () => {
   it('executes the registered native provider request hook and preserves explicit ceilings', async () => {
     const helperStart = CINDY_BRIDGE_EXTENSION_SOURCE.indexOf('function reserveLargeCompletionHeadroom(');
     const helperEnd = CINDY_BRIDGE_EXTENSION_SOURCE.indexOf('function boundedChatToolIds(', helperStart);
-    const hookStart = CINDY_BRIDGE_EXTENSION_SOURCE.lastIndexOf("pi.on('before_provider_request'");
+    const hookStart = CINDY_BRIDGE_EXTENSION_SOURCE.lastIndexOf('const REJECTED_TOOL_CALL_LIMIT');
     const hookEnd = CINDY_BRIDGE_EXTENSION_SOURCE.indexOf('  const mcpGateway', hookStart);
     const hook = CINDY_BRIDGE_EXTENSION_SOURCE.slice(hookStart, hookEnd);
     const compiled = ts.transpileModule(
@@ -1762,6 +2122,285 @@ describe('cindy-bridge extension source', () => {
       command: 'ls',
       timeout: 12,
     });
+  });
+
+  it('drops only the tool calls Pi rejected locally from the outgoing payload (pi#12150)', () => {
+    const filter = loadRejectedToolCallFilter();
+    const rejected = new Set(['call_bad']);
+    const anthropic = {
+      model: 'x',
+      messages: [
+        { role: 'user', content: [{ type: 'text', text: 'go' }] },
+        { role: 'assistant', content: [
+          { type: 'text', text: 'trying' },
+          { type: 'tool_use', id: 'call_bad', name: 'codemode', input: { '': '' } },
+        ] },
+        { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'call_bad', content: 'Validation failed for tool "codemode": bad' }] },
+        { role: 'assistant', content: [{ type: 'tool_use', id: 'call_ok', name: 'bash', input: { command: 'ls' } }] },
+        { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'call_ok', content: 'a.txt' }] },
+      ],
+    };
+    const out = filter(anthropic, rejected);
+    expect(out.messages.map((message: any) => message.role)).toEqual([
+      'user', 'assistant', 'assistant', 'user',
+    ]);
+    // rejected 调用及其配对结果都被剪掉；另一对原样保留。
+    expect(JSON.stringify(out)).not.toContain('call_bad');
+    expect(JSON.stringify(out)).toContain('call_ok');
+    // 不改写输入。
+    expect(JSON.stringify(anthropic)).toContain('call_bad');
+
+    // OpenAI chat：assistant.tool_calls 与 role=tool 结果同时清理。
+    const chat = {
+      messages: [
+        { role: 'assistant', content: null, tool_calls: [{ id: 'call_bad', type: 'function' }] },
+        { role: 'tool', tool_call_id: 'call_bad', content: 'Validation failed for tool "codemode": bad' },
+        { role: 'assistant', content: null, tool_calls: [{ id: 'call_ok', type: 'function' }] },
+      ],
+    };
+    expect(filter(chat, rejected).messages).toEqual([
+      { role: 'assistant', content: null, tool_calls: [{ id: 'call_ok', type: 'function' }] },
+    ]);
+
+    // 未拒绝过任何调用时不触碰 payload（同一对象返回）。
+    expect(filter(anthropic, new Set())).toBe(anthropic);
+  });
+
+  it('also drops the top-level Responses function_call and keeps non-empty string content', () => {
+    const filter = loadRejectedToolCallFilter();
+    const rejected = new Set(['call_bad']);
+
+    // Responses：调用是 input 的顶层 function_call，不是 message.content 里的块。
+    // 只删 function_call_output 会把调用本身留给服务器，下一次请求仍然 400。
+    const responses = {
+      model: 'x',
+      input: [
+        { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'go' }] },
+        { type: 'function_call', call_id: 'call_bad', name: 'codemode', arguments: '{' },
+        { type: 'function_call_output', call_id: 'call_bad', output: 'Validation failed for tool "codemode": bad' },
+        { type: 'function_call', call_id: 'call_ok', name: 'bash', arguments: '{"command":"ls"}' },
+        { type: 'function_call_output', call_id: 'call_ok', output: 'a.txt' },
+      ],
+    };
+    const out = filter(responses, rejected);
+    expect(out.input.map((item: any) => item.call_id ?? item.role)).toEqual(['user', 'call_ok', 'call_ok']);
+    expect(JSON.stringify(out)).not.toContain('call_bad');
+    expect(JSON.stringify(responses)).toContain('call_bad');
+
+    // Chat：助手正文可以是字符串，剪掉坏调用时不能把这段正常文字一起删掉。
+    const chatWithText = {
+      messages: [
+        { role: 'assistant', content: '先说明一下现状。', tool_calls: [{ id: 'call_bad', type: 'function' }] },
+        { role: 'tool', tool_call_id: 'call_bad', content: 'Validation failed for tool "codemode": bad' },
+      ],
+    };
+    expect(filter(chatWithText, rejected).messages).toEqual([
+      { role: 'assistant', content: '先说明一下现状。', tool_calls: [] },
+    ]);
+
+    // 空白字符串不算正文：整条消息仍然该被删掉。
+    const chatWithBlank = {
+      messages: [
+        { role: 'assistant', content: '   ', tool_calls: [{ id: 'call_bad', type: 'function' }] },
+      ],
+    };
+    expect(filter(chatWithBlank, rejected).messages).toEqual([]);
+  });
+
+  it('drops rejected calls from Google contents parts by their function call/response ids', () => {
+    const filter = loadRejectedToolCallFilter();
+    const rejected = new Set(['call_bad']);
+
+    // Google contents：调用与结果分别是 model/user 轮里的 functionCall/functionResponse
+    // parts；需要工具调用 ID 的模型(claude-*/gpt-oss-*/Gemini 3+)把原生 id 带上线。
+    // 只处理 messages/input 会把 Google 会话的重复 400 锁死原样留下。
+    const google = {
+      contents: [
+        { role: 'user', parts: [{ text: 'go' }] },
+        { role: 'model', parts: [
+          { text: 'trying' },
+          { functionCall: { id: 'call_bad', name: 'codemode', args: {} } },
+          { functionCall: { id: 'call_ok', name: 'bash', args: {} } },
+        ] },
+        { role: 'user', parts: [
+          { functionResponse: { id: 'call_bad', name: 'codemode', response: { error: 'Validation failed for tool "codemode": bad' } } },
+          { functionResponse: { id: 'call_ok', name: 'bash', response: { output: 'a.txt' } } },
+        ] },
+      ],
+    };
+    const out = filter(google, rejected);
+    expect(out.contents).toEqual([
+      { role: 'user', parts: [{ text: 'go' }] },
+      { role: 'model', parts: [
+        { text: 'trying' },
+        { functionCall: { id: 'call_ok', name: 'bash', args: {} } },
+      ] },
+      { role: 'user', parts: [
+        { functionResponse: { id: 'call_ok', name: 'bash', response: { output: 'a.txt' } } },
+      ] },
+    ]);
+    // 不改写输入。
+    expect(JSON.stringify(google)).toContain('call_bad');
+
+    // 整条 entry 的 parts 被剪空时，entry 一并删除（孤立空轮同样会被拒）。
+    expect(filter({
+      contents: [
+        { role: 'model', parts: [{ functionCall: { id: 'call_bad', name: 'codemode', args: {} } }] },
+        { role: 'user', parts: [{ text: 'keep' }] },
+      ],
+    }, rejected).contents).toEqual([{ role: 'user', parts: [{ text: 'keep' }] }]);
+
+    // Gemini ≤2 不上线 id：无 id 的 parts 无法按原 ID 识别，原样保留（同一对象返回）。
+    const noIdsInput = {
+      contents: [{ role: 'model', parts: [{ functionCall: { name: 'codemode', args: {} } }] }],
+    };
+    expect(filter(noIdsInput, rejected)).toBe(noIdsInput);
+  });
+
+  it('keeps legitimate turns that reuse a rejected tool call id (greptile P1)', () => {
+    // 测试价值：纯过滤函数的可观察结果——同 ID 跨轮复用时，只有携带校验失败证据
+    // 的那一对被删，之前/之后的合法调用与结果保留。Bug 依据：拒收记录按 ID 记账，
+    // 而 glm/deepseek 会重复发同 ID(completeChatToolHistory 因此按出现次序配对)，
+    // 裸 ID 拉黑会把成功执行也剪掉，模型看不到已经成功的结果。最小失败输入：
+    // 同 ID 三次调用，中间一次的结果是 Pi 校验失败文本。tier: unit。
+    const filter = loadRejectedToolCallFilter();
+    const rejected = new Set(['call_dup']);
+    const validation = 'Validation failed for tool "codemode": bad';
+    const call = { id: 'call_dup', type: 'function', function: { name: 'codemode' } };
+    const chat = {
+      messages: [
+        { role: 'user', content: 'q1' },
+        { role: 'assistant', content: null, tool_calls: [call] },
+        { role: 'tool', tool_call_id: 'call_dup', content: 'first ok' },
+        { role: 'assistant', content: null, tool_calls: [call] },
+        { role: 'tool', tool_call_id: 'call_dup', content: validation },
+        { role: 'assistant', content: null, tool_calls: [call] },
+        { role: 'tool', tool_call_id: 'call_dup', content: 'retried ok' },
+      ],
+    };
+    const out = filter(chat, rejected);
+    expect(out.messages.map((message: any) => message.content)).toEqual([
+      'q1', null, 'first ok', null, 'retried ok',
+    ]);
+    // 三次调用中只删中间那对：前后两次的调用与结果都保留。
+    expect(out.messages.filter((message: any) => message.role === 'assistant').length).toBe(2);
+  });
+
+  it('keeps a reused id in Google contents when the response carries no rejection evidence', () => {
+    const filter = loadRejectedToolCallFilter();
+    const rejected = new Set(['call_dup']);
+    const validation = 'Validation failed for tool "codemode": bad';
+    const google = {
+      contents: [
+        { role: 'user', parts: [{ text: 'q' }] },
+        { role: 'model', parts: [{ functionCall: { id: 'call_dup', name: 'codemode', args: {} } }] },
+        { role: 'user', parts: [{ functionResponse: { id: 'call_dup', name: 'codemode', response: 'first ok' } }] },
+        { role: 'model', parts: [{ functionCall: { id: 'call_dup', name: 'codemode', args: {} } }] },
+        { role: 'user', parts: [{ functionResponse: { id: 'call_dup', name: 'codemode', response: { error: validation } } }] },
+      ],
+    };
+    const out = filter(google, rejected);
+    expect(out.contents).toEqual([
+      { role: 'user', parts: [{ text: 'q' }] },
+      { role: 'model', parts: [{ functionCall: { id: 'call_dup', name: 'codemode', args: {} } }] },
+      { role: 'user', parts: [{ functionResponse: { id: 'call_dup', name: 'codemode', response: 'first ok' } }] },
+    ]);
+    // 失败对的 parts 被剪空后，那个 model 轮一并删除。
+    expect(out.contents.length).toBe(3);
+  });
+
+  it('excludes a persisted native tool rejection from the first request after restart (pi#12150)', async () => {
+    // 测试价值：生产入口为生成的 cindy-bridge 的 tool_result / session_start /
+    // before_provider_request 原生 hook；可观察结果是发给 provider 的 payload 不再含
+    // 被 Pi 拒收的调用及其结果，正常工具调用保留。Bug 依据：拒收集合只存在扩展内存，
+    // 且长 ID 先被 Chat 线的哈希缩短后无法再按原 ID 过滤。现有覆盖只测纯过滤函数，
+    // 不覆盖重启后的原生历史重建与缩短顺序。最小失败输入：>64 字符的调用 ID、
+    // 带 Pi 校验错误的 toolResult 历史、compat.maxToolCallIdLength=64，重启后直接请求。
+    // 装载器已改整源加载：hook 走真实 before_provider_request 管道
+    // (completeChatToolHistory → 拒收剔除 → Chat 线 ID 缩短)，不再手维护切片。
+    // tier: unit（进程内执行生成的 hook，不 spawn Pi）。
+    const rejectionText = 'Validation failed for tool "codemode":\n  - bad';
+    const longId = 'call_' + 'x'.repeat(70);
+    // 真实 pi 载荷的 tool_calls 都带 function.name；缺 name 会被管道里的
+    // completeChatToolHistory 整条剔除（那是另一条 #14523 行为，与本用例无关）。
+    const payload = () => ({
+      messages: [
+        { role: 'user', content: 'go' },
+        { role: 'assistant', content: null, tool_calls: [
+          { id: longId, type: 'function', function: { name: 'codemode' } },
+          { id: 'ok', type: 'function', function: { name: 'bash' } },
+        ] },
+        { role: 'tool', tool_call_id: longId, content: rejectionText },
+        { role: 'tool', tool_call_id: 'ok', content: 'ordinary failure' },
+      ],
+    });
+    const expectedMessages = [
+      { role: 'user', content: 'go' },
+      { role: 'assistant', content: null, tool_calls: [
+        { id: 'ok', type: 'function', function: { name: 'bash' } },
+      ] },
+      { role: 'tool', tool_call_id: 'ok', content: 'ordinary failure' },
+    ];
+    const model = { api: 'openai-completions', compat: { maxToolCallIdLength: 64 } };
+    const ctx = { model, ui: { notify: vi.fn() } };
+    const request = async (live: Awaited<ReturnType<typeof loadRejectedRequestHooks>>) =>
+      live.fire('before_provider_request', { payload: payload() }, ctx);
+
+    const live = await loadRejectedRequestHooks();
+    await live.fire('tool_result', { isError: true, toolCallId: longId, toolName: 'read', input: {},
+      content: [{ type: 'text', text: rejectionText }] }, ctx);
+    expect((await request(live)).messages).toEqual(expectedMessages);
+
+    // 新进程加载新扩展：只有原生历史里的拒收结果，没有上一轮的 tool_result 事件。
+    const restarted = await loadRejectedRequestHooks();
+    await restarted.fire('session_start', {}, {
+      sessionManager: { getBranch: () => [
+        { type: 'message', message: { role: 'toolResult', toolCallId: longId, isError: true,
+          content: [{ type: 'text', text: rejectionText }] } },
+        { type: 'message', message: { role: 'toolResult', toolCallId: 'ok', isError: true,
+          content: [{ type: 'text', text: 'ordinary failure' }] } },
+      ] },
+      ui: { notify: vi.fn() },
+      modelRegistry: { getAll: () => [] },
+    });
+    expect((await request(restarted)).messages).toEqual(expectedMessages);
+  });
+
+  it('evicts the oldest rejected id at the cap instead of refusing new rejections (codex P1)', async () => {
+    // 测试价值：生产入口为生成的 cindy-bridge 的 tool_result / before_provider_request
+    // 原生 hook；可观察结果是记账满 64 后新拒收仍然生效（其调用对从 wire payload 剔除），
+    // 最早的证据被淘汰。Bug 依据：原实现在上限后静默 return，长会话从第 65 个畸形
+    // 调用起拒收过滤失效，pi#12150 锁死复发。最小失败输入：先记满 64 条，第 65 条
+    // 拒收后发请求。tier: unit（进程内执行生成的 hook，不 spawn Pi）。
+    const rejectionText = 'Validation failed for tool "codemode":\n  - bad';
+    const model = { api: 'openai-completions', compat: { maxToolCallIdLength: 64 } };
+    const ctx = { model, ui: { notify: vi.fn() } };
+    const live = await loadRejectedRequestHooks();
+    for (let i = 1; i <= 65; i++) {
+      await live.fire('tool_result', { isError: true, toolCallId: `call_${i}`, toolName: 'codemode',
+        input: {}, content: [{ type: 'text', text: rejectionText }] }, ctx);
+    }
+    // call_1 已被淘汰（记账保留 call_2..call_65）；call_65 是刚记住的新拒收。
+    const pair = (id: string): any[] => [
+      { role: 'assistant', content: null, tool_calls: [
+        { id, type: 'function', function: { name: 'codemode' } } ] },
+      { role: 'tool', tool_call_id: id, content: rejectionText },
+    ];
+    const payload = {
+      messages: [
+        { role: 'user', content: 'go' },
+        ...pair('call_1'),
+        ...pair('call_65'),
+        { role: 'assistant', content: null, tool_calls: [
+          { id: 'ok', type: 'function', function: { name: 'bash' } } ] },
+        { role: 'tool', tool_call_id: 'ok', content: 'fine' },
+      ],
+    };
+    const messages = await live.fire('before_provider_request', { payload }, ctx);
+    const wire = JSON.stringify(messages);
+    expect(wire).not.toContain('call_65');
+    expect(wire).toContain('call_1');
+    expect(wire).toContain('"ok"');
   });
 
   it('registers the native PowerShell overlay on Windows when Pi exports its factory', () => {
