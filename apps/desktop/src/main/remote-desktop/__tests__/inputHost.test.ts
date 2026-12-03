@@ -531,6 +531,13 @@ describe('native input lifecycle', () => {
 
 it('keeps Linux whole-desktop coordinates normalized and releases input before returning ownership', async () => {
   vi.useFakeTimers();
+  // Whole-desktop mode requires DISPLAY to be unset; sibling workers may leak it.
+  const savedEnv: Array<[string, string | undefined]> = [
+    'DISPLAY',
+    'WAYLAND_DISPLAY',
+    'XDG_SESSION_TYPE',
+  ].map(key => [key, process.env[key]]);
+  for (const [key] of savedEnv) delete process.env[key];
   const c = childProcess();
   const host = new DesktopInputHost(vi.fn(), {
     platform: 'linux',
@@ -584,6 +591,10 @@ it('keeps Linux whole-desktop coordinates normalized and releases input before r
   } finally {
     host.stop();
     c.exit();
+    for (const [key, value] of savedEnv) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
   }
 });
 

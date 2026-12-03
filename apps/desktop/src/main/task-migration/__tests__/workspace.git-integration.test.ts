@@ -129,7 +129,11 @@ describe('cross-machine project snapshots', () => {
     expect({ ...(await inventoryWorktree(target)) }).toEqual(expected);
     expect(await fs.readFile(path.join(target, 'Fw', 'Headers', 'x.h'), 'utf8')).toBe('x');
     expect(await fs.readFile(path.join(target, 'via'), 'utf8')).toBe('x');
-    expect(await fs.readlink(path.join(target, 'Pods', 'gen.h'))).toBe('../build/generated/gen.h');
+    // Windows readlink normalizes the stored target to backslashes, so compare the
+    // POSIX form: the semantic link target is what matters, not the platform's
+    // separator at rest.
+    const restoredLink = await fs.readlink(path.join(target, 'Pods', 'gen.h'));
+    expect(restoredLink.split('\\').join('/')).toBe('../build/generated/gen.h');
   });
   // symlink-platform-skip: Windows cannot create a FIFO or a directory name ending in a space.
   it.skipIf(process.platform === 'win32')(

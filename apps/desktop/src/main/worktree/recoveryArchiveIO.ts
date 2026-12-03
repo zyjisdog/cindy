@@ -43,7 +43,12 @@ export async function inventoryWorktree(root: string, maxBytes?: number, exclude
       if (stat.isDirectory() && excludePaths.includes(relative)) continue;
       const mode = restorableMode(stat.mode);
       if (stat.isSymbolicLink()) {
-        files[relative] = { kind: 'link', hash: await fs.readlink(absolute), mode };
+        // Windows readlink returns the stored target with platform separators even when the
+        // link was created from a forward-slash text. Normalize to POSIX so portability
+        // checks and cross-machine restores see the canonical form on every platform
+        // (backslash text would be refused as unsafe by the migration link checks).
+        const target = await fs.readlink(absolute);
+        files[relative] = { kind: 'link', hash: target.split('\\').join('/'), mode };
       } else if (stat.isDirectory()) {
         files[relative] = { kind: 'directory', hash: '', mode };
         await walk(absolute);
