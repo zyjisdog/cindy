@@ -50,19 +50,20 @@ export interface SharedGlobalSkillsPreparationPorts {
 }
 
 export function createSharedGlobalSkillsPreparation(ports: SharedGlobalSkillsPreparationPorts): {
-  ensureSharedGlobalSkills(): Promise<void>;
+  /** Resolves with whether the projection is clean; warnings mean some links may be missing. */
+  ensureSharedGlobalSkills(): Promise<boolean>;
 } {
   const sharedSkillsPreparation = new PreparationCache(30_000);
   /** Last reported set of persistent projection warnings; each set is logged once. */
   let reportedPersistentSkillWarnings = '[]';
 
-  async function ensureSharedGlobalSkills(): Promise<void> {
+  async function ensureSharedGlobalSkills(): Promise<boolean> {
     const scope = ports.preparationScope();
     // The opt-in setting and root listings are part of the key so a cached completion
     // never hides a crossAgentSyncEnabled toggle or an added/removed global skill.
     const fingerprint = await sharedGlobalSkillLinksFingerprint();
     const keyFor = (value: string) => JSON.stringify([scope.key, value]);
-    await sharedSkillsPreparation.ensure(keyFor(fingerprint), async () => {
+    return sharedSkillsPreparation.ensure(keyFor(fingerprint), async () => {
       const verified = await runEnsureSharedGlobalSkills(scope, fingerprint);
       return verified !== null && scope.current() ? keyFor(verified) : false;
     });
