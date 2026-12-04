@@ -58,7 +58,7 @@ async function setupParentWithSubmodule(): Promise<{ parent: string; sub: string
   await runGit(['add', 'root.txt'], { cwd: parent });
   await runGit(['commit', '--no-gpg-sign', '-m', 'parent seed'], { cwd: parent });
   await runGit(
-    ['-c', 'protocol.file.allow=always', 'submodule', 'add', upstream, 'vendor/lib'],
+    ['-c', 'protocol.file.allow=always', '-c', 'core.autocrlf=false', 'submodule', 'add', upstream, 'vendor/lib'],
     { cwd: parent },
   );
   await runGit(['commit', '--no-gpg-sign', '-m', 'add submodule'], { cwd: parent });
@@ -191,7 +191,7 @@ describe('readReviewSubmoduleIdentity (#2463)', () => {
     await runGit(['commit', '--no-gpg-sign', '-m', 'parent seed'], { cwd: parent });
     for (const name of ['vendor/a', 'vendor/b']) {
       await runGit(
-        ['-c', 'protocol.file.allow=always', 'submodule', 'add', upstream, name],
+        ['-c', 'protocol.file.allow=always', '-c', 'core.autocrlf=false', 'submodule', 'add', upstream, name],
         { cwd: parent },
       );
       await configureRepo(path.join(parent, ...name.split('/')));
@@ -272,7 +272,7 @@ describe('readReviewSubmoduleIdentity (#2463)', () => {
     await runGit(['commit', '--no-gpg-sign', '-m', 'parent seed'], { cwd: parent });
     for (const name of ['vendor/a', 'vendor/b']) {
       await runGit(
-        ['-c', 'protocol.file.allow=always', 'submodule', 'add', upstream, name],
+        ['-c', 'protocol.file.allow=always', '-c', 'core.autocrlf=false', 'submodule', 'add', upstream, name],
         { cwd: parent },
       );
       await configureRepo(path.join(parent, ...name.split('/')));
@@ -346,7 +346,7 @@ async function setupNestedChain(levels: number): Promise<{ parent: string; inner
     await fs.writeFile(path.join(repo, `file-l${i}.txt`), `l${i}\n`);
     await runGit(['add', '.'], { cwd: repo });
     await runGit(['commit', '--no-gpg-sign', '-m', `l${i} seed`], { cwd: repo });
-    await runGit(['-c', 'protocol.file.allow=always', 'submodule', 'add', upstream, 'child'], {
+    await runGit(['-c', 'protocol.file.allow=always', '-c', 'core.autocrlf=false', 'submodule', 'add', upstream, 'child'], {
       cwd: repo,
     });
     await runGit(['commit', '--no-gpg-sign', '-m', 'add child'], { cwd: repo });
@@ -357,7 +357,7 @@ async function setupNestedChain(levels: number): Promise<{ parent: string; inner
   await fs.writeFile(path.join(parent, 'root.txt'), 'root\n');
   await runGit(['add', 'root.txt'], { cwd: parent });
   await runGit(['commit', '--no-gpg-sign', '-m', 'parent seed'], { cwd: parent });
-  await runGit(['-c', 'protocol.file.allow=always', 'submodule', 'add', upstream, 'vendor/lib'], {
+  await runGit(['-c', 'protocol.file.allow=always', '-c', 'core.autocrlf=false', 'submodule', 'add', upstream, 'vendor/lib'], {
     cwd: parent,
   });
   await runGit(['commit', '--no-gpg-sign', '-m', 'add submodule'], { cwd: parent });
@@ -415,7 +415,7 @@ describe('readReviewSubmoduleIdentity 路径边界 (#2463 review)', () => {
       await runGit(['add', 'root.txt'], { cwd: parent });
       await runGit(['commit', '--no-gpg-sign', '-m', 'parent seed'], { cwd: parent });
       await runGit(
-        ['-c', 'protocol.file.allow=always', 'submodule', 'add', upstream, 'vendor/lib '],
+        ['-c', 'protocol.file.allow=always', '-c', 'core.autocrlf=false', 'submodule', 'add', upstream, 'vendor/lib '],
         { cwd: parent },
       );
       await runGit(['commit', '--no-gpg-sign', '-m', 'add submodule'], { cwd: parent });
