@@ -903,8 +903,6 @@ function parseLatestReport(raw: string | null): OrcaStructuredWorkerReport | nul
     return null;
   }
 }
-  }
-}
 
 function workerToRecord(
   worker: typeof orcaWorkers.$inferSelect,
