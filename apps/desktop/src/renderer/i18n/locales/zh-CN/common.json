@@ -1407,9 +1407,9 @@
     "MODEL_SWITCH_TASK_RUNNING": "模型未切换：当前任务仍在运行。请等待本次回复结束后再试",
     "MODEL_WINDOW_PREPARATION_IN_PROGRESS": "模型未切换：正在整理当前任务的上下文。请等待完成后再试",
     "SESSION_RUNNING": "当前任务正在运行，请稍后再试。",
-    "PI_IMAGE_INPUT_UNSUPPORTED": "当前 Pi 模型未启用图片输入。请切换到支持图片的模型；如果这是自定义模型，请在供应商设置中开启“支持图片输入”，然后新建 Pi 任务。",
+    "PI_IMAGE_INPUT_UNSUPPORTED": "当前 Pi 模型未启用图片输入。请切换到支持图片的模型；如果这是自定义模型，请在供应商设置中开启“支持图片输入”，然后切换一次模型或新建 Pi 任务。",
     "CREDENTIAL_SWITCH_BUSY": "Codex 正在其它任务中运行，本次来源切换未生效（本任务仍使用原来源）。等它结束后再试。",
-    "PI_CATALOG_RELOAD_UNCONFIRMED": "模型目录重载未确认，已终止本任务。请重新打开任务后再切换模型。",
+    "PI_CATALOG_RELOAD_UNCONFIRMED": "模型目录重载未确认，已终止本任务。请重新打开任务后重试。",
     "REMOTE_MODEL_SWITCH_ROUTE_CHANGE": "目标模型或来源需要不同的远端路由，请关闭并重新创建远程任务后生效。",
     "REMOTE_PROVIDER_UPDATING": "供应商凭证正在更新，请稍后重试",
     "REMOTE_PROVIDER_UNSUPPORTED": "该供应商不支持 SSH 远程任务，请更换来源",
@@ -1443,7 +1443,8 @@
     "REMOTE_AGENT_SHARE_UNAVAILABLE": "模型未切换：分享的供应商暂时不可用（对方电脑不在线，或对方暂时关闭了分享）。请稍后再试或换一个模型。",
     "REMOTE_AGENT_SHARE_LEGACY_DISABLED": "模型未切换：这是旧版分享，开启「仅使用 Agent-Net」后暂时不能用。关闭这个开关，或换一个模型。",
     "SSH_HOST_KEY_MISMATCH": "SSH 主机密钥已变化",
-    "DEVICE_LINK_MEDIA_ACCESS_DENIED": "Cindy 无法读取源附件，消息未发送。请将文件另存到“下载”或其他可访问的文件夹，移除原附件，再用附件按钮添加副本后发送。"
+    "DEVICE_LINK_MEDIA_ACCESS_DENIED": "Cindy 无法读取源附件，消息未发送。请将文件另存到“下载”或其他可访问的文件夹，移除原附件，再用附件按钮添加副本后发送。",
+    "PI_IMAGE_CAPABILITY_REFRESH_FAILED": "图片输入能力更新未生效（已回滚或稍后自动重试）。请重试；若持续失败请重新打开任务。"
   },
   "providerError": {
     "AUTH_INVALID": "当前接口认证失败，请检查地址、密钥和认证方式",
@@ -4574,7 +4575,28 @@
           "codexContextUnknown": "未读取到 CLI 配置",
           "codexContextValues": "总窗口 {{total}} · 可用 {{usable}} · 自动压缩 {{compact}} tokens",
           "contextLimitGptHint": "GPT 默认最多使用 272K；可在此自定义到 1M。Codex 会同步应用窗口与自动压缩阈值，保留 5% 余量；实际容量受模型服务限制。",
-          "contextLimitClaudeHint": "Claude 1M 模型默认最多使用 400K 上下文以节省用量；可在此自定义至 1M。应用于此模型的所有可用引擎，后续运行生效。实际可用长度仍受模型服务限制。"
+          "contextLimitClaudeHint": "Claude 1M 模型默认最多使用 400K 上下文以节省用量；可在此自定义至 1M。应用于此模型的所有可用引擎，后续运行生效。实际可用长度仍受模型服务限制。",
+          "imageInputOverride": {
+            "label": "图片输入能力声明",
+            "inherit": "跟随供应商",
+            "declaredTrue": "支持图片输入",
+            "declaredFalse": "不支持图片输入",
+            "saveFailed": "保存图片输入能力失败",
+            "saveFailedWithReason": "保存图片输入能力失败：{{message}}"
+          },
+          "thinking": "思考",
+          "thinkingOverride": {
+            "label": "声明思考档位",
+            "inherit": "跟随供应商",
+            "declared": "已声明",
+            "sourceHint": "目录没有声明思考档位；若该模型实际会推理，可在此声明",
+            "saveFailed": "保存思考声明失败",
+            "saveFailedWithReason": "保存思考声明失败：{{reason}}"
+          },
+          "thinkingCapability": {
+            "on": "支持思考",
+            "off": "不支持思考"
+          }
         },
         "kindFilter": {
           "all": "全部",
@@ -17427,6 +17449,9 @@
       "usageLimitAutoContinueTitle": "用量上限重置后，如果你还没处理，这个任务会自动继续",
       "usageLimitAutoContinueCancel": "取消",
       "usageLimitAutoContinueCancelTitle": "取消自动继续，错误与重试仍保留",
+      "networkRecoveryAutoContinue": "网络恢复后自动继续",
+      "networkRecoveryRemoteDeviceAutoContinue": "设备重新连上后自动继续",
+      "networkRecoveryAutoContinueTitle": "网络恢复后，如果你还没处理，这个任务会自动继续",
       "usageLimitReached": "模型账号已达到用量上限",
       "usageLimitReachedWithReset": "模型账号已达到用量上限，预计于 {{resetAt}} 恢复。",
       "usageLimitReachedNoReset": "模型账号已达到用量上限。请等待用量上限重置，或切换其他模型后再重试。",
@@ -17550,6 +17575,10 @@
       "later": "暂不继续",
       "continueFailed_one": "有 {{count}} 个任务没能继续，可以打开任务后重试。",
       "continueFailed_other": "有 {{count}} 个任务没能继续，可以打开任务后重试。"
+    },
+    "interruptedAutoResume": {
+      "resumedToast": "已自动继续 {{count}} 个上次中断的任务",
+      "waitingNetworkToast": "发现 {{count}} 个上次中断的任务，将在网络恢复后自动继续"
     },
     "unreadFailedScheduleBanner": {
       "modelCatalogUnconfirmed": "暂时无法确认模型列表。已保留你选择的模型，可刷新模型列表后重试。",
@@ -17982,6 +18011,7 @@
         "labelFailed": "重新连接未成功",
         "labelNeutral": "重新连接",
         "labelUsageReset": "用量已重置，已自动继续",
+        "labelNetworkRecovered": "网络已恢复，已自动继续",
         "detail": {
           "reason": "中断原因",
           "attempt": "本次重试 {{attempt}}/{{total}}",
@@ -22553,7 +22583,8 @@
       "complete": "已完成",
       "budgetLimited": "已达上限",
       "usageLimited": "用量受限",
-      "capacityLimited": "模型服务繁忙"
+      "capacityLimited": "模型服务繁忙",
+      "networkWaiting": "等待网络恢复"
     },
     "turns": "{{used}} 轮",
     "turnsWithMax": "{{used}} / {{max}} 轮",
@@ -22580,6 +22611,7 @@
     "capacityRetryAt": "{{time}} 重试",
     "usageResumeNotice": "用量限制已重置，继续推进目标",
     "capacityRetryNotice": "模型服务繁忙，正在重试目标",
+    "networkResumeNotice": "网络已恢复，继续推进目标",
     "complete": {
       "record": "目标已达成 · {{turns}} 轮 · 耗时 {{duration}}"
     },

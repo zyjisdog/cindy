@@ -1407,9 +1407,9 @@
     "MODEL_SWITCH_TASK_RUNNING": "モデルは切り替わっていません。現在のタスクはまだ実行中です。今回の応答が完了してから再試行してください。",
     "MODEL_WINDOW_PREPARATION_IN_PROGRESS": "モデルは切り替わっていません。このタスクのコンテキストを整理しています。完了してから再試行してください。",
     "SESSION_RUNNING": "このセッションは現在タスクを実行中です。しばらくしてからもう一度お試しください。",
-    "PI_IMAGE_INPUT_UNSUPPORTED": "現在の Pi モデルでは画像入力が有効になっていません。画像に対応するモデルへ切り替えてください。カスタムモデルの場合は、プロバイダー設定で「画像入力に対応」を有効にしてから、新しい Pi タスクを開始してください。",
+    "PI_IMAGE_INPUT_UNSUPPORTED": "現在の Pi モデルでは画像入力が有効になっていません。画像に対応するモデルへ切り替えてください。カスタムモデルの場合は、プロバイダー設定で「画像入力に対応」を有効にしてから、モデルを一度切り替えるか、新しい Pi タスクを開始してください。",
     "CREDENTIAL_SWITCH_BUSY": "他の Codex タスクが実行中のため、今回のプロバイダー切り替えは適用されませんでした（セッションは元のプロバイダーのままです）。他のタスクが終わってからもう一度お試しください。",
-    "PI_CATALOG_RELOAD_UNCONFIRMED": "モデルカタログの再読み込みを確認できなかったため、このタスクを終了しました。タスクを開き直してからモデルを切り替えてください。",
+    "PI_CATALOG_RELOAD_UNCONFIRMED": "モデルカタログの再読み込みを確認できなかったため、このタスクを終了しました。タスクを開き直してから再試行してください。",
     "REMOTE_WORKDIR_INVALID": "リモートプロジェクトのパスが無効です。プロジェクトディレクトリを選び直してください。",
     "REMOTE_WORKDIR_NOT_FOUND": "リモートプロジェクトのディレクトリが見つかりません。選び直してください。",
     "REMOTE_WORKDIR_NOT_DIRECTORY": "リモートプロジェクトのパスはディレクトリではありません。プロジェクトディレクトリを選び直してください。",
@@ -1443,7 +1443,8 @@
     "REMOTE_AGENT_SHARE_UNAVAILABLE": "モデルは切り替わっていません。共有されたプロバイダーは一時的に利用できません（共有した人のパソコンがオフラインか、共有が一時的にオフになっています）。後でもう一度試すか、別のモデルを選んでください。",
     "REMOTE_AGENT_SHARE_LEGACY_DISABLED": "モデルは切り替わっていません。これは旧方式の共有のため、「Agent-Net のみ使用」がオンの間は使えません。オフにするか、別のモデルを選んでください。",
     "SSH_HOST_KEY_MISMATCH": "SSH ホスト鍵が変更されました",
-    "DEVICE_LINK_MEDIA_ACCESS_DENIED": "Cindy が元の添付ファイルを読み取れないため、メッセージは送信されていません。「ダウンロード」などアクセス可能なフォルダーにコピーを保存し、元の添付ファイルを削除してから、添付ボタンでコピーを追加し、再送信してください。"
+    "DEVICE_LINK_MEDIA_ACCESS_DENIED": "Cindy が元の添付ファイルを読み取れないため、メッセージは送信されていません。「ダウンロード」などアクセス可能なフォルダーにコピーを保存し、元の添付ファイルを削除してから、添付ボタンでコピーを追加し、再送信してください。",
+    "PI_IMAGE_CAPABILITY_REFRESH_FAILED": "画像入力能力の変更を適用できませんでした。変更はロールバックされたか、あとで再試行されます。もう一度操作するか、改善しない場合はタスクを開き直してください。"
   },
   "providerError": {
     "AUTH_INVALID": "このインターフェースで認証に失敗しました。アドレス、キー、認証方式を確認してください。",
@@ -4575,6 +4576,27 @@
           "codexContextValues": "総容量 {{total}} · 使用可能 {{usable}} · 自動圧縮 {{compact}} tokens",
           "contextLimitGptHint": "GPT は既定で最大 272K を使用します。ここで 1M に変更できます。Codex はウィンドウと自動圧縮のしきい値を同時に適用し、5% の余裕を確保します。実際の容量はモデルサービスに依存します。",
           "contextLimitClaudeHint": "Claude の 1M モデルは使用量を抑えるため既定で最大 400K のコンテキストを使用します。ここで最大 1M まで変更できます。このモデルで利用可能なすべてのエンジンに次回実行から適用されます。実際の容量はモデルサービスに依存します。"
+          "imageInputOverride": {
+            "label": "画像入力能力の宣言",
+            "inherit": "プロバイダーに従う",
+            "declaredTrue": "画像入力に対応",
+            "declaredFalse": "画像入力に非対応",
+            "saveFailed": "画像入力能力の保存に失敗しました",
+            "saveFailedWithReason": "画像入力能力の保存に失敗しました：{{message}}"
+          },
+          "thinking": "思考",
+          "thinkingOverride": {
+            "label": "思考ティアを宣言",
+            "inherit": "プロバイダーに従う",
+            "declared": "宣言済み",
+            "sourceHint": "カタログに思考ティアの宣言がありません。モデルが実際に推論する場合はここで宣言できます",
+            "saveFailed": "思考の宣言を保存できませんでした",
+            "saveFailedWithReason": "思考の宣言を保存できませんでした: {{reason}}"
+          },
+          "thinkingCapability": {
+            "on": "思考に対応",
+            "off": "思考に非対応"
+          }
         },
         "kindFilter": {
           "all": "すべて",
@@ -17427,6 +17449,9 @@
       "usageLimitAutoContinueTitle": "使用量の上限がリセットされるまでに操作がなければ、このタスクを自動で続行します",
       "usageLimitAutoContinueCancel": "キャンセル",
       "usageLimitAutoContinueCancelTitle": "自動続行をキャンセル（エラーと再試行は残ります）",
+      "networkRecoveryAutoContinue": "ネットワーク復旧後に自動で続行",
+      "networkRecoveryRemoteDeviceAutoContinue": "デバイス再接続後に自動で続行",
+      "networkRecoveryAutoContinueTitle": "ネットワークが復旧すると、未操作の場合はこのタスクを自動で続行します",
       "usageLimitReached": "モデルのアカウントは利用上限に達しました",
       "usageLimitReachedWithReset": "モデルのアカウントは利用上限に達しました。{{resetAt}} にリセットされる見込みです。",
       "usageLimitReachedNoReset": "モデルのアカウントは利用上限に達しました。上限のリセットを待つか、別のモデルに切り替えてから再試行してください。",
@@ -17550,6 +17575,10 @@
       "later": "後で",
       "continueFailed_one": "{{count}} 件のセッションを再開できませんでした。セッションを開いて再試行してください。",
       "continueFailed_other": "{{count}} 件のセッションを再開できませんでした。セッションを開いて再試行してください。"
+    },
+    "interruptedAutoResume": {
+      "resumedToast": "前回中断された {{count}} 件のタスクを自動で続行しました",
+      "waitingNetworkToast": "前回中断された {{count}} 件のタスクを検出しました。ネットワーク復旧後に自動で続行します"
     },
     "unreadFailedScheduleBanner": {
       "modelCatalogUnconfirmed": "モデル一覧を確認できませんでした。選択したモデルは保持されています。モデル一覧を更新して再試行してください。",
@@ -17982,6 +18011,7 @@
         "labelFailed": "再接続できませんでした",
         "labelNeutral": "再接続",
         "labelUsageReset": "使用量が回復したため自動で続行しました",
+        "labelNetworkRecovered": "ネットワークが復旧し、自動で続行しました",
         "detail": {
           "reason": "中断の理由",
           "attempt": "今回の再試行 {{attempt}}/{{total}}",
@@ -22553,7 +22583,8 @@
       "complete": "完了",
       "budgetLimited": "上限到達",
       "usageLimited": "利用上限",
-      "capacityLimited": "モデルサービスが混雑"
+      "capacityLimited": "モデルサービスが混雑",
+      "networkWaiting": "ネットワーク復旧待ち"
     },
     "turns": "{{used}} ターン",
     "turnsWithMax": "{{used}} / {{max}} ターン",
@@ -22580,6 +22611,7 @@
     "capacityRetryAt": "{{time}} に再試行",
     "usageResumeNotice": "利用枠が回復しました。目標を再開します",
     "capacityRetryNotice": "モデルサービスが混雑していました。目標を再試行します",
+    "networkResumeNotice": "ネットワークが復旧しました。目標を再開します",
     "complete": {
       "record": "目標達成 · {{turns}} ターン · {{duration}}"
     },

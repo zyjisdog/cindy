@@ -1443,7 +1443,8 @@
     "REMOTE_AGENT_SHARE_UNAVAILABLE": "模型未易：所分享之供方暫不可用（彼機不在線，或彼暫閉分享）。請稍後再試，或易一模型。",
     "REMOTE_AGENT_SHARE_LEGACY_DISABLED": "模型未易：此乃舊版分享，啟「唯用 Agent-Net」時暫不可用。請關此開關，或易一模型。",
     "SSH_HOST_KEY_MISMATCH": "SSH 主機金鑰已易",
-    "DEVICE_LINK_MEDIA_ACCESS_DENIED": "Cindy 不能讀來源附件，訊未遣。請將檔案另存至「下載」或他可存取之卷匣，移除原附件，再以附件按鈕納其副本而後遣之。"
+    "DEVICE_LINK_MEDIA_ACCESS_DENIED": "Cindy 不能讀來源附件，訊未遣。請將檔案另存至「下載」或他可存取之卷匣，移除原附件，再以附件按鈕納其副本而後遣之。",
+    "PI_IMAGE_CAPABILITY_REFRESH_FAILED": "圖片輸入之能未生效（已回退，或稍後自重試）。請再試；若仍不成，請重開此任務。"
   },
   "providerError": {
     "AUTH_INVALID": "今介面驗證未成，請察位址、金鑰與驗證方式",
@@ -4574,7 +4575,28 @@
           "codexContextUnknown": "未讀得 CLI 之設",
           "codexContextValues": "全窗 {{total}} · 可用 {{usable}} · 自縮於 {{compact}} tokens",
           "contextLimitGptHint": "GPT 預設至多用 272K；可於此自訂為 1M。Codex 將同套視窗與自動壓縮門檻，留 5% 餘量；實際容量受模型服務所限。",
-          "contextLimitClaudeHint": "Claude 1M 模型預設至多用 400K 上下文以省耗用；可於此自訂至 1M。施於此模型諸可用引擎，後續執行生效。實際可用長度仍受模型服務所限。"
+          "contextLimitClaudeHint": "Claude 1M 模型預設至多用 400K 上下文以省耗用；可於此自訂至 1M。施於此模型諸可用引擎，後續執行生效。實際可用長度仍受模型服務所限。",
+          "thinking": "思慮",
+          "thinkingOverride": {
+            "label": "聲明思慮之檔",
+            "inherit": "循供應商之定",
+            "declared": "已聲明",
+            "sourceHint": "目錄未聲明思慮之檔；若此模型實能推理，可於此聲明",
+            "saveFailed": "思慮之聲明未能存",
+            "saveFailedWithReason": "思慮之聲明未能存：{{reason}}"
+          },
+          "thinkingCapability": {
+            "on": "能思慮",
+            "off": "不能思慮"
+          },
+          "imageInputOverride": {
+            "label": "圖片輸入之能",
+            "inherit": "循供應商之定",
+            "declaredTrue": "能入圖片",
+            "declaredFalse": "不能入圖片",
+            "saveFailed": "圖片輸入之能未能存",
+            "saveFailedWithReason": "圖片輸入之能未能存：{{message}}"
+          }
         },
         "kindFilter": {
           "all": "全",
@@ -17418,6 +17440,9 @@
       "usageLimitAutoContinueTitle": "耗用上限重置之時，若君尚未處置，此差事將自續",
       "usageLimitAutoContinueCancel": "罷",
       "usageLimitAutoContinueCancelTitle": "罷其自續；謬誤與再試仍留",
+      "networkRecoveryAutoContinue": "待網路復通後自續",
+      "networkRecoveryRemoteDeviceAutoContinue": "待裝置重連後自續",
+      "networkRecoveryAutoContinueTitle": "網路復通之時，若君尚未處置，此差事將自續",
       "usageLimitReached": "模型名籍，耗用已達上限",
       "usageLimitReachedWithReset": "模型名籍，耗用已達上限，預計於 {{resetAt}} 恢復。",
       "usageLimitReachedNoReset": "模型名籍，耗用已達上限。請俟上限重置，或易他模型，再試。",
@@ -17541,6 +17566,10 @@
       "later": "暫不續",
       "continueFailed_one": "有 {{count}} 件差事未能續，可開差事再試。",
       "continueFailed_other": "有 {{count}} 件差事未能續，可開差事再試。"
+    },
+    "interruptedAutoResume": {
+      "resumedToast": "已自續前番中斷之差事 {{count}} 件",
+      "waitingNetworkToast": "查得前番中斷之差事 {{count}} 件，將於網路復通後自續"
     },
     "unreadFailedScheduleBanner": {
       "modelCatalogUnconfirmed": "模型清單暫未能核實。已保留所選模型，可刷新清單後重試。",
@@ -17973,6 +18002,7 @@
         "labelFailed": "重連未成",
         "labelNeutral": "重連",
         "labelUsageReset": "耗用已復，已自續",
+        "labelNetworkRecovered": "網路已復，已自續",
         "detail": {
           "reason": "中斷之由",
           "attempt": "此番再試 {{attempt}}/{{total}}",
@@ -22553,7 +22583,8 @@
       "complete": "已畢",
       "budgetLimited": "已至限",
       "usageLimited": "耗用受限",
-      "capacityLimited": "模型繁忙"
+      "capacityLimited": "模型繁忙",
+      "networkWaiting": "候網路復通"
     },
     "turns": "{{used}} 輪",
     "turnsWithMax": "{{used}} / {{max}} 輪",
@@ -22580,6 +22611,7 @@
     "capacityRetryAt": "{{time}} 再試",
     "usageResumeNotice": "耗用已復，續推目標",
     "capacityRetryNotice": "模型服務繁忙，方再試目標",
+    "networkResumeNotice": "網路已復，續推目標",
     "complete": {
       "record": "目標已達 · {{turns}} 輪 · 歷時 {{duration}}"
     },

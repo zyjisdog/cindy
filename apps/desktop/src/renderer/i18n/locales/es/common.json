@@ -1474,7 +1474,8 @@
     "REMOTE_AGENT_SHARE_UNAVAILABLE": "Modelo no cambiado: el proveedor compartido no está disponible temporalmente (la computadora del propietario está desconectada o el uso compartido está desactivado por ahora). Vuelve a intentarlo más tarde o elige otro modelo.",
     "REMOTE_AGENT_SHARE_LEGACY_DISABLED": "Modelo no cambiado: este es un recurso compartido antiguo y no se puede usar mientras «Usar solo Agent-Net» esté activado. Desactívalo o elige otro modelo.",
     "SSH_HOST_KEY_MISMATCH": "Clave de host SSH cambiada",
-    "DEVICE_LINK_MEDIA_ACCESS_DENIED": "Cindy no puede leer el archivo adjunto de origen; el mensaje no se envió. Guarda una copia en Descargas u otra carpeta accesible, quita el archivo adjunto original y agrega la copia con el botón de adjuntar antes de volver a enviarlo."
+    "DEVICE_LINK_MEDIA_ACCESS_DENIED": "Cindy no puede leer el archivo adjunto de origen; el mensaje no se envió. Guarda una copia en Descargas u otra carpeta accesible, quita el archivo adjunto original y agrega la copia con el botón de adjuntar antes de volver a enviarlo.",
+    "PI_IMAGE_CAPABILITY_REFRESH_FAILED": "El cambio de capacidad de entrada de imágenes no surtió efecto (se revirtió o se reintentará más tarde). Reinténtalo; si sigue fallando, vuelve a abrir la tarea."
   },
   "providerError": {
     "AUTH_INVALID": "La autenticación falló para esta interfaz. Comprueba la dirección, la clave y el método de autenticación.",
@@ -4677,6 +4678,27 @@
           "codexContextValues": "Total {{total}} · Utilizable {{usable}} · Compactación automática {{compact}} tokens",
           "contextLimitGptHint": "GPT tiene como valor predeterminado como máximo 272K; puedes configurarlo en 1M aquí. Codex aplica la ventana y el umbral de compactación automática juntos, conservando un 5 % de espacio libre. La capacidad real depende del servicio del modelo.",
           "contextLimitClaudeHint": "Los modelos Claude de 1M usan como máximo 400K de contexto por defecto para ahorrar consumo; aquí puedes ampliarlo hasta 1M. Se aplica a todos los motores disponibles para este modelo en ejecuciones posteriores. La capacidad real depende del servicio del modelo."
+          "thinking": "Razonamiento",
+          "thinkingOverride": {
+            "label": "Declarar niveles de razonamiento",
+            "inherit": "Seguir al proveedor",
+            "declared": "Declarado",
+            "sourceHint": "El catálogo no declara niveles de razonamiento; decláralos aquí si el modelo realmente razona",
+            "saveFailed": "No se pudo guardar la declaración de razonamiento",
+            "saveFailedWithReason": "No se pudo guardar la declaración de razonamiento: {{reason}}"
+          },
+          "thinkingCapability": {
+            "on": "Admite razonamiento",
+            "off": "Sin razonamiento"
+          },
+          "imageInputOverride": {
+            "label": "Capacidad de entrada de imágenes",
+            "inherit": "Seguir al proveedor",
+            "declaredTrue": "Admite entrada de imágenes",
+            "declaredFalse": "Sin entrada de imágenes",
+            "saveFailed": "No se pudo guardar la capacidad de entrada de imágenes",
+            "saveFailedWithReason": "No se pudo guardar la capacidad de entrada de imágenes: {{message}}"
+          }
         },
         "kindFilter": {
           "all": "Todo",
@@ -17624,6 +17646,9 @@
       "usageLimitAutoContinueTitle": "Si no has realizado ninguna acción cuando se restablezca el límite de uso, esta tarea continuará automáticamente",
       "usageLimitAutoContinueCancel": "Cancelar",
       "usageLimitAutoContinueCancelTitle": "Cancelar la continuación automática. El error y la opción Reintentar seguirán disponibles.",
+      "networkRecoveryAutoContinue": "Continúa automáticamente al volver la red",
+      "networkRecoveryRemoteDeviceAutoContinue": "Continúa automáticamente al reconectar el dispositivo",
+      "networkRecoveryAutoContinueTitle": "Esta tarea continuará automáticamente cuando se restablezca la conexión, salvo que intervengas antes",
       "usageLimitReached": "La cuenta del modelo alcanzó su límite de uso",
       "usageLimitReachedWithReset": "La cuenta del modelo alcanzó su límite de uso. Se espera que el uso se restablezca el {{resetAt}}.",
       "usageLimitReachedNoReset": "La cuenta del modelo alcanzó su límite de uso. Espera a que se restablezca el límite o cambia a otro modelo antes de reintentar.",
@@ -17752,6 +17777,10 @@
       "description_many": "{{appName}} se cerró inesperadamente y {{count}} sesiones no terminaron. Las sesiones seleccionadas revisarán la conversación y continuarán desde donde se quedaron.",
       "continueSelected_many": "Reanudar {{count}} sesiones",
       "continueFailed_many": "No se pudieron reanudar {{count}} sesiones. Ábrelas para volver a intentarlo."
+    },
+    "interruptedAutoResume": {
+      "resumedToast": "Se continuaron automáticamente {{count}} tarea(s) interrumpida(s)",
+      "waitingNetworkToast": "Se encontraron {{count}} tarea(s) interrumpida(s); continuarán automáticamente al volver la red"
     },
     "unreadFailedScheduleBanner": {
       "modelCatalogUnconfirmed": "No se ha podido confirmar la lista de modelos. Se ha conservado el modelo seleccionado. Actualiza la lista de modelos y vuelve a intentarlo.",
@@ -18193,6 +18222,7 @@
         "labelFailed": "Error al volver a conectar",
         "labelNeutral": "Reconectar",
         "labelUsageReset": "Uso restablecido; se continuó automáticamente",
+        "labelNetworkRecovered": "Red restablecida; continuado automáticamente",
         "detail": {
           "reason": "Motivo de la interrupción",
           "attempt": "Intento {{attempt}}/{{total}}",
@@ -22870,7 +22900,8 @@
       "complete": "Completado",
       "budgetLimited": "Límite alcanzado",
       "usageLimited": "Uso limitado",
-      "capacityLimited": "Servicio de modelo ocupado"
+      "capacityLimited": "Servicio de modelo ocupado",
+      "networkWaiting": "Esperando red"
     },
     "turns": "{{used}} turnos",
     "turnsWithMax": "{{used}} / {{max}} turnos",
@@ -22897,6 +22928,7 @@
     "capacityRetryAt": "Se reintentará a las {{time}}",
     "usageResumeNotice": "Límite de uso restablecido: reanudando el objetivo",
     "capacityRetryNotice": "El servicio de modelo estaba ocupado: reintentando el objetivo",
+    "networkResumeNotice": "Red restablecida — reanudando el objetivo",
     "complete": {
       "record": "Objetivo alcanzado · {{turns}} turnos · {{duration}}"
     },

@@ -1407,9 +1407,9 @@
     "MODEL_SWITCH_TASK_RUNNING": "모델이 전환되지 않았습니다. 현재 작업이 아직 실행 중입니다. 이번 응답이 끝난 후 다시 시도하세요.",
     "MODEL_WINDOW_PREPARATION_IN_PROGRESS": "모델이 전환되지 않았습니다. 현재 작업의 컨텍스트를 정리하고 있습니다. 완료된 후 다시 시도하세요.",
     "SESSION_RUNNING": "이 세션은 현재 작업을 실행 중입니다. 잠시 후 다시 시도해 주세요.",
-    "PI_IMAGE_INPUT_UNSUPPORTED": "현재 Pi 모델에는 이미지 입력이 활성화되어 있지 않습니다. 이미지를 지원하는 모델로 전환하세요. 사용자 지정 모델이라면 제공자 설정에서 ‘이미지 입력 지원’을 켠 다음 새 Pi 작업을 시작하세요.",
+    "PI_IMAGE_INPUT_UNSUPPORTED": "현재 Pi 모델에는 이미지 입력이 활성화되어 있지 않습니다. 이미지를 지원하는 모델로 전환하세요. 사용자 지정 모델이라면 제공자 설정에서 ‘이미지 입력 지원’을 켠 다음 모델을 한 번 전환하거나 새 Pi 작업을 시작하세요.",
     "CREDENTIAL_SWITCH_BUSY": "다른 Codex 작업이 실행 중이어서 이번 제공자 전환은 적용되지 않았습니다(세션은 기존 제공자를 유지합니다). 다른 작업이 끝난 후 다시 시도해 주세요.",
-    "PI_CATALOG_RELOAD_UNCONFIRMED": "모델 카탈로그 다시 로드가 확인되지 않아 이 작업을 종료했습니다. 작업을 다시 연 뒤 모델을 전환하세요.",
+    "PI_CATALOG_RELOAD_UNCONFIRMED": "모델 카탈로그 다시 로드가 확인되지 않아 이 작업을 종료했습니다. 작업을 다시 연 뒤 다시 시도하세요.",
     "REMOTE_WORKDIR_INVALID": "원격 프로젝트 경로가 올바르지 않습니다. 프로젝트 폴더를 다시 선택하세요.",
     "REMOTE_WORKDIR_NOT_FOUND": "원격 프로젝트 폴더가 없습니다. 프로젝트 폴더를 다시 선택하세요.",
     "REMOTE_WORKDIR_NOT_DIRECTORY": "원격 프로젝트 경로가 폴더가 아닙니다. 프로젝트 폴더를 다시 선택하세요.",
@@ -1443,7 +1443,8 @@
     "REMOTE_AGENT_SHARE_UNAVAILABLE": "모델이 전환되지 않았습니다. 공유된 제공자를 일시적으로 사용할 수 없습니다(공유한 사람의 컴퓨터가 오프라인이거나 공유가 잠시 꺼져 있습니다). 나중에 다시 시도하거나 다른 모델을 선택하세요.",
     "REMOTE_AGENT_SHARE_LEGACY_DISABLED": "모델이 전환되지 않았습니다. 기존 방식의 공유라서 'Agent-Net만 사용'이 켜져 있는 동안에는 사용할 수 없습니다. 이 옵션을 끄거나 다른 모델을 선택하세요.",
     "SSH_HOST_KEY_MISMATCH": "SSH 호스트 키가 변경됨",
-    "DEVICE_LINK_MEDIA_ACCESS_DENIED": "Cindy가 원본 첨부 파일을 읽을 수 없어 메시지가 전송되지 않았습니다. 다운로드 등 접근 가능한 폴더에 사본을 저장하고, 원본 첨부 파일을 제거한 뒤 첨부 버튼으로 사본을 추가하여 다시 전송하세요."
+    "DEVICE_LINK_MEDIA_ACCESS_DENIED": "Cindy가 원본 첨부 파일을 읽을 수 없어 메시지가 전송되지 않았습니다. 다운로드 등 접근 가능한 폴더에 사본을 저장하고, 원본 첨부 파일을 제거한 뒤 첨부 버튼으로 사본을 추가하여 다시 전송하세요.",
+    "PI_IMAGE_CAPABILITY_REFRESH_FAILED": "이미지 입력 능력 변경을 적용하지 못했습니다. 변경이 롤백되었거나 나중에 다시 시도됩니다. 다시 시도하고, 계속 실패하면 작업을 다시 열어 주세요."
   },
   "providerError": {
     "AUTH_INVALID": "이 인터페이스에서 인증에 실패했습니다. 주소, 키 및 인증 방식을 확인하세요.",
@@ -4575,6 +4576,27 @@
           "codexContextValues": "전체 {{total}} · 사용 가능 {{usable}} · 자동 압축 {{compact}} tokens",
           "contextLimitGptHint": "GPT는 기본적으로 최대 272K를 사용하며 여기서 1M으로 변경할 수 있습니다. Codex는 창과 자동 압축 임계값을 함께 적용하고 5%의 여유를 유지합니다. 실제 용량은 모델 서비스에 따라 다릅니다.",
           "contextLimitClaudeHint": "Claude 1M 모델은 사용량을 절약하기 위해 기본적으로 최대 400K 컨텍스트를 사용하며 여기서 최대 1M까지 설정할 수 있습니다. 이 모델의 사용 가능한 모든 엔진에 다음 실행부터 적용됩니다. 실제 용량은 모델 서비스에 따라 다릅니다."
+          "imageInputOverride": {
+            "label": "이미지 입력 능력 선언",
+            "inherit": "제공자 따르기",
+            "declaredTrue": "이미지 입력 지원",
+            "declaredFalse": "이미지 입력 미지원",
+            "saveFailed": "이미지 입력 능력 저장 실패",
+            "saveFailedWithReason": "이미지 입력 능력 저장 실패: {{message}}"
+          },
+          "thinking": "사고",
+          "thinkingOverride": {
+            "label": "사고 등급 선언",
+            "inherit": "제공자 따르기",
+            "declared": "선언됨",
+            "sourceHint": "카탈로그에 사고 등급이 없습니다. 모델이 실제로 추론한다면 여기에서 선언하세요",
+            "saveFailed": "사고 선언을 저장하지 못했습니다",
+            "saveFailedWithReason": "사고 선언을 저장하지 못했습니다: {{reason}}"
+          },
+          "thinkingCapability": {
+            "on": "사고 지원",
+            "off": "사고 미지원"
+          }
         },
         "kindFilter": {
           "all": "전체",
@@ -17427,6 +17449,9 @@
       "usageLimitAutoContinueTitle": "사용량 한도가 재설정될 때까지 별도 조치가 없으면 이 작업을 자동으로 계속합니다",
       "usageLimitAutoContinueCancel": "취소",
       "usageLimitAutoContinueCancelTitle": "자동 계속 취소(오류와 다시 시도는 유지됩니다)",
+      "networkRecoveryAutoContinue": "네트워크 복구 후 자동으로 계속",
+      "networkRecoveryRemoteDeviceAutoContinue": "기기 재연결 후 자동으로 계속",
+      "networkRecoveryAutoContinueTitle": "네트워크가 복구되면 직접 처리하지 않은 경우 이 작업이 자동으로 계속됩니다",
       "usageLimitReached": "모델 계정이 사용량 한도에 도달했습니다",
       "usageLimitReachedWithReset": "모델 계정이 사용량 한도에 도달했습니다. {{resetAt}}에 한도가 재설정될 예정입니다.",
       "usageLimitReachedNoReset": "모델 계정이 사용량 한도에 도달했습니다. 한도 재설정을 기다리거나 다른 모델로 전환한 후 다시 시도하세요.",
@@ -17550,6 +17575,10 @@
       "later": "나중에",
       "continueFailed_one": "세션 {{count}}개를 이어서 진행하지 못했습니다. 세션을 열어 다시 시도하세요.",
       "continueFailed_other": "세션 {{count}}개를 이어서 진행하지 못했습니다. 세션을 열어 다시 시도하세요."
+    },
+    "interruptedAutoResume": {
+      "resumedToast": "이전에 중단된 작업 {{count}}개를 자동으로 계속했습니다",
+      "waitingNetworkToast": "이전에 중단된 작업 {{count}}개를 발견했습니다. 네트워크가 복구되면 자동으로 계속합니다"
     },
     "unreadFailedScheduleBanner": {
       "modelCatalogUnconfirmed": "모델 목록을 확인할 수 없습니다. 선택한 모델은 유지됩니다. 모델 목록을 새로 고친 후 다시 시도하세요.",
@@ -17982,6 +18011,7 @@
         "labelFailed": "다시 연결하지 못했습니다",
         "labelNeutral": "다시 연결",
         "labelUsageReset": "사용량이 복구되어 자동으로 계속했습니다",
+        "labelNetworkRecovered": "네트워크가 복구되어 자동으로 계속했습니다",
         "detail": {
           "reason": "중단 원인",
           "attempt": "이번 재시도 {{attempt}}/{{total}}",
@@ -22553,7 +22583,8 @@
       "complete": "완료",
       "budgetLimited": "한도 도달",
       "usageLimited": "사용량 제한",
-      "capacityLimited": "모델 서비스 혼잡"
+      "capacityLimited": "모델 서비스 혼잡",
+      "networkWaiting": "네트워크 복구 대기 중"
     },
     "turns": "{{used}} 턴",
     "turnsWithMax": "{{used}} / {{max}} 턴",
@@ -22580,6 +22611,7 @@
     "capacityRetryAt": "{{time}}에 다시 시도",
     "usageResumeNotice": "사용량이 회복되어 목표를 재개합니다",
     "capacityRetryNotice": "모델 서비스가 혼잡했습니다. 목표를 다시 시도합니다",
+    "networkResumeNotice": "네트워크가 복구되어 목표를 계속 진행합니다",
     "complete": {
       "record": "목표 달성 · {{turns}}턴 · {{duration}}"
     },
