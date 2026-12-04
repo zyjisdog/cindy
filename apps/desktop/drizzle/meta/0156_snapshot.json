@@ -1,8 +1,8 @@
 {
   "version": "6",
   "dialect": "sqlite",
-  "id": "d917d993-dd4d-4547-84ba-a4636a221f7d",
-  "prevId": "ab9fabbf-f67a-45ae-827f-ce3325d7a349",
+  "id": "ab9fabbf-f67a-45ae-827f-ce3325d7a349",
+  "prevId": "c7396702-c87c-4ba3-b9bc-0ebbc7cdf813",
   "tables": {
     "account_usage_snapshots": {
       "name": "account_usage_snapshots",
@@ -5331,13 +5331,6 @@
         },
         "pre_run_plugin_id": {
           "name": "pre_run_plugin_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false,
-          "autoincrement": false
-        },
-        "primary_host_key": {
-          "name": "primary_host_key",
           "type": "text",
           "primaryKey": false,
           "notNull": false,

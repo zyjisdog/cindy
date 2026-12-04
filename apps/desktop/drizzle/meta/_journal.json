@@ -1221,31 +1221,10 @@
       "breakpoints": true
     },
     {
-      "idx": 172,
+      "idx": 174,
+      "when": 1796390229210,
+      "tag": "0174_schedule_resident_lifecycle",
       "version": "6",
-      "when": 1796369247765,
-      "tag": "0172_goal_network_recovery_budget",
-      "breakpoints": true
-    },
-    {
-      "idx": 172,
-      "version": "6",
-      "when": 1796369247765,
-      "tag": "0172_goal_network_recovery_budget",
-      "breakpoints": true
-    },
-    {
-      "idx": 172,
-      "version": "6",
-      "when": 1796369247765,
-      "tag": "0172_goal_network_recovery_budget",
-      "breakpoints": true
-    },
-    {
-      "idx": 173,
-      "version": "6",
-      "when": 1795507618980,
-      "tag": "0173_classy_the_renegades",
       "breakpoints": true
     }
   ]
