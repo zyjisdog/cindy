@@ -22876,6 +22876,8 @@ describe('remote-exec background wakeup lifecycle in coordinator', () => {
     const afterStopMixed = latestProjection(h.projections);
     expect(afterStopMixed.pendingQueue.map((item) => item.clientId)).toEqual(['user-keep']);
     expect(afterStopMixed.queuePaused).toBe(true);
+  });
+});
 // 停点(held): 队列里至多一条被挂起的消息, 它和它之后的条目都不自动派发。
 describe('queue message hold (stop point)', () => {
   const heldIds = (h: ReturnType<typeof createHarness>, sid: string) =>
