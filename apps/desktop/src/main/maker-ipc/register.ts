@@ -9,6 +9,12 @@ import { getPluginModelPickerAgents, isPluginModelPickerRouteAvailable } from '.
 import { captureManualPiBillingRecovery, scheduledBillingHold } from '../scheduler-host/billingHolds.js';
 import { assertSessionTreeOwner, navigateAndRehydrateSessionTree } from './sessionTreeNavigation.js';
 import { selectMakerBroadcastTargets } from './broadcastTargets.js';
+import {
+  clearAllLocalDeltaBroadcasts,
+  discardLocalDeltaBroadcastForSession,
+  flushLocalDeltaBroadcastForSession,
+  localMakerDeltaBatcher,
+} from './localDeltaBroadcast.js';
 import { bindSessionUsageAccount } from '../usage/sessionUsageOwner.js';
 import { readContextRecoverySessionWithPorts, classifyCodexHistoryWithPorts, commitContextRecoveryWithPorts, replayContextRecoveryWithPorts, contextRecoveryRebuilt } from './contextRecoveryAssembly.js';
 import { desktopContextRecoveryAbortSignal } from './contextRecoveryAssembly.desktop.js';
@@ -1109,6 +1115,7 @@ import {
   type PiPackageMutationRequest,
 } from '../../shared/piPackages.js';
 import {
+  PALETTE_INSPECTION_REUSE_MS,
   listManagedPiPromptCommands,
   listPiPackages,
   mutatePiPackage,
@@ -1791,6 +1798,8 @@ import {
   createProjectSkillPreparation,
   toAgentSkillListFailure,
 } from './agentSkillListIpcBoundary.js';
+import { isPalettePreviewRead, paletteRosterReuseTtlMs, paletteSkillListReuse, paletteSkillListReuseKey, shouldCachePaletteSkillListing } from './paletteSkillListCache.js';
+
 import {
   captureDataOwnerBroadcastScope,
   isDataOwnerBroadcastScopeCurrent,
@@ -1943,29 +1952,40 @@ function localModelWindowSwitchErrorCode(code: IpcErrorCode): IpcErrorCode {
   return isDeviceLinkInvoke() ? 'PRECONDITION_FAILED' : code;
 }
 
-async function prepareProjectSkillLinksFailSoft(workingDir: unknown): Promise<boolean> {
+type ProjectSkillLinkPreparation = {
+  /** Any link changed, so a Codex session must reload its commands. */
+  changed: boolean;
+  /** No warning and no failure: the roster is not knowingly missing a project Skill. */
+  clean: boolean;
+};
+
+async function prepareProjectSkillLinksFailSoft(workingDir: unknown): Promise<ProjectSkillLinkPreparation> {
   // Slash/@ palettes are read-only device-link surfaces. Their remote invokes must not
   // create or remove compatibility links in the controlled project's filesystem.
-  if (isDeviceLinkInvoke() || typeof workingDir !== 'string' || !workingDir) return false;
+  if (isDeviceLinkInvoke() || typeof workingDir !== 'string' || !workingDir) {
+    return { changed: false, clean: true };
+  }
   try {
     const result = await prepareSharedProjectSkillLinks({ workingDir });
     for (const warning of result.warningsToReport) {
       log.warn('shared project skill link warning', { workingDir, warning });
     }
-    return result.changed;
+    return { changed: result.changed, clean: result.warnings.length === 0 };
   } catch (err) {
     log.warn('prepare shared project skill links failed', {
       workingDir,
       error: err instanceof Error ? err.message : String(err),
     });
-    return false;
+    return { changed: false, clean: false };
   }
 }
 const sharedProjectSkillLinkPreparation = createProjectSkillPreparation(prepareProjectSkillLinksFailSoft);
 /** Opening a task asks the / and @ palettes together; both prepare the same links. */
-function preparePaletteProjectSkillLinks(workingDir: unknown): Promise<boolean> {
+function preparePaletteProjectSkillLinks(workingDir: unknown): Promise<ProjectSkillLinkPreparation> {
   // Remote invokes never prepare links, so they never join a local preparation.
-  if (isDeviceLinkInvoke() || typeof workingDir !== 'string' || !workingDir) return Promise.resolve(false);
+  if (isDeviceLinkInvoke() || typeof workingDir !== 'string' || !workingDir) {
+    return Promise.resolve({ changed: false, clean: true });
+  }
   return sharedProjectSkillLinkPreparation(JSON.stringify(captureDataOwnerBroadcastScope()), workingDir);
 }
 const workerTurnStartSequencer = createWorkerTurnStartSequencer(log);
@@ -4773,7 +4793,10 @@ const issueConfirmBridge = new IssueConfirmBridge({
 const mcpSetupBridge = new McpSetupBridge({
   broadcast: (channel, payload) => broadcastToAllWindows(channel, payload),
 });
-onAppSessionInvalidated(() => mcpSetupBridge.cleanupAll());
+onAppSessionInvalidated(() => {
+  mcpSetupBridge.cleanupAll();
+  clearAllLocalDeltaBroadcasts();
+});
 
 export function requestMcpSetupForSession(
   sessionId: string, sessionInstanceId: string, proposal: McpSetupProposal,
@@ -7791,6 +7814,7 @@ function cleanupClosedSessionRuntime(session: WiredSession): void {
   // 后台活动检测:会话进程已关闭(closeSession / 删除),清账并广播横幅熄灭。
   clearClaudeSessionBackgroundActivity(session.id);
   clearSessionPersistState(session.id);
+  discardLocalDeltaBroadcastForSession(session.id);
   const subagentRewindStateCleared = clearSubagentObservationRewindState(session.id);
   if (!subagentRewindStateCleared) {
     log.warn('session close deferred active Subagent Rewind cleanup', {
@@ -8577,6 +8601,9 @@ export function registerMakerIpc(maker: Maker, options: RegisterMakerIpcOptions)
         win.webContents.send(MAKER_PUSH.PI_PACKAGES_CHANGED);
       }
     }
+    // A Pi package change rewrites the Skills the palette lists; drop the snapshot
+    // here because the announcement above cannot reach an unmounted composer.
+    paletteSkillListReuse.clear();
   });
   getAgentIslandService()?.setPermissionResolver(resolvePendingPermissionFromAgentIsland);
   sessionTurnActivityTracker.setTurnKeepaliveChangeListener(
@@ -9920,6 +9947,9 @@ export function registerMakerIpc(maker: Maker, options: RegisterMakerIpcOptions)
         ) {
           throwIpcError('INVALID_PARAMS', 'allowManagedPiPackagePreview must be a boolean');
         }
+        if (params.forceReload !== undefined && typeof params.forceReload !== 'boolean') {
+          throwIpcError('INVALID_PARAMS', 'forceReload must be a boolean');
+        }
         const sessionId =
           typeof params.sessionId === 'string' && params.sessionId.trim()
             ? params.sessionId.trim()
@@ -9956,12 +9986,12 @@ export function registerMakerIpc(maker: Maker, options: RegisterMakerIpcOptions)
             // An empty local Pi task may have a persisted session row before its
             // process starts. Keep inspected Prompt templates visible; send waits
             // for this task's get_commands catalog before allowing execution.
-            packageCommands = await listManagedPiPromptCommands();
+            packageCommands = await listManagedPiPromptCommands(params.forceReload === true);
           }
         } else if (mayListPackageCommands) {
           // Before a task exists, only prompt templates are statically knowable.
           // Extension commands appear after that exact Pi runtime confirms them.
-          packageCommands = await listManagedPiPromptCommands();
+          packageCommands = await listManagedPiPromptCommands(params.forceReload === true);
         }
         const commands = mergePiPackageCommands(kind, builtins, packageCommands);
         return { success: true, commands, ...(runtimeStatus ? { runtimeStatus } : {}) };
@@ -9977,6 +10007,8 @@ export function registerMakerIpc(maker: Maker, options: RegisterMakerIpcOptions)
     },
   );
 
+  const inFlightAgentSkillLists = new Map<string, Promise<unknown>>();
+
   ipcMain.handle(
     MAKER_INVOKE.LIST_AGENT_SKILLS,
     async (event, agentKind: unknown, params: unknown) => {
@@ -9991,30 +10023,115 @@ export function registerMakerIpc(maker: Maker, options: RegisterMakerIpcOptions)
         // `acp`: a plugin-engine task's `/` menu, read from the engine itself (the list it expands
         // `/<skill>` from). Older computers reject it, and their engines do not expand either.
         const kind = agentKind === 'acp' ? 'acp' : requireAgentKind(agentKind);
-        const skillParams = (params ?? {}) as {
+        const skillParams = { ...((params ?? {}) as {
           workingDir?: string;
           remoteHostId?: string;
           forceReload?: boolean;
           sessionId?: string;
-        };
-        return await runWithManagedSkillsRequestScope(async () => {
-          const linksChanged = skillParams.remoteHostId
-            ? false
-            : await measureTraceOperation('maker:list-agent-skills:project-links',
-              () => preparePaletteProjectSkillLinks(skillParams.workingDir));
-          if (kind === 'codex' && linksChanged) {
-            skillParams.forceReload = true;
+          palettePreview?: boolean;
+        }) };
+        const coalesceKey =
+          skillParams.forceReload === true || isAppSessionBoundaryPending()
+            ? null
+            : JSON.stringify([
+                captureDataOwnerBroadcastScope(),
+                isDeviceLinkInvoke(),
+                kind,
+                skillParams.workingDir ?? null,
+                skillParams.remoteHostId ?? null,
+                skillParams.sessionId ?? null,
+              ]);
+        if (coalesceKey !== null) {
+          const existing = inFlightAgentSkillLists.get(coalesceKey);
+          if (existing) return await existing;
+        }
+        const runPromise = runWithManagedSkillsRequestScope(async () => {
+          const reuseKey = paletteSkillListReuseKey({
+            agentKind: kind,
+            workingDir: skillParams.workingDir,
+            sessionId: skillParams.sessionId,
+            remoteHostId: skillParams.remoteHostId,
+            // Pi merges the live runtime catalog into this roster, and a fork replaces
+            // that catalog in place. Reuse must follow the catalog it was merged from.
+            // The pair is unique per runtime instance: the instance id changes when the
+            // host rebuilds the runtime in place (project resource drift recycles it
+            // with the same session id), and that rebuilt instance restarts its
+            // generation counter at 1 — without the id it would hit the previous
+            // instance's cached roster inside the reuse window.
+            runtimeGeneration: kind === 'pi' && skillParams.sessionId
+              ? `${maker.getSession(skillParams.sessionId)?.instanceId ?? ''}:${maker.getSessionRuntimeCapabilities(skillParams.sessionId)?.generation ?? ''}`
+              : undefined,
+          });
+          const ownerScope = activeOwnerScopeKey();
+          // A Device Link caller reads a roster that skipped local project-link
+          // preparation, so neither direction of the cache may mix with a local palette.
+          const readOnlyRemote = isDeviceLinkInvoke();
+          // During an owner transition `activeOwnerScopeKey()` still reports the
+          // outgoing owner, so a hit here would hand its plugin Skills to the next one
+          // without the ownership check a rescan performs. Fail closed and rescan.
+          const boundaryPending = isAppSessionBoundaryPending();
+          if (skillParams.forceReload === true) {
+            // A forced reload drops every context's entry, not only this caller's:
+            // another session would otherwise keep serving the pre-change roster.
+            paletteSkillListReuse.clear();
+          } else if (!boundaryPending && !readOnlyRemote) {
+            const reused = paletteSkillListReuse.read(reuseKey);
+            if (reused) return reused;
           }
-          await measureTraceOperation('maker:list-agent-skills:global-assets', async () => {
-            if (kind === 'codex' && !skillParams.remoteHostId) {
-              await desktopCodexAuthAdapter.ensureGlobalCodexSkillsForListing();
-            } else {
+          const scanStamp = paletteSkillListReuse.generation();
+          const resolvedHomeDir = path.resolve(os.homedir());
+          const resolvedWorkingDir =
+            typeof skillParams.workingDir === 'string' && skillParams.workingDir.trim().length > 0
+              ? path.resolve(skillParams.workingDir)
+              : null;
+          const isHomeWorkingDir =
+            resolvedWorkingDir !== null &&
+            (process.platform === 'win32'
+              ? resolvedWorkingDir.toLowerCase() === resolvedHomeDir.toLowerCase()
+              : resolvedWorkingDir === resolvedHomeDir);
+          const prepareProjectLinks = (): Promise<ProjectSkillLinkPreparation> =>
+            skillParams.remoteHostId
+              ? Promise.resolve({ changed: false, clean: true })
+              : measureTraceOperation('maker:list-agent-skills:project-links',
+                  () => preparePaletteProjectSkillLinks(skillParams.workingDir));
+          // A preparation that warned or failed can leave its Skills out of a scan that
+          // reports no errors, so its roster must not be cached. The listing entry is
+          // skill-only: the Codex plugin launch gate must not run here, or an unexpected
+          // bridge/routing failure would reject before the scan and blank the roster that
+          // palette reads serve — including for an already-running session.
+          const prepareGlobalAssets = (): Promise<boolean> =>
+            measureTraceOperation('maker:list-agent-skills:global-assets', async () => {
+              if (kind === 'codex' && !skillParams.remoteHostId) {
+                return await desktopCodexAuthAdapter.ensureGlobalCodexSkillsForListing();
+              }
               // Pi scans ~/.agents/skills directly. Refresh the managed projection here so a
               // Codex-only skill added after Cindy startup is visible without using another agent
               // or restarting the app first. Claude keeps the same shared-root refresh semantics.
-              await desktopClaudeAuthAdapter.ensureSharedGlobalSkills();
-            }
-          });
+              return await desktopClaudeAuthAdapter.ensureSharedGlobalSkills();
+            });
+          let projectLinks: ProjectSkillLinkPreparation;
+          let globalAssetsClean: boolean;
+          if (isHomeWorkingDir) {
+            // workingDir === os.homedir() mutates ~/.agents/skills and ~/.claude/skills,
+            // the same directories touched by global asset preparation; keep them serialized.
+            globalAssetsClean = await prepareGlobalAssets();
+            projectLinks = await prepareProjectLinks();
+          } else {
+            [projectLinks, globalAssetsClean] = await Promise.all([
+              prepareProjectLinks(),
+              prepareGlobalAssets(),
+            ]);
+          }
+          const preparationClean = projectLinks.clean && globalAssetsClean;
+          if (kind === 'codex' && projectLinks.changed) {
+            skillParams.forceReload = true;
+          }
+          // Host-owned preview marker: this channel renders an ephemeral catalog, so
+          // a plain read may reuse a warm package inspection. A forced reload asks
+          // for fresh data — Bot Settings refreshes its capability catalog that way,
+          // and it shows what the user then grants — so it re-inspects instead of
+          // inheriting an entry that predates a `pi install`.
+          skillParams.palettePreview = isPalettePreviewRead(skillParams.forceReload);
           let descriptors: Awaited<ReturnType<typeof readBuiltInSkillDescriptorsInRequestScope>> | undefined;
           let disabled: ReadonlySet<string> | undefined;
           const readActivation = async () => {
@@ -10042,12 +10159,56 @@ export function registerMakerIpc(maker: Maker, options: RegisterMakerIpcOptions)
             descriptors!,
             (source) => disabled!.size === 0 || !disabled!.has(skillActivationKey(source)),
           );
-          return {
-            success: true,
+          const listing = {
+            success: true as const,
             ...result,
             skills: await markCindyOfficialSkills(activeSkills, skillParams.remoteHostId),
           };
+          // `write` also drops a scan that started before a `forceReload` cleared the
+          // snapshot, and — inside one generation — a scan that started before the
+          // scan whose roster is already stored: a slow earlier scan finishing last
+          // must not overwrite the newer listing or restart the window from its
+          // completion.
+          if (
+            shouldCachePaletteSkillListing({
+              preparationClean,
+              scanClean: !result.errors?.length,
+              scanComplete: result.incomplete !== true,
+              ownerStable: activeOwnerScopeKey() === ownerScope,
+              boundaryPending: isAppSessionBoundaryPending(),
+              readOnlyRemote,
+            })
+          ) {
+            // A roster merged from a warm package inspection must not outlive that
+            // inspection's window — it is the only bound on a `pi install` made
+            // outside Cindy (see paletteRosterReuseTtlMs).
+            const reuseTtlMs = paletteRosterReuseTtlMs({
+              inspectedAt: result.managedInspectionComputedAt,
+              inspectionReuseMs: PALETTE_INSPECTION_REUSE_MS,
+            });
+            if (reuseTtlMs !== 0) {
+              paletteSkillListReuse.write(
+                reuseKey,
+                listing,
+                scanStamp,
+                reuseTtlMs !== undefined ? { ttlMs: reuseTtlMs } : undefined,
+              );
+            }
+          }
+          return listing;
         });
+        const trackedPromise =
+          coalesceKey === null
+            ? runPromise
+            : runPromise.finally(() => {
+                if (inFlightAgentSkillLists.get(coalesceKey) === trackedPromise) {
+                  inFlightAgentSkillLists.delete(coalesceKey);
+                }
+              });
+        if (coalesceKey !== null) {
+          inFlightAgentSkillLists.set(coalesceKey, trackedPromise);
+        }
+        return await trackedPromise;
       } catch (err) {
         return toAgentSkillListFailure(err, {
           reportError: (error) => {
@@ -26377,6 +26538,7 @@ export function registerMakerIpc(maker: Maker, options: RegisterMakerIpcOptions)
           isRemoteInvoke: remoteInvoke,
         });
         const projection = inputCoordinator.clearSession(sid, clearBoundary);
+        discardLocalDeltaBroadcastForSession(sid);
         clearSessionRuntimeRouteChange(sid);
         handoffProvisioningHolder?.enforceLockIfBlocked(sid);
         cindyMakeManager.cancelTasksForSession(sid);
@@ -27339,6 +27501,7 @@ export function registerMakerIpc(maker: Maker, options: RegisterMakerIpcOptions)
       if (result.cancelled) return { tree: result.tree, draftText: result.draftText, cancelled: true };
       clearSessionThinkingSnapshots(sessionId);
       resetTurnPersistState(sessionId);
+      discardLocalDeltaBroadcastForSession(sessionId);
 
       // 多窗口与 device-link 控制端先清旧投影，再按 DB 真相补当前活动路径。
       if (hiddenClientIds.length > 0) {
@@ -28002,6 +28165,21 @@ function emitWorkDirMissingError(
   });
 }
 
+function sendToLocalMakerWindows(
+  channel: string,
+  payload: unknown,
+  ownerStamp: ReturnType<typeof getActiveDataOwnerPushStamp> | undefined,
+): void {
+  for (const win of selectMakerBroadcastTargets(BrowserWindow.getAllWindows())) {
+    try {
+      if (ownerStamp === undefined) win.webContents.send(channel, payload);
+      else win.webContents.send(channel, payload, ownerStamp);
+    } catch (e) {
+      log.warn(`broadcast to window failed: ${String(e)}`);
+    }
+  }
+}
+
 function broadcastToAllWindows(
   channel: string,
   payload: unknown,
@@ -28040,14 +28218,29 @@ function broadcastToAllWindows(
       error: err instanceof Error ? err.message : String(err),
     });
   }
-  for (const win of selectMakerBroadcastTargets(BrowserWindow.getAllWindows())) {
-    try {
-      if (ownerStamp === undefined) win.webContents.send(channel, payload);
-      else win.webContents.send(channel, payload, ownerStamp);
-    } catch (e) {
-      log.warn(`broadcast to window failed: ${String(e)}`);
+  if (channel === MAKER_PUSH.EVENT) {
+    const effectiveOwnerScope = ownerScope ?? captureDataOwnerBroadcastScope();
+    if (
+      localMakerDeltaBatcher.tryCoalesce({
+        payload,
+        ownerStamp,
+        ownerScope: effectiveOwnerScope,
+        send: (batchedPayload, batchedStamp) =>
+          sendToLocalMakerWindows(MAKER_PUSH.EVENT, batchedPayload, batchedStamp),
+        isOwnerScopeCurrent: isDataOwnerBroadcastScopeCurrent,
+      })
+    ) {
+      return;
     }
   }
+  if (
+    payload &&
+    typeof payload === 'object' &&
+    typeof (payload as { sessionId?: unknown }).sessionId === 'string'
+  ) {
+    flushLocalDeltaBroadcastForSession((payload as { sessionId: string }).sessionId);
+  }
+  sendToLocalMakerWindows(channel, payload, ownerStamp);
 }
 
 /**
