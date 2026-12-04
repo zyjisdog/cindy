@@ -226,6 +226,7 @@ import {
   type PermissionModeChangeResult,
 } from './permissionModeControl';
 import { adoptStagedInboundFiles } from './inboundFileStaging';
+import { readWindowUserPrompt } from '../../maker-host/userPromptWindowRead.js';
 import { enqueueAskCardPatch } from './askCardPatchQueue';
 import { needsAskMultiCard } from './interactionCardModel';
 
@@ -2160,7 +2161,19 @@ export function createTurnRunner(
         }
         await refreshSessionAfterPendingAgentSwitch(state, rowId, userId);
       } else {
-        await refreshSessionAfterPendingAgentSwitch(state, rowId, userId);
+        // 自定义提示词保存的软退役意图挂起时：直发不再复用旧指令运行时。
+        // 闲态先关（栅栏同参幂等），随后的重建把运行时换绑为最新指令实例
+        // （rebind 保观察者；旧实例由发布点栅栏延迟退役，后台在跑不中断）。
+        // 有在途回合则维持原样，由回合收口边界收敛。
+        const softPending = state.makerSession.hasPendingSoftRetirement?.() ?? false;
+        if (softPending && !state.makerSession.isTurnRunning()) {
+          await state.makerSession.closeAfterCurrentTurn({ soft: true }).catch(() => {});
+        }
+        await refreshSessionAfterPendingAgentSwitch(
+          state, rowId, userId,
+          softPending && !state.makerSession.isTurnRunning()
+            ? { forceRefresh: true } : undefined,
+        );
       }
       // 重建/换绑期间 state 仍可能被别的路径清掉（用户关任务、账号边界…）。新运行时若没有
       // 观察者，继续 send 只会把这一轮的输出丢在没人收的地方；宁可明确失败并留下 code。
@@ -2898,6 +2911,19 @@ export function createTurnRunner(
       // Maker retries the retired instance's close before publishing its replacement.
       // Keep this turn's observer alive across that exact instance's close event.
       rebuildingRuntimeCloses.add(current ?? previous);
+      // 自定义提示词保存后：直发重建不走 bootstrapSession 的 admit 终读，
+      // 这里同边界补读（先代数后值）并把最新指令带进重建的启动参数；读取
+      // 失败沿用「不带注入」的旧行为，由发布点栅栏/下次发送收敛。
+      let rebuiltPromptPatch: { userPrompt?: string; startupUserPromptGeneration?: number } = {};
+      try {
+        const latestPrompt = await maker.readLatestStartupUserPrompt(readWindowUserPrompt);
+        if (typeof latestPrompt.userPrompt === 'string') {
+          rebuiltPromptPatch = {
+            userPrompt: latestPrompt.userPrompt,
+            startupUserPromptGeneration: latestPrompt.generation,
+          };
+        }
+      } catch { /* 读取失败沿用旧行为 */ }
       current = await runtime.createSession({
         id: sessionId,
         agentKind,
@@ -2911,6 +2937,7 @@ export function createTurnRunner(
         agentDeviceId: row.agentDeviceId ?? undefined,
         remoteHostId: row.remoteHostId ?? undefined,
         resumeSessionId: row.sdkSessionId ?? undefined,
+        ...rebuiltPromptPatch,
         ...startOverride,
         vendorOptions: ownsChannelOutput(state)
           ? adapter.buildVendorOptions(userId, state.scopeKey)
