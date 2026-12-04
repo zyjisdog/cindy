@@ -499,6 +499,7 @@ export function createHostOrca(ports: HostOrcaPorts) {
     },
     markWorkerIdleIfStatus: store.markWorkerIdleIfStatus,
     restoreWorkerDoneIfIdle: store.restoreWorkerDoneIfIdle,
+    setWorkerLatestReport: store.setWorkerLatestReport,
     closeWorkerSession: closeWorker,
     closeWorkerSessionIfIdle: async (id, lockHeld) =>
       (!lockHeld && hasSessionRouteLock(id)) ? false : await (maker().getSession(id)?.closeIfIdle() ?? true),

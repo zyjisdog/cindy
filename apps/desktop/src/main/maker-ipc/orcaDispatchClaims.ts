@@ -81,6 +81,7 @@ function ledgerFor(leadSessionId: string): LeadLedger {
 
 /** 轮次回退 = 换了会话实例，旧账本不能继续用（否则上一实例的提醒状态会压住新实例）。 */
 function observeGeneration(ledger: LeadLedger, turnGeneration: number): void {
+if (turnGeneration <= 0) return;
   if (turnGeneration >= ledger.turnGeneration) {
     ledger.turnGeneration = turnGeneration;
     return;
@@ -110,7 +111,8 @@ export function noteLeadDispatchFact(leadSessionId: string, fact: LeadDispatchFa
     ledger.turnGeneration = fact.turnGeneration;
   }
   if (fact.instanceToken !== undefined) ledger.instanceToken = fact.instanceToken;
-  ledger.facts.push(fact);
+  // 主机重启后时间可能缺失：先补缺省的落库时点，避免被展示端当作未知直接丢掉
+  ledger.facts.push({ ...fact, at: fact.at ?? Date.now() });
   if (ledger.facts.length > MAX_FACTS) ledger.facts.splice(0, ledger.facts.length - MAX_FACTS);
   // 凭据不参与轮次观察：投递落地可能晚于它所属的轮次收口，迟到的旧凭据既不能抹掉
   // 当前账本，也不能替已经提醒过的那一轮作废记录。
@@ -195,6 +197,7 @@ export function consumeDispatchClaimReminder(
 ): boolean {
   const ledger = ledgerFor(leadSessionId);
   observeGeneration(ledger, turnGeneration);
+  if (turnGeneration <= 0) return false;
   if (ledger.remindedGeneration === turnGeneration) return false;
   if (claim) {
     const key = `${claim.kind}:${claim.token}`;

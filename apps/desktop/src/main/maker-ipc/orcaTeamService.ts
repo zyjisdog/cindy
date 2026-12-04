@@ -823,6 +823,35 @@ export function findFocusTargetWorker<
   );
 }
 
+/**
+ * 收口闸门的共享判定：宿主 settle 与引擎 Stop hook 都调它。
+ * 返回非空字符串表示「这一轮需要纠正」，由各自的出口决定怎么送达。
+ */
+async function evaluateLeadTurnGateFor(
+  deps: OrcaTeamServiceDeps,
+  params: { leadSessionId: string; finalText?: string; turnGeneration?: number },
+): Promise<string | undefined> {
+  const text = params.finalText?.trim();
+  if (!text) return undefined;
+  // 没有 worker 的会话不是协同 Lead：普通对话不参与核对。
+  const workers = await deps.listWorkersByLead(params.leadSessionId);
+  if (workers.length === 0) return undefined;
+
+  // 回合归属只认引擎代次:同一段文字在连续回合里出现时,文本无法区分它们。
+  if (typeof params.turnGeneration === 'number') {
+    noteTurnEvent(params.leadSessionId, params.turnGeneration);
+  }
+
+  return evaluateTurnGate({
+    leadSessionId: params.leadSessionId,
+    turnSeq: currentTurnSeq(params.leadSessionId),
+    finalText: text,
+    workers: workers
+      .filter((worker): worker is typeof worker & { label: string } => Boolean(worker.label))
+      .map((worker) => ({ label: worker.label, status: worker.status })),
+  });
+}
+
 export function createOrcaTeamService(deps: OrcaTeamServiceDeps): OrcaTeamService {
   // 回报投影的来源追踪：排队消息在 Worker 结束后仍可被改写，而终态处理会清掉
   // autoBridge 条目；这里独立记录「面板上的 latest_report 来自哪条排队消息」，
@@ -1050,6 +1079,7 @@ export function createOrcaTeamService(deps: OrcaTeamServiceDeps): OrcaTeamServic
 
   function clearRuntimeState(sessionId: string): void {
     deletePendingReport(sessionId);
+    forgetTurnGate(sessionId);
     deps.clearManualInterrupt(sessionId);
     const provisional = provisionalDispatches.get(sessionId);
     if (provisional) {
@@ -2618,7 +2648,7 @@ export function createOrcaTeamService(deps: OrcaTeamServiceDeps): OrcaTeamServic
     }
   }
 
-  return {
+  const service: OrcaTeamService = {
     dispatchWorkerTask,
     sendToWorker,
     interruptWorker,
@@ -3189,4 +3219,13 @@ export function createOrcaTeamService(deps: OrcaTeamServiceDeps): OrcaTeamServic
       }
     },
   };
+  // 闸门判定入口交给引擎侧 Stop hook 的转发层；hook 绑的是 Cindy session id，
+  // 与宿主 settle 共用同一份判定，一个会话一个否决点。
+  setOrcaTurnGateEvaluator((sessionId, finalText) =>
+    // 回合号由宿主发；拿不到就是宿主还没见过这一回合，闸门据此静默放行。
+    evaluateLeadTurnGateFor(deps, { leadSessionId: sessionId, finalText }),
+  );
+  return service;
 }
+
+
