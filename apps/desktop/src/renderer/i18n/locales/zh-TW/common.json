@@ -22591,7 +22591,7 @@
       "budgetLimited": "已達上限",
       "usageLimited": "用量受限",
       "capacityLimited": "模型服務繁忙",
-      "networkWaiting": "等待網路恢復"
+      "networkWaiting": "等待網路恢復",
       "waiting": "等待中"
     },
     "turns": "{{used}} 輪",

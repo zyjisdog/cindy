@@ -22908,7 +22908,7 @@
       "budgetLimited": "Limite atingido",
       "usageLimited": "Utilização limitada",
       "capacityLimited": "Serviço do modelo ocupado",
-      "networkWaiting": "A aguardar rede"
+      "networkWaiting": "A aguardar rede",
       "waiting": "À espera"
     },
     "turns": "{{used}} turnos",

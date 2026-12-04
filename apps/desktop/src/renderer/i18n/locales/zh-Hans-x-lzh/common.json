@@ -22592,7 +22592,7 @@
       "budgetLimited": "已至限",
       "usageLimited": "耗用受限",
       "capacityLimited": "模型繁忙",
-      "networkWaiting": "候网络复通"
+      "networkWaiting": "候网络复通",
       "waiting": "等待中"
     },
     "turns": "{{used}} 轮",
