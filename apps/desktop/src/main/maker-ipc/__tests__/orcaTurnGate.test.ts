@@ -82,7 +82,6 @@ describe('evaluateTurnGate: 凭据层', () => {
     const reason = await evaluateTurnGate({
       leadSessionId: 'lead-1',
       turnSeq: 1,
-      turnGeneration: 0,
       finalText: '已交付，`wake_kind=teleported`。',
       workers: WORKERS,
     });
@@ -96,7 +95,6 @@ describe('evaluateTurnGate: 凭据层', () => {
     const reason = await evaluateTurnGate({
       leadSessionId: 'lead-1',
       turnSeq: 1,
-      turnGeneration: 0,
       finalText: '已派出（dispatch_id: d-999999，queued_message_id: q-888888）。',
       workers: WORKERS,
     });
@@ -107,7 +105,6 @@ describe('evaluateTurnGate: 凭据层', () => {
     const reason = await evaluateTurnGate({
       leadSessionId: 'lead-1',
       turnSeq: 1,
-      turnGeneration: 0,
       finalText: '到了，`wake_kind=resumed`。',
       workers: WORKERS,
     });
@@ -118,7 +115,6 @@ describe('evaluateTurnGate: 凭据层', () => {
     const params = {
       leadSessionId: 'lead-1',
       turnSeq: 1,
-      turnGeneration: 0,
       finalText: '`wake_kind=teleported`',
       workers: WORKERS,
     };
@@ -131,7 +127,6 @@ describe('evaluateTurnGate: 凭据层', () => {
       await evaluateTurnGate({
         leadSessionId: 'lead-1',
         turnSeq: 1,
-        turnGeneration: 0,
         finalText: '`wake_kind=teleported`',
         workers: WORKERS,
       }),
@@ -161,7 +156,6 @@ describe('evaluateTurnGate: 免检与触发', () => {
     const reason = await evaluateTurnGate({
       leadSessionId: 'lead-1',
       turnSeq: 1,
-      turnGeneration: 0,
       finalText: '已派给 developer2 了。',
       workers: WORKERS,
     });
@@ -194,7 +188,6 @@ describe('evaluateTurnGate: 免检与触发', () => {
     const reason = await evaluateTurnGate({
       leadSessionId: 'lead-1',
       turnSeq: 1,
-      turnGeneration: 0,
       finalText: '这两条 SQL 都只读，第二条返回 0 行就说明旧班名不是主线。',
       workers: WORKERS,
     });
@@ -208,7 +201,6 @@ describe('evaluateTurnGate: 免检与触发', () => {
     const reason = await evaluateTurnGate({
       leadSessionId: 'lead-1',
       turnSeq: 1,
-      turnGeneration: 0,
       finalText: 'developer2 那边已经在跑了。',
       workers: WORKERS,
     });
@@ -221,7 +213,6 @@ describe('evaluateTurnGate: 免检与触发', () => {
     const reason = await evaluateTurnGate({
       leadSessionId: 'lead-1',
       turnSeq: 1,
-      turnGeneration: 0,
       finalText: '还没派，等你确认口径。',
       workers: WORKERS,
     });
@@ -234,7 +225,6 @@ describe('evaluateTurnGate: 免检与触发', () => {
     const reason = await evaluateTurnGate({
       leadSessionId: 'lead-1',
       turnSeq: 1,
-      turnGeneration: 0,
       finalText: '下一步安排 developer2 去做 Q2 取证，等它回来我再汇总。',
       workers: WORKERS,
     });
@@ -248,7 +238,6 @@ describe('evaluateTurnGate: 免检与触发', () => {
     const params = {
       leadSessionId: 'lead-1',
       turnSeq: 1,
-      turnGeneration: 0,
       finalText: '已经派给 developer2 了。',
       workers: WORKERS,
     };
@@ -275,7 +264,7 @@ describe('evaluateTurnGate: 免检与触发', () => {
     // 定时任务与唤醒重投会连续发同样的话；按文本归并会把第二回合漏掉。
     requestUtilityText.mockResolvedValue({ ok: true, text: 'claim' });
     const text = '已经派给 developer2 了。';
-    expect(await evaluateTurnGate({ leadSessionId: 'lead-1', turnSeq: 1, turnGeneration: 0, finalText: text, workers: WORKERS }))
+    expect(await evaluateTurnGate({ leadSessionId: 'lead-1', turnSeq: 1, finalText: text, workers: WORKERS }))
       .toBeDefined();
     expect(await evaluateTurnGate({ leadSessionId: 'lead-1', turnSeq: 2, finalText: text, workers: WORKERS }))
       .toBeDefined();
@@ -288,14 +277,14 @@ describe('judgeDispatchClaim', () => {
     // 派发证据可能落在中段：首尾截取会漏，切块会切坏句子。
     requestUtilityText.mockResolvedValue({ ok: true, text: 'claim' });
     const text = `${'普通汇报。'.repeat(400)}已经派给 developer2 了。${'继续收尾。'.repeat(400)}`;
-    await judgeDispatchClaim({ leadSessionId: 'lead-1', turnSeq: 1, turnGeneration: 0, finalText: text, workerLabels: ['developer2'] });
+    await judgeDispatchClaim({ leadSessionId: 'lead-1', turnSeq: 1, finalText: text, workerLabels: ['developer2'] });
     const sent = requestUtilityText.mock.calls[0]![1] as string;
     expect(sent).toContain(text);
   });
 
   it('skips an oversized turn without caching the skip', async () => {
     const text = 'x'.repeat(JUDGE_TEXT_LIMIT + 1);
-    const first = await judgeDispatchClaim({ leadSessionId: 'lead-1', turnSeq: 1, turnGeneration: 0, finalText: text });
+    const first = await judgeDispatchClaim({ leadSessionId: 'lead-1', turnSeq: 1, finalText: text });
     expect(first).toBe('unavailable');
     expect(requestUtilityText).not.toHaveBeenCalled();
   });
@@ -315,7 +304,6 @@ describe('judgeDispatchClaim', () => {
     await judgeDispatchClaim({
       leadSessionId: 'lead-1',
       turnSeq: 1,
-      turnGeneration: 0,
       finalText: 'research 那条是上一轮派的。',
       workerLabels: ['research'],
       priorDispatches: ['  research — accepted an earlier turn, delivery queued, worker status running'],
@@ -330,7 +318,6 @@ describe('judgeDispatchClaim', () => {
     await judgeDispatchClaim({
       leadSessionId: 'lead-1',
       turnSeq: 1,
-      turnGeneration: 0,
       finalText: '已经派了。',
       workerLabels: ['w0'],
       priorDispatches: many.slice(0, MAX_PRIOR_DISPATCH_LINES),
