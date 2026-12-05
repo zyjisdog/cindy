@@ -4,6 +4,7 @@ export interface LeadDispatchFact {
   workerId: string;
   workerLabel: string;
   dispatchId: string;
+  turnSeq: number;
   turnGeneration: number;
   delivery: OrcaDispatchDelivery;
   queuedMessageId?: string;
