@@ -19,6 +19,7 @@ export interface LeadDispatchFact {
   workerId: string;
   workerLabel: string;
   dispatchId: string;
+  turnSeq: number;
   turnGeneration: number;
   /**
    * 宿主生成的轮次序列。回合归属靠它，不靠代次：代次由事件推出来，Stop hook 可能在
