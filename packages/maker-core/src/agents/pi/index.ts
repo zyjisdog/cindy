@@ -8377,7 +8377,16 @@ export class PiAgent extends BaseAgent {
       // 重启引擎（createOpts 重新注入），或在预演里判定需要重建后走既有恢复分支。
 // 上游已把压缩预留的重算/比对交给 queryNativeRuntime + liveRuntimeSettings（本次
       // 306 个提交里重构），本 PR 不再自带 projectedReserve 预检，避免两套口径重复。
-      // 思考档位对账必须在同路由 no-op **之前**(与图片能力同一位置):否则用户
+      // 能力对账与档位解析同类：目录刷新在下一行，两者都必须排在刷新之后，
+      // 否则 endpoint 变更类切模会在陈目录上直接炸掉，刷新永远走不到。
+      // 同路由 no-op 早返回在本函数更早处，心跳与「声明后切回同模型」的不变量不破。
+      if (preview.action === 'refresh') await refreshLiveCatalog(model, effectiveProviderId);
+      await refreshImageCapabilityOnSwitch(model, requestedProviderId);
+
+      // 档位解析读的是当前目录;endpoint 变更类切模的目录刷新就在上一行,
+      // 解析必须排在刷新之后,否则新模型名在陈目录上直接炸掉,刷新永远走不到。
+      // 同路由 no-op 早返回仍在本块之前,「声明完不动模型」的对账不变量不破。
+      // 思考档位对账必须在同路由 no-op **之前**(该早返回在本函数更早处):否则用户
       // 「声明完不动模型」永远走那条早返回,活着的子进程仍是启动时的零档位快照。
       //
       // **只算不落定**:这里是切模的最早入口,后面还有目录成员校验 / effort 校验 /
@@ -8393,10 +8402,6 @@ export class PiAgent extends BaseAgent {
           to: pendingThinkingTiers.tiers,
         });
       }
-      // 能力对账必须在同路由 no-op **之前**:心跳与「声明后切回同模型」走的都是那条早返回。
-      // 无目录变化时这里只花一次内存查找(见函数注释),心跳不受影响。
-      await refreshImageCapabilityOnSwitch(model, requestedProviderId);
-      if (preview.action === 'refresh') await refreshLiveCatalog(model, effectiveProviderId);
       // Never let a requested native source silently fall through to Cindy's
       // gateway when a provider disappeared or a model was removed.
       if (explicitByomUnresolvable(effectiveProviderId, model)) {
