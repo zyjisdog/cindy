@@ -427,6 +427,14 @@ it('finishes deferred cleanup after packaging rolled back while retaining the ad
 }, 30_000);
 
 it('removes ignored workspace dependency links without leaving a deregistered directory', async (ctx) => {
+  // 上游链接：git worktree remove + POSIX symlink 物理删除语义。win32 的 junction
+  // 令物理删除中断（实现按延迟清理契约返回 false），本用例「立即清理完成」的前提
+  // 不成立——win32 跳过（delta.fixes #22 shim；豁免台账 envBaselineExemptions 已标
+  // superseded-by-shim，上游 blob 锚点保留作变更哨兵）。
+  if (process.platform === 'win32') {
+    ctx.skip();
+    return;
+  }
   const h = await fixture(false);
   try {
     const result = await prepareUpstreamMerge(h.userData, h.state, h.git, async () => {});
