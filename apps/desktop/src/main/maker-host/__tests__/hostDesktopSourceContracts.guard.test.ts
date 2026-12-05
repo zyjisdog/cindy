@@ -1047,6 +1047,15 @@ function hostImportGraph(): Promise<string[]> {
       plugins: [{ name: 'host-graph', setup(builder) {
         builder.onResolve({ filter: /\?raw$/ }, () => ({ path: 'raw', namespace: 'raw' }));
         builder.onLoad({ filter: /.*/, namespace: 'raw' }, () => ({ contents: '', loader: 'text' }));
+        // #15517 谱系把 splash 资产（illustration.webp/wordmark.png）以 ?inline 引入 host 图；
+        // vite 在生产构建里处理这些导入，guard 的裸 esbuild 需要等价桩才能走到分类断言。
+        builder.onResolve({ filter: /\?inline$/ }, () => ({ path: 'inline', namespace: 'inline' }));
+        builder.onLoad({ filter: /.*/, namespace: 'inline' }, () => ({ contents: '', loader: 'text' }));
+        // 契约 §1131：经动态 import 于运行期可达的模块不属于静态契约图。
+        // esbuild 打包会把动态目标吸进 metafile（#12418 融合门接线 + orcaTurnGate 内部动态
+        // import maker-host barrel 会把 register→ipc→桌面装配全图拉进图），此处按契约语义
+        // 把相对动态导入标为 external，仅静态 import 计入图。
+        builder.onResolve({ filter: /^\.\.?\// }, args => (args.kind === 'dynamic-import' ? { path: args.path, external: true } : undefined));
         builder.onResolve({ filter: /^[^./]/ }, args => (isBuiltin(args.path)
           || !(args.path.startsWith('@cindy/') || /^cindy-tools(\/|$)/.test(args.path) || args.path.startsWith('#'))
           ? { path: args.path, external: true } : undefined));
