@@ -132,7 +132,7 @@ describe('autoRenameSessionTitleInDrizzle and unified getSessionFsSnapshot', () 
     sqlite.exec('ALTER TABLE sessions DROP COLUMN title_source');
     sqlite.prepare("INSERT INTO sessions (id, title, status) VALUES ('s-legacy', 'Original Title', 'active')").run();
     sqlite.prepare("UPDATE sessions SET title = 'Legacy Custom Title' WHERE id = 's-legacy'").run();
-    sqlite.exec(readFileSync(new URL('../../../../drizzle/0171_session_title_source.sql', import.meta.url), 'utf8'));
+    sqlite.exec(readFileSync(new URL('../../../../drizzle/0172_session_title_source.sql', import.meta.url), 'utf8'));
 
     expect(await autoRenameSessionTitleInDrizzle(drizzleDb, 's-legacy', 'PR #42 Fix Bug')).toEqual({
       ok: true,
