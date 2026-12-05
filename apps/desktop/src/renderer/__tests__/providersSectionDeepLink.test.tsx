@@ -1934,7 +1934,10 @@ describe('opening the providers page on Smart routing', () => {
     expect(onRoutingChange).toHaveBeenCalledWith(true);
 
     // Wait for the lazy model settings to appear before leaving Smart routing.
-    expect(await screen.findByRole('region', { name: 'settings.sections.subagentModels' })).toBeTruthy();
+    // 该区由 ProvidersSection 的动态 import 挂载（loadOtherModelSettings）；整文件连跑时
+    // vitest 模块图预热后的 chunk 解析可超 1s（实测 ~1.1s），默认 1s 窗口不足。断言仍要求
+    // region 必须出现，只放宽等待窗口（2026-12-05 满文件复现实证）。
+    expect(await screen.findByRole('region', { name: 'settings.sections.subagentModels' }, { timeout: 10000 })).toBeTruthy();
 
     // 点击左栏供应商即使在父组件 routing 还没翻成 true 时也能立即退出智能路由。
     const firstProvider = within(list).getByRole('button', { name: 'settings.providers.xd.title' });

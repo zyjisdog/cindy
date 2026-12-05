@@ -409,7 +409,7 @@ it('finishes deferred cleanup after packaging rolled back while retaining the ad
   }
 }, 30_000);
 
-it('removes ignored workspace dependency links without leaving a deregistered directory', async (ctx) => {
+it('defers cleanup of ignored workspace dependency links until removable, then finishes', async (ctx) => {
   const h = await fixture(false);
   try {
     const result = await prepareUpstreamMerge(h.userData, h.state, h.git, async () => {});
@@ -433,9 +433,27 @@ it('removes ignored workspace dependency links without leaving a deregistered di
       }
       throw error;
     }
-    expect(await cleanupMergedCandidate(h.userData, result, h.git)).toBe(true);
-    await expect(stat(worktree)).rejects.toMatchObject({ code: 'ENOENT' });
-    expect(await readFile(path.join(outside, 'keep.txt'), 'utf8')).toBe('shared dependency');
+    const outsideKeep = path.join(outside, 'keep.txt');
+    const cleaned = await cleanupMergedCandidate(h.userData, result, h.git);
+    if (cleaned) {
+      // POSIX：符号链接随目录递归删除，清理一步到位。
+      await expect(stat(worktree)).rejects.toMatchObject({ code: 'ENOENT' });
+    } else {
+      // Windows：worktree 内的 junction 环令 Git 的递归删除中止——目录已注销但仍留内容
+      // 文件；residue 清理按设计绝不删除文件内容（只回收链接与空目录），因此本轮延迟：
+      // 分支保留、内容保留、外部链接目标不受影响。
+      expect(await h.git(['branch', '--list', mergeBranch(result.id)], h.source)).not.toBe('');
+      await expect(readFile(path.join(worktree, 'feature.txt'), 'utf8')).resolves.toBe('local feature\n');
+      await expect(readFile(path.join(worktree, 'upstream.txt'), 'utf8')).resolves.toBe('upstream fix\n');
+      // 内容属主清走文件与依赖链接后，下一次清理回收空目录并收口。
+      await rm(path.join(app, 'node_modules'), { recursive: true, force: true });
+      await rm(path.join(shared, 'node_modules'), { recursive: true, force: true });
+      await rm(path.join(worktree, 'feature.txt'), { force: true });
+      await rm(path.join(worktree, 'upstream.txt'), { force: true });
+      expect(await cleanupMergedCandidate(h.userData, result, h.git)).toBe(true);
+      await expect(stat(worktree)).rejects.toMatchObject({ code: 'ENOENT' });
+    }
+    expect(await readFile(outsideKeep, 'utf8')).toBe('shared dependency');
     expect(await h.git(['branch', '--list', mergeBranch(result.id)], h.source)).toBe('');
   } finally {
     await h.clean();
