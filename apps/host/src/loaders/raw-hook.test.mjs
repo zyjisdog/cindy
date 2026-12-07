@@ -43,7 +43,7 @@ before(async () => {
     htmlUrl.search = 'raw';
     const ts = pathToFileURL(path.join(desktop, 'fact.ts')).href;
     const js = pathToFileURL(path.join(desktop, 'fact.js')).href;
-    const companion = fileURLToPath(new URL('../../../desktop/drizzle/scripts/0157_schedule_primary_host.ts', import.meta.url));
+    const companion = fileURLToPath(new URL('../../../desktop/drizzle/scripts/0156_schedule_primary_host.ts', import.meta.url));
     const script = `import raw from ${JSON.stringify(assetUrl.href)};
       import html from ${JSON.stringify(htmlUrl.href)};
       import markdown from ${JSON.stringify(pathToFileURL(markdown).href)};

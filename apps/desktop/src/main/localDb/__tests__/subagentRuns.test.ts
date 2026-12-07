@@ -90,7 +90,7 @@ describe('durable Subagent runs', () => {
       CREATE INDEX subagent_run_aliases_lookup_idx
         ON subagent_run_aliases (session_id, provider, alias, created_at);
     `);
-    rawDb.exec(readFileSync(new URL('../../../../drizzle/0171_subagent_transcript_entries.sql', import.meta.url), 'utf8'));
+    rawDb.exec(readFileSync(new URL('../../../../drizzle/0170_subagent_transcript_entries.sql', import.meta.url), 'utf8'));
     const db = drizzle(rawDb, { schema });
     client = {
       query: async <T = unknown>(sql: string, params: unknown[] = []) =>

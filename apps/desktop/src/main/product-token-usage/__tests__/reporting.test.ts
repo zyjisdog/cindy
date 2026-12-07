@@ -6,7 +6,7 @@ import { createRequire } from 'node:module';
 import type { ApiFetchOptions } from '../../serverApiClient.js';
 
 const require = createRequire(import.meta.url);
-const migrateHarness = require('../../../../drizzle/scripts/0168_token_usage_harness.ts') as {
+const migrateHarness = require('../../../../drizzle/scripts/0167_token_usage_harness.ts') as {
   run: (db: Database.Database) => void;
 };
 
@@ -62,13 +62,13 @@ it('starts at consent, retries snapshots, attributes harness and auxiliary recei
   try {
     db.exec(
       readFileSync(
-        new URL('../../../../drizzle/0155_daily_token_attribution.sql', import.meta.url),
+        new URL('../../../../drizzle/0154_daily_token_attribution.sql', import.meta.url),
         'utf8',
       ),
     );
     db.exec(
       readFileSync(
-        new URL('../../../../drizzle/0156_account_usage_first_day.sql', import.meta.url),
+        new URL('../../../../drizzle/0155_account_usage_first_day.sql', import.meta.url),
         'utf8',
       ),
     );
@@ -382,13 +382,13 @@ it('classifies closed modelFamily for Magpie owned_by, BYOK stems, and opaque ch
   try {
     db.exec(
       readFileSync(
-        new URL('../../../../drizzle/0155_daily_token_attribution.sql', import.meta.url),
+        new URL('../../../../drizzle/0154_daily_token_attribution.sql', import.meta.url),
         'utf8',
       ),
     );
     db.exec(
       readFileSync(
-        new URL('../../../../drizzle/0156_account_usage_first_day.sql', import.meta.url),
+        new URL('../../../../drizzle/0155_account_usage_first_day.sql', import.meta.url),
         'utf8',
       ),
     );
