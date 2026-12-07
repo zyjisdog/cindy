@@ -3496,7 +3496,7 @@ describe('skillhub/installService palette invalidation', () => {
     const name = 'palette-invalidation';
     const finalDir = path.join(TEST_ROOT, 'skills', name);
     await setupInstallDownload(name, await makeZip({ 'SKILL.md': 'installed content' }));
-    const { install } = await import('../installService');
+    const { install } = await import('../installService.desktop');
     const { paletteSkillListReuse } = await import('../../maker-ipc/paletteSkillListCache');
     paletteSkillListReuse.write(
       'palette-test',

@@ -25,8 +25,6 @@ import {
 import { setOrcaTurnGateEvaluator } from '../maker-host/claude-hooks/orca-turn-gate-hook.js';
 import { rebuildQueuedOrcaLeadMessage } from './orcaInterAgentDispatcher.js';
 import { isOrcaCollaborationMessage } from './orcaQueueNote.js';
-import { currentTurnSeq, evaluateTurnGate, forgetTurnGate, noteTurnEvent } from './orcaTurnGate.js';
-import { setOrcaTurnGateEvaluator } from '../maker-host/claude-hooks/orca-turn-gate-hook.js';
 import {
   createSessionQueueControlService,
   type UnsupportedQueueSnapshot,
