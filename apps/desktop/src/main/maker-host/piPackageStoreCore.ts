@@ -14,6 +14,8 @@ import { createRequire } from 'node:module';
 import path from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 
+import { bumpSkillFactsGeneration } from '../skillFactsGeneration';
+
 import type {
   PiPackageCommandDiagnostic,
   PiNativeManagementCommand,
@@ -244,6 +246,8 @@ function onPiPackagesChanged(
 }
 
 function notifyPiPackagesChanged(origin: PiPackagesChangeOrigin): void {
+  // Managed pi packages carry plugin-sourced skills; drop facts caches first.
+  bumpSkillFactsGeneration();
   for (const listener of changeListeners) {
     try {
       listener(origin);
@@ -764,6 +768,8 @@ interface InspectionCacheEntry {
   readonly identity: string;
   /** When the inspection ran, so every caller can cap its own reuse window. */
   readonly computedAt: number;
+  /** The window the entry was stored under: a longer-window (palette preview) entry must not serve shorter-window readers. */
+  readonly reuseMs: number;
   readonly value: InspectedPackage[];
 }
 let inspectionCache: InspectionCacheEntry | undefined;
@@ -2661,6 +2667,7 @@ async function inspectAllPackagesServed(
   // computed against, so a token edge or a local mutation invalidates it.
   const identityAtStart = await inspectionIdentity();
   if (inspectionCache && inspectionCache.identity === identityAtStart
+    && inspectionCache.reuseMs <= reuseMs
     && Date.now() - inspectionCache.computedAt < reuseMs) {
     return { inspected: inspectionCache.value, computedAt: inspectionCache.computedAt };
   }
@@ -2684,7 +2691,7 @@ async function inspectAllPackagesServed(
     // become cacheable under the identity it started with.
     let identityMismatch = false;
     if (!incomplete && await inspectionIdentity() === identityAtStart) {
-      inspectionCache = { identity: identityAtStart, computedAt, value };
+      inspectionCache = { identity: identityAtStart, computedAt, value, reuseMs };
     } else {
       identityMismatch = true;
     }
