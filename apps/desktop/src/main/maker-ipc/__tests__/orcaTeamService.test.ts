@@ -1132,7 +1132,7 @@ describe('OrcaTeamService', () => {
     expect(deps.dispatchWorkerMessage).toHaveBeenCalledOnce();
   });
 
-  it('marks only a non-running worker session running on direct turn start', async () => {
+  it('clears prior report on direct turn start regardless of persisted status', async () => {
     const { calls, deps, getWorker, service, setWorker } = createDeps();
     setWorker(createWorker({ status: 'done' }));
 
@@ -1141,20 +1141,22 @@ describe('OrcaTeamService', () => {
     expect(getWorker().status).toBe('running');
     expect(calls).toEqual(['updateWorkerStatus:running', 'broadcastOrcaWorkerChanged']);
 
-    setWorker(createWorker({ status: 'running' }));
+    setWorker(createWorker({ status: 'running', latestReport: { state: 'dropped' } as OrcaStructuredWorkerReport }));
     calls.length = 0;
     vi.mocked(deps.updateWorkerStatus).mockClear();
     vi.mocked(deps.broadcastOrcaWorkerChanged).mockClear();
 
+    // 新轮启动对 running 行同样清屏：终态被拒为陈旧或终态仍在途时行可能仍是
+    // running，残留的旧 latest_report 会随新轮 done 投影压制未读提示。
     await service.handleWorkerTurnStarted('worker-session-1');
 
-    expect(calls).toEqual([]);
-    expect(deps.updateWorkerStatus).not.toHaveBeenCalled();
-    expect(deps.broadcastOrcaWorkerChanged).not.toHaveBeenCalled();
+    expect(calls).toEqual(['updateWorkerStatus:running', 'broadcastOrcaWorkerChanged']);
+    expect(deps.updateWorkerStatus).toHaveBeenCalledWith('worker-1', 'running', null);
 
     vi.mocked(deps.getWorkerLinkBySessionId).mockResolvedValueOnce(null);
     vi.mocked(deps.updateWorkerStatus).mockClear();
     vi.mocked(deps.broadcastOrcaWorkerChanged).mockClear();
+    calls.length = 0;
     await service.handleWorkerTurnStarted('regular-session-1');
 
     expect(calls).toEqual([]);
@@ -2339,6 +2341,52 @@ describe('OrcaTeamService', () => {
     expect(deps.setWorkerLatestReport).toHaveBeenCalledWith('worker-1', expect.objectContaining({ state: 'waiting' }));
   });
 
+  // 跨设备回报（P2 codex-connector 2026-12-07）：跨设备路径（manageWorkerStatus:false）
+  // 之前只渲染不落库——waiting/failed 不映射、dropped 不清未读。persistWorkerReportOutcome
+  // 与本地回执同一条数据路径，但不结算欠回报：结算权在远程运行时（runReportDelivery 的
+  // settleTeam），它持有已回报派活输入。
+  it('persists a cross-device report outcome without settling the lead obligation', async () => {
+    const { deps, getWorker, service } = createDeps();
+    await service.sendToWorker({
+      callerLeadSessionId: 'lead-1',
+      targetSessionId: 'worker-session-1',
+      message: '干活',
+    });
+    await service.persistWorkerReportOutcome('worker-session-1')(true, {
+      delivered: true,
+      report: { state: 'waiting', summary: '做完了，等人工确认' },
+    });
+
+    // 六态映射照常生效：waiting 落 idle，latest_report 带上结构化回报。
+    expect(getWorker().status).toBe('idle');
+    expect(deps.setWorkerLatestReport).toHaveBeenCalledWith('worker-1', expect.objectContaining({ state: 'waiting' }));
+    // 只落结论：欠回报仍未结算（对照 captureLocalWorkerReport 路径的当场结算）。
+    expect(service.hasPendingWorkerReports('lead-1')).toBe(true);
+  });
+
+  // 会话终结回收（P2 codex-connector 2026-12-07）：forgetSessionMemoryState 不能只清
+  // Lead 键的派活主张账，本会话的三张回报账（auto-bridge / 报告来源 / 直轮结论）也要
+  // 一起走，否则长驻进程里已关会话仍可通过服务地图触达（含整段回报原文）。
+  it('forgetSessionMemoryState sweeps the worker-side report maps for the session', async () => {
+    // 带活 runtime（同一实例）：派活与回执要做轮次身份核对。
+    const runtime = { isTurnRunning: () => false, getTurnGeneration: () => 1, hasLiveBackgroundWork: async () => false };
+    const { deps, service } = createDeps({ getLiveSession: () => runtime });
+    await service.sendToWorker({ callerLeadSessionId: 'lead-1', targetSessionId: 'worker-session-1', message: '干活' });
+    // 排队回报把整段原文挂进可触达面：改写保护按来源 id 命中，投影落 worker 行。
+    await service.captureLocalWorkerReport('worker-session-1')(true, {
+      delivered: false,
+      queuedMessageId: 'queued-1',
+      report: { state: 'ready', summary: '做完了：三张图核对通过' },
+    });
+    expect(service.workerReportWithdrawalStanding('worker-session-1', 'queued-1')).toBe('last');
+    expect(deps.setWorkerLatestReport).toHaveBeenCalledWith('worker-1', expect.objectContaining({ state: 'ready' }));
+
+    // 会话终结回收：三张回报账随会话销毁，改写保护与投影来源一并不可达。
+    service.forgetSessionMemoryState('worker-session-1');
+    expect(service.workerReportWithdrawalStanding('worker-session-1', 'queued-1')).toBe('untracked');
+  });
+
+
   // A 轮派活的回执在途时用户又发了新消息（直连轮 B）：行已被 B 改回 running，
   // A 的旧回执落地时不得按 A 保存的终态把 B 的 running 覆盖成 done，也不得写 latest_report。
   it('does not let an in-flight dispatch report overwrite a newer direct turn', async () => {
@@ -2729,7 +2777,137 @@ describe('OrcaTeamService', () => {
     );
   });
 
-  // 晚到的 ready 不能把已经判 error 的轮次洗成 done（真实终态必须被保留）。
+  // 回滚恢复旧 assignment 槽位时必须同步还原 epoch（greptile 4817158130）：
+  // 否则旧 assignment 卡在 link 等待中的回执会被误拒。
+  // greptile 4817529552：变异敏感版——两轮派活都走 accepted 边界，回执等待前
+  // 捕获身份传入 recordWorkerReport；删掉 epoch 还原本用例必须红。
+  it('restores the assignment epoch on dispatch rollback so the live report still lands', async () => {
+    const acceptedCalls: Array<(() => void | Promise<void>) | undefined> = [];
+    const rollbackCalls: Array<(() => void | Promise<void>) | undefined> = [];
+    const { deps, service } = createDeps({
+      dispatchWorkerMessage: vi.fn(async (params) => {
+        acceptedCalls.push(params.onAccepted);
+        rollbackCalls.push(params.onAcceptedRollback);
+        return {
+          ok: true,
+          mode: 'queued',
+          clientId: params.message === '第二轮' ? 'client-b' : 'client-a',
+          dispatchOutcome: {
+            kind: 'session-dispatch',
+            source: params.dispatchMeta.source,
+            dispatched: true,
+            wakeKind: 'queued',
+          },
+          targetTitle: 'Worker',
+          targetLastUserSendAt: null,
+        } satisfies DispatchWorkerMessageResult;
+      }),
+    });
+
+    // A：accepted 边界建 A_state（epoch 0）。
+    await service.dispatchWorkerTask({
+      targetSessionId: 'worker-session-1',
+      message: '第一轮',
+      dispatchMeta: { source: 'test-source', context: 'task-a' },
+    });
+    await acceptedCalls[0]?.();
+
+    // link 查询仅拦 record 这一次（第 1 次替换后调用）：构造「捕获身份 → 换槽
+    // 回滚 → 落账」的在途窗口，dispatch 链自己的 link 调用（第 2 次）直通。
+    let linkCalls = 0;
+    let releaseLink!: () => void;
+    const linkGate = new Promise<void>((resolve) => { releaseLink = resolve; });
+    const originalLink = deps.getWorkerLinkBySessionId;
+    deps.getWorkerLinkBySessionId = async (sessionId: string) => {
+      linkCalls += 1;
+      if (linkCalls === 1) await linkGate;
+      return originalLink(sessionId);
+    };
+    // 身份在等待之前捕获（真实路径：handler 入口捕获），带着换槽前的 epoch。
+    const identityA = service.captureWorkerTurnIdentity('worker-session-1');
+    const pending = service.recordWorkerReport('worker-session-1', { state: 'progress', summary: '旧进度' }, identityA);
+
+    // B：排队被接受换槽（epoch+1，A_state 存档）→ 投递失败回滚（epoch 必须还原）。
+    const second = service.dispatchWorkerTask({
+      targetSessionId: 'worker-session-1',
+      message: '第二轮',
+      dispatchMeta: { source: 'test-source', context: 'task-b' },
+    });
+    await second;
+    await acceptedCalls[1]?.();
+    await rollbackCalls[1]?.();
+    releaseLink();
+    await pending;
+
+    // 回滚还原了 epoch：A 的迟到回执（identity epoch=0）必须仍然落账。
+    expect(deps.setWorkerLatestReport).toHaveBeenCalledWith(
+      'worker-1', expect.objectContaining({ summary: '旧进度' }),
+    );
+  });
+
+  // fresh 槽护栏（codex 4817377253）：报告跨设备在途时 B 排队接受换槽，入口
+  // 捕获到的是 fresh 槽位。fresh assignment 没开跑不得接受非 progress 结论——
+  // 改道落到存档的旧 assignment，且不得把结论写进新槽位账本（否则 B 开跑后的
+  // progress 会被「迟到不得覆盖结论」规则压制成遥测）。
+  it('reroutes a fresh-slot non-progress report to the archived assignment', async () => {
+    const acceptedCalls: Array<() => Promise<void>> = [];
+    const { deps, service } = createDeps({
+      dispatchWorkerMessage: vi.fn(async (params) => {
+        acceptedCalls.push(params.onAccepted);
+        return {
+          ok: true,
+          mode: 'queued',
+          clientId: params.message === '第二轮' ? 'client-b' : 'client-a',
+          dispatchOutcome: {
+            kind: 'session-dispatch',
+            source: params.dispatchMeta.source,
+            dispatched: true,
+            wakeKind: 'queued',
+          },
+          targetTitle: 'Worker',
+          targetLastUserSendAt: null,
+        } satisfies DispatchWorkerMessageResult;
+      }),
+    });
+
+    // A 派活（accepted 边界建 A_state）、开跑（turnStarted 证据）、发过一次
+    // progress（槽位账本活跃）——存档的旧 assignment 因此带有可落账的结论。
+    await service.dispatchWorkerTask({
+      targetSessionId: 'worker-session-1',
+      message: '第一轮',
+      dispatchMeta: { source: 'test-source', context: 'task-a' },
+    });
+    await acceptedCalls[0]!();
+    await service.handleWorkerTurnStarted('worker-session-1');
+    await service.recordWorkerReport('worker-session-1', { state: 'progress', summary: 'A 的进度' });
+
+    // B 排队并被接受：换槽，A 的 state 存档为 previousPendingIdentity。
+    await service.dispatchWorkerTask({
+      targetSessionId: 'worker-session-1',
+      message: '第二轮',
+      dispatchMeta: { source: 'test-source', context: 'task-b' },
+    });
+    const accept = acceptedCalls[1];
+    if (!accept) throw new Error('queued accepted callback was not captured');
+    await accept();
+
+    // 远程形态回执（无身份对账）到达，落进入口捕获的 fresh 槽位。
+    await service.recordWorkerReport('worker-session-1', { state: 'ready', summary: 'A 的结论' });
+
+    // 改道后不得落投影（worker 行属于 B 的 running）。
+    expect(deps.setWorkerLatestReport).not.toHaveBeenCalledWith(
+      'worker-1', expect.objectContaining({ summary: 'A 的结论' }),
+    );
+
+    // B 开跑后其 progress 必须正常落行：若 A 的结论被误写进 B 的账本，
+    // 「迟到不得覆盖结论」会把这条 progress 压制成遥测、不落行。
+    await service.handleWorkerTurnStarted('worker-session-1');
+    await service.recordWorkerReport('worker-session-1', { state: 'progress', summary: 'B 的进度' });
+    expect(deps.setWorkerLatestReport).toHaveBeenCalledWith(
+      'worker-1', expect.objectContaining({ summary: 'B 的进度' }),
+    );
+  });
+
   it('keeps an error terminal when a late ready report arrives', async () => {
     const { getWorker, service } = createDeps();
     await service.sendToWorker({
@@ -3190,6 +3368,112 @@ describe('OrcaTeamService', () => {
     await service.settleReportedWorker(first);
     expect(service.hasPendingWorkerReports('lead-1')).toBe(true);
     expect(getWorker().status).toBe('running');
+  });
+
+  // 类 A 守卫（codex 7ASlgi 2026-12-07）：handler 入口捕获的轮次身份在持久化前
+  // 对账——worker 已进入下一轮时，上一轮的迟到回执既不投影也不结算新派单。
+  it('drops a receipt whose worker turn advanced after the handler captured its identity', async () => {
+    let generation = 5;
+    const runtime = {
+      isTurnRunning: () => false,
+      getTurnGeneration: () => generation,
+      hasLiveBackgroundWork: async () => false,
+    };
+    const { deps, getWorker, service } = createDeps({ getLiveSession: () => runtime });
+    await service.sendToWorker({ callerLeadSessionId: 'lead-1', targetSessionId: 'worker-session-1', message: '干活' });
+    const identity = service.captureWorkerTurnIdentity('worker-session-1');
+    expect(identity?.turnGeneration).toBe(5);
+
+    generation = 6; // 轮次 B 已开跑，回执迟到
+    await service.captureLocalWorkerReport('worker-session-1', identity)(true, {
+      delivered: true,
+      report: { state: 'ready', summary: 'turn-A conclusion' },
+    });
+    expect(getWorker().status).toBe('running');
+    // 派发本身会清屏旧报告：只断言迟到回执没有新增写入。
+    const writesAfterDispatch = vi.mocked(deps.setWorkerLatestReport).mock.calls.length;
+    expect(service.hasPendingWorkerReports('lead-1')).toBe(true);
+
+    // 同一回执换新身份后正常投影与结算（终态先行，与在途语义一致）。
+    const fresh = service.captureWorkerTurnIdentity('worker-session-1');
+    const terminal = service.handleWorkerTerminalTurn({
+      sessionId: 'worker-session-1',
+      status: 'done',
+      finalText: '文本',
+    });
+    await service.captureLocalWorkerReport('worker-session-1', fresh)(true, {
+      delivered: true,
+      report: { state: 'ready', summary: 'turn-A conclusion' },
+    });
+    await terminal;
+    expect(getWorker().status).toBe('done');
+    expect(vi.mocked(deps.setWorkerLatestReport).mock.calls.length).toBeGreaterThan(writesAfterDispatch);
+    expect(service.hasPendingWorkerReports('lead-1')).toBe(false);
+  });
+  // Assignment epoch（codex 4817149691 2026-12-07）：排队派活被接受换槽不推进
+  // runtime turnGeneration。A 的回执闭包若在等待期间被 B 的装载换掉槽位，
+  // 迟到回执不许把 A 的结论结算进 B 的槽——epoch 对账整条拒收。
+  it('rejects a late receipt whose assignment was replaced by a queued dispatch', async () => {
+    const runtime = {
+      isTurnRunning: () => false,
+      getTurnGeneration: () => 5,
+      hasLiveBackgroundWork: async () => false,
+    };
+    const { deps, getWorker, service } = createDeps({ getLiveSession: () => runtime });
+    await service.sendToWorker({ callerLeadSessionId: 'lead-1', targetSessionId: 'worker-session-1', message: 'A 干活' });
+    const identityA = service.captureWorkerTurnIdentity('worker-session-1');
+
+    // B 排队投递被接受：换槽（setPending）+ 行清屏，runtime 轮次代号不动。
+    await service.sendToWorker({ callerLeadSessionId: 'lead-1', targetSessionId: 'worker-session-1', message: 'B 排队' });
+    const identityB = service.captureWorkerTurnIdentity('worker-session-1');
+    expect(identityB?.assignment).toBe((identityA?.assignment ?? 0) + 1);
+    expect(identityB?.turnGeneration).toBe(identityA?.turnGeneration);
+
+    const writesBefore = vi.mocked(deps.setWorkerLatestReport).mock.calls.length;
+    await service.captureLocalWorkerReport('worker-session-1', identityA)(true, {
+      delivered: true,
+      report: { state: 'ready', summary: 'turn-A conclusion' },
+    });
+    // A 的迟到回执：不投影、不映射、不结算。
+    expect(vi.mocked(deps.setWorkerLatestReport).mock.calls.length).toBe(writesBefore);
+    expect(service.hasPendingWorkerReports('lead-1')).toBe(true);
+
+    // B 自己的回执照常投影（identityB 的 epoch 是当前槽位）。
+    await service.captureLocalWorkerReport('worker-session-1', identityB)(true, {
+      delivered: true,
+      report: { state: 'ready', summary: 'turn-B conclusion' },
+    });
+    const latest = getWorker().latestReport;
+    expect(latest && 'summary' in latest ? latest.summary : undefined).toBe('turn-B conclusion');
+  });
+
+
+  // 类 D 守卫（codex 7ASlge + 7ASo5B 2026-12-07）：结算写回通用 done 之后，
+  // 已映射的结构化结论（waiting→idle 等）必须保留，不得被洗掉。
+  it('settles with the applied report conclusion instead of a generic done', async () => {
+    const { deps, getWorker, service } = createDeps();
+    await service.sendToWorker({ callerLeadSessionId: 'lead-1', targetSessionId: 'worker-session-1', message: '干活' });
+    const finish = service.captureLocalWorkerReport('worker-session-1');
+    const terminal = service.handleWorkerTerminalTurn({
+      sessionId: 'worker-session-1',
+      status: 'done',
+      finalText: '文本',
+    });
+    await finish(true, {
+      delivered: true,
+      report: { state: 'waiting', summary: 'blocked on credentials', question: 'which account?' },
+    });
+    await terminal;
+    expect(getWorker().status).toBe('idle');
+    expect(deps.setWorkerLatestReport).toHaveBeenCalledWith(
+      'worker-1',
+      expect.objectContaining({ state: 'waiting' }),
+    );
+
+    const identity = service.captureWorkerTerminalTurn('worker-session-1');
+    await service.settleReportedWorker(identity);
+    expect(getWorker().status).toBe('idle');
+    expect(deps.updateWorkerStatus).not.toHaveBeenCalledWith('worker-1', 'done', expect.anything());
   });
 
   it('keeps the lead report outstanding while delivery is rejected', async () => {

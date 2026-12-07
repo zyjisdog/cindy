@@ -930,6 +930,7 @@ function teamToRecord(row: typeof orcaTeams.$inferSelect): OrcaTeamRecord {
   };
 }
 
+
 type WorkerModelSessionRow = Pick<typeof sessions.$inferSelect, 'id' | 'agentKind' | 'agentDeviceId'
   | 'providerId' | 'model' | 'effort' | 'fastMode' | 'scheduledModelBaseline' | 'pendingModelChoice' | 'remoteHostId'>;
 

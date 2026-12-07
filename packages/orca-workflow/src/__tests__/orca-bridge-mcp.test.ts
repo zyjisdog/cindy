@@ -15,9 +15,13 @@ import { z } from 'zod';
 import {
   authorizeSendToLeadCaller,
   createOrcaWorkerBridgeMcpProvider,
+  embedOrcaReportCompatInMessage,
   formatAgentMessage,
+  formatWorkerReportForLead,
   SEND_TO_LEAD_TOOL_DESCRIPTION,
+  stripOrcaReportCompatFromMessage,
   type OrcaBridgeMcpDeps,
+  type OrcaStructuredWorkerReport,
   type OrcaWorkerLink,
   type OrcaWorkerReportQueueBridge,
   type OrcaWorkerReportQueueStatus,
@@ -729,10 +733,127 @@ describe('orca_worker_bridge MCP helpers', () => {
     }));
 
     expect(json).toMatchObject({ ok: true });
+    // 带了状态就不该再打「未带状态」的标记，否则标记本身失去区分力。
+    expect(json).not.toHaveProperty('report_missing');
     expect(h.finishReport).toHaveBeenCalledExactlyOnceWith(
       true,
       { delivered: true, report },
     );
+  });
+
+  // 跨设备路径（remoteWorkerBridge 的 invokeTool 带 manageWorkerStatus:false）：report
+  // 之前只渲染不落库（P2 codex-connector 2026-12-07）。改走 persistWorkerReportOutcome，
+  // captureLocalWorkerReport 不再参与跨设备回执。
+  // 类 A 守卫（codex 7ASlgi 2026-12-07）：handler 入口捕获的轮次身份必须原样
+  // 穿透到服务侧，持久化前的对账才不依赖 await 的位置。
+  it('threads the caller turn identity captured at handler entry into the persist path', async () => {
+    const lead = makeSession('lead-1');
+    const persistOutcome = vi.fn<(accepted: boolean, receipt?: OrcaWorkerReportReceipt) => Promise<void>>(async () => {});
+    const persistWorkerReportOutcome = vi.fn(() => persistOutcome);
+    const turnIdentity = { turnGeneration: 41, runtime: { marker: 'runtime-A' } };
+    const h = makeWorkerBridgeLeadHarness(lead, undefined, undefined, {
+      persistWorkerReportOutcome,
+      captureWorkerTurnIdentity: () => turnIdentity,
+    });
+    const ctx = {
+      sessionId: 'worker-session-1',
+      agentKind: 'claude-code',
+      workingDir: '/repo',
+      mcpCallerKind: 'root' as const,
+      mcpCallerAttested: true,
+      vendorOptions: {
+        orcaRole: 'worker' as const,
+        orcaWorkerId: 'worker-1',
+        orcaWorkerSessionId: 'worker-session-1',
+      },
+    };
+
+    const json = parseToolJson(await h.provider.invokeTool(ctx as never, 'send_to_lead', {
+      worker_id: 'worker-1',
+      message: 'done: schema locked',
+      report: { state: 'ready' as const, summary: '做完了' },
+    }, { manageWorkerStatus: false }));
+    expect(json).toMatchObject({ ok: true });
+    expect(h.captureLocalWorkerReport).not.toHaveBeenCalled();
+    expect(persistWorkerReportOutcome).toHaveBeenCalledWith('worker-session-1', turnIdentity);
+  });
+
+  // 工厂 ctx 在共享 MCP 环境下不带 sessionId（codex 4817555372）：身份捕获必须
+  // 走每调用的运行时会话（getSessionContext），与授权同一来源；否则 identity
+  // 恒为 undefined，陈旧对账在 codex/Pi 共享环境下形同虚设。
+  it('captures the turn identity from the runtime session context, not the factory ctx', async () => {
+    const lead = makeSession('lead-1');
+    const persistOutcome = vi.fn<(accepted: boolean, receipt?: OrcaWorkerReportReceipt) => Promise<void>>(async () => {});
+    const persistWorkerReportOutcome = vi.fn(() => persistOutcome);
+    const captured: Array<string | undefined> = [];
+    const turnIdentity = { turnGeneration: 7 };
+    const h = makeWorkerBridgeLeadHarness(lead, undefined, undefined, {
+      persistWorkerReportOutcome,
+      captureWorkerTurnIdentity: (sessionId) => {
+        captured.push(sessionId);
+        return turnIdentity;
+      },
+    });
+    const ctx = {
+      agentKind: 'claude-code',
+      workingDir: '/repo',
+      mcpCallerKind: 'root' as const,
+      mcpCallerAttested: true,
+      getSessionContext: () => ({
+        sessionId: 'worker-session-1',
+        mcpCallerKind: 'root' as const,
+        mcpCallerAttested: true,
+        vendorOptions: {
+          orcaRole: 'worker' as const,
+          orcaWorkerId: 'worker-1',
+          orcaWorkerSessionId: 'worker-session-1',
+        },
+      }),
+      vendorOptions: {
+        orcaRole: 'worker' as const,
+        orcaWorkerId: 'worker-1',
+        orcaWorkerSessionId: 'worker-session-1',
+      },
+    };
+
+    const json = parseToolJson(await h.provider.invokeTool(ctx as never, 'send_to_lead', {
+      worker_id: 'worker-1',
+      message: 'done: schema locked',
+      report: { state: 'ready' as const, summary: '做完了' },
+    }, { manageWorkerStatus: false }));
+    expect(json).toMatchObject({ ok: true });
+    expect(captured).toEqual(['worker-session-1']);
+    expect(persistWorkerReportOutcome).toHaveBeenCalledWith('worker-session-1', turnIdentity);
+  });
+
+  it('persists the cross-device report through persistWorkerReportOutcome', async () => {
+    const lead = makeSession('lead-1');
+    const persistOutcome = vi.fn<(accepted: boolean, receipt?: OrcaWorkerReportReceipt) => Promise<void>>(async () => {});
+    const persistWorkerReportOutcome = vi.fn(() => persistOutcome);
+    const h = makeWorkerBridgeLeadHarness(lead, undefined, undefined, { persistWorkerReportOutcome });
+    const report = { state: 'waiting' as const, summary: '做完了，等人工确认' };
+    const ctx = {
+      agentKind: 'claude-code',
+      workingDir: '/repo',
+      mcpCallerKind: 'root' as const,
+      mcpCallerAttested: true,
+      vendorOptions: {
+        orcaRole: 'worker' as const,
+        orcaWorkerId: 'worker-1',
+        orcaWorkerSessionId: 'worker-session-1',
+      },
+    };
+
+    const json = parseToolJson(await h.provider.invokeTool(ctx as never, 'send_to_lead', {
+      worker_id: 'worker-1',
+      message: '做完了，等人工确认',
+      report,
+    }, { manageWorkerStatus: false }));
+
+    expect(json).toMatchObject({ ok: true });
+    expect(h.captureLocalWorkerReport).not.toHaveBeenCalled();
+    expect(persistWorkerReportOutcome).toHaveBeenCalledWith('worker-session-1', undefined);
+    expect(persistOutcome).toHaveBeenCalledExactlyOnceWith(true, { delivered: true, report });
   });
 
   // 桌面实际走的是宿主派发这条路径：回执漏掉 report，captureLocalWorkerReport 就会把它
@@ -781,7 +902,8 @@ describe('orca_worker_bridge MCP helpers', () => {
     const json = parseToolJson(
       await h.provider.invokeTool(ctx as never, 'send_to_lead', args),
     );
-    expect(json).toMatchObject({ ok: true });
+    // 放行不等于悄悄放行：回执必须让 Lead 看出这一轮没带结论状态。
+    expect(json).toMatchObject({ ok: true, report_missing: true });
     expect(h.finishReport).toHaveBeenCalledWith(true, { delivered: true });
   });
 
@@ -838,7 +960,11 @@ describe('orca_worker_bridge MCP helpers', () => {
 
     expect(json).toMatchObject({ ok: true, recorded: 'progress' });
     expect(lead.sent).toEqual([]);
-    expect(recordWorkerReport).toHaveBeenCalledWith('worker-session-1', expect.objectContaining({ state: 'progress' }));
+    expect(recordWorkerReport).toHaveBeenCalledWith(
+      'worker-session-1',
+      expect.objectContaining({ state: 'progress' }),
+      undefined,
+    );
     expect(h.finishReport).not.toHaveBeenCalled();
   });
 
@@ -1002,7 +1128,7 @@ describe('orca_worker_bridge MCP helpers', () => {
     // Its old accepted callback must not settle that newer task again.
     await accepted?.();
     expect(h.statusUpdates).toHaveLength(0);
-    expect(h.captureLocalWorkerReport).toHaveBeenCalledWith('worker-session-1');
+    expect(h.captureLocalWorkerReport).toHaveBeenCalledWith('worker-session-1', undefined);
     // Only a report that reached the Lead counts as delivered; a queued one is recorded by its
     // queue id because the Worker can still withdraw it.
     expect(h.finishReport).toHaveBeenCalledExactlyOnceWith(
@@ -1042,6 +1168,7 @@ describe('orca_worker_bridge MCP helpers', () => {
       worker_id: 'worker-1', message: 'Verdict unchanged',
     }))).toEqual({
       ok: true,
+      report_missing: true,
       queued: true,
       queued_message_id: 'report-client',
       queue_position: 2,
@@ -1122,6 +1249,7 @@ describe('orca_worker_bridge MCP helpers', () => {
       worker_id: 'worker-1', message: 'urgent correction', delivery: 'steer',
     }))).toEqual({
       ok: true,
+      report_missing: true,
       queued: true,
       steer_fallback_reason: 'STEER_UNSUPPORTED',
       worker_id: 'worker-1',
@@ -2219,5 +2347,72 @@ describe('formatAgentMessage', () => {
       '[From Orca Lead]\nTask\n\n---\n(Bridge note: your worker_id for tool calls is worker-1.)',
     );
     expect(formatAgentMessage('lead', 'Task')).toBe('[From Orca Lead]\nTask');
+  });
+
+  describe('remote report compat embed', () => {
+    const report: OrcaStructuredWorkerReport = {
+      state: 'blocked',
+      question: 'Should I take option A or B?',
+      summary: 'This channel cannot reach the lead prompt.',
+    };
+
+    it('embeds a compat section that survives plain-text transport', () => {
+      const message = embedOrcaReportCompatInMessage('Blocked on the Lead prompt.', report);
+      expect(message).toContain('Blocked on the Lead prompt.');
+      expect(message).toContain('[Report details]');
+      // State 行必须随段走（P2 codex-connector 2026-12-07）：旧 Lead 只有这段
+      // 能拿到 blocked/failed/dropped/waiting 信号。
+      expect(message).toContain('State: blocked');
+      expect(message).toContain('Should I take option A or B?');
+      expect(embedOrcaReportCompatInMessage('plain', null)).toBe('plain');
+    });
+
+    it('strips the compat section on a new lead so evidence renders once', () => {
+      const message = embedOrcaReportCompatInMessage('Blocked on the Lead prompt.', report);
+      expect(stripOrcaReportCompatFromMessage(message)).toBe('Blocked on the Lead prompt.');
+      expect(stripOrcaReportCompatFromMessage('no marker here')).toBe('no marker here');
+
+      const rendered = formatWorkerReportForLead(report, message);
+      expect(rendered).toContain('[Orca Worker report: blocked]');
+      expect(rendered).not.toContain('[Report details]');
+      expect((rendered.match(/Should I take option A or B\?/g) ?? []).length).toBe(1);
+    });
+
+    // greptile 4816987136 2026-12-07：多行值展开进段后，逐行 includes 永远失配
+    // → 段保留 + 结构化重复。归一化整段后子串匹配，新 Lead 只拿到一份。
+    it('strips a compat section whose verification spans multiple lines', () => {
+      const multiline: OrcaStructuredWorkerReport = {
+        state: 'done',
+        summary: 'Ran the suite.',
+        verification: 'step 1 passed\nstep 2 passed',
+      };
+      const message = embedOrcaReportCompatInMessage('All green.', multiline);
+      expect(message).toContain('Verification: step 1 passed\nstep 2 passed');
+      const stripped = stripOrcaReportCompatFromMessage(message, multiline);
+      expect(stripped).toBe('All green.');
+      const rendered = formatWorkerReportForLead(multiline, stripped);
+      expect((rendered.match(/step 2 passed/g) ?? []).length).toBe(1);
+      expect(stripOrcaReportCompatFromMessage(message)).toBe('All green.');
+    });
+
+    // fmfs#2 2026-12-07：Worker 自己写的同名文本块（字段对不上）原样保留。
+    it('keeps a worker-authored marker block whose fields do not match the report', () => {
+      const block = [
+        'Completed',
+        '[Report details]',
+        'The actual result is on this line only',
+      ].join('\n');
+      const report: OrcaStructuredWorkerReport = { state: 'done', summary: 'Shipped.' };
+      expect(stripOrcaReportCompatFromMessage(block, report)).toBe(block);
+    });
+
+    it('matches a compat section across CRLF line endings', () => {
+      const report: OrcaStructuredWorkerReport = {
+        state: 'blocked',
+        question: 'Take A or B?',
+      };
+      const block = ['[Report details]', 'State: blocked', 'Question: Take A or B?'].join('\r\n');
+      expect(stripOrcaReportCompatFromMessage(`Before\r\n${block}`, report)).toBe('Before');
+    });
   });
 });

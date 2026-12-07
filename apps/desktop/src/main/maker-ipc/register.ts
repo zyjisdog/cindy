@@ -1384,7 +1384,7 @@ import {
   createOrcaUiAssignmentHistoryGate,
 } from './orcaUiAssignmentHistoryGate.js';
 import { orcaModelDiscoveryFailure, throwOrcaServiceFailure } from './orcaServiceFailure.js';
-import type { OrcaStructuredWorkerReport } from '@cindy/orca-workflow';
+import type { OrcaStructuredWorkerReport, OrcaWorkerTurnIdentity } from '@cindy/orca-workflow';
 import {
   captureOrcaDeliveryBaselines,
   createOrcaTeamService,
@@ -4932,9 +4932,34 @@ let dispatchInterAgentMessageHolder: DispatchOrcaInterAgentMessage | null = null
 /** Local/SSH sessions settle reports without completing the Worker turn. */
 export function captureLocalWorkerReport(
   sessionId: string,
+  expectedTurn?: { turnGeneration?: number; runtime?: unknown },
 ): (accepted: boolean, receipt?: WorkerReportReceipt) => Promise<void> {
   if (!orcaTeamServiceForEvents) throw new Error('Orca team service is not initialized');
-  return orcaTeamServiceForEvents.captureLocalWorkerReport(sessionId);
+  return orcaTeamServiceForEvents.captureLocalWorkerReport(sessionId, expectedTurn);
+}
+
+/**
+ * 类 A 守卫（codex 7ASlgi 2026-12-07）：Worker 工具 handler 的第一行同步捕获调用方
+ * 轮次身份；服务侧持久化前对账，轮次跨界的迟到数据不落库。
+ */
+export function captureWorkerTurnIdentity(
+  sessionId: string,
+): { turnGeneration?: number; runtime?: unknown } | undefined {
+  if (!orcaTeamServiceForEvents) throw new Error('Orca team service is not initialized');
+  return orcaTeamServiceForEvents.captureWorkerTurnIdentity(sessionId);
+}
+
+/**
+ * 跨设备回报（remoteWorkerBridge 的 invokeTool 带 manageWorkerStatus:false）的只落结论
+ * 变体：与本地回执同一条数据路径（latest_report 投影 + 六态映射 + 队列来源登记），
+ * 但不结算欠回报——结算权在持有已回报派活输入的远程运行时（runReportDelivery）。
+ */
+export function persistWorkerReportOutcome(
+  sessionId: string,
+  expectedTurn?: { turnGeneration?: number; runtime?: unknown },
+): (accepted: boolean, receipt?: WorkerReportReceipt) => Promise<void> {
+  if (!orcaTeamServiceForEvents) throw new Error('Orca team service is not initialized');
+  return orcaTeamServiceForEvents.persistWorkerReportOutcome(sessionId, expectedTurn);
 }
 
 /**
@@ -4944,9 +4969,10 @@ export function captureLocalWorkerReport(
 export async function recordWorkerReport(
   sessionId: string,
   report: OrcaStructuredWorkerReport,
+  expectedTurn?: OrcaWorkerTurnIdentity,
 ): Promise<void> {
   if (!orcaTeamServiceForEvents) throw new Error('Orca team service is not initialized');
-  await orcaTeamServiceForEvents.recordWorkerReport(sessionId, report);
+  await orcaTeamServiceForEvents.recordWorkerReport(sessionId, report, expectedTurn);
 }
 
 /** Worker 管理自己排在 Lead 队列里的回报；bridge 核实 Worker 身份后经这里进入宿主队列。 */

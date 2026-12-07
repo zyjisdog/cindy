@@ -106,7 +106,7 @@ describe('renderOrcaLeadSystemPrompt', () => {
     const prompt = renderOrcaLeadSystemPrompt(null);
     expect(prompt).toContain('"[Auto-bridged batch: <n> worker reports]" wraps n independent reports');
     expect(prompt).toContain('review all of them this turn and issue only necessary follow-ups');
-    expect(prompt).toContain('never treat it as a terminal result');
+    expect(prompt).toContain('judge it by the message body itself');
   });
 
   it('declares create_workers while preserving batch result reporting boundaries', () => {
@@ -366,5 +366,22 @@ describe('renderOrcaWorkerSystemPrompt', () => {
     expect(prompt).not.toContain(
       'Show the native subagent identifier, assigned task, and actual terminal status',
     );
+  });
+
+  it('keeps the local tool catalog but drops local-only tools for remote workers', () => {
+    const local = renderOrcaWorkerSystemPrompt(workerMeta);
+    expect(local).toContain('update_queued_report');
+    expect(local).toContain('report_progress');
+    expect(local).toContain('include that request only when a reply is actually required');
+
+    const remote = renderOrcaWorkerSystemPrompt({ ...workerMeta, remoteWorkerOnly: true });
+    expect(remote).toContain('Tools: send_to_lead, read_lead_history, read_lead, lead_status.');
+    expect(remote).not.toContain('report_progress');
+    expect(remote).not.toContain('update_queued_report');
+    expect(remote).not.toContain('merge_queued_reports');
+    expect(remote).not.toContain('cancel_queued_report');
+    expect(remote).not.toContain('get_lead_queue_status');
+    expect(remote).toContain('this channel has no progress tool');
+    expect(remote).toContain('include that request only when a reply is actually required');
   });
 });
