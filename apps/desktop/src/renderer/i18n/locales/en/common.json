@@ -23579,7 +23579,8 @@
       "budgetLimited": "Limit reached",
       "usageLimited": "Usage limited",
       "capacityLimited": "Model service busy",
-      "networkWaiting": "Waiting for network"
+      "networkWaiting": "Waiting for network",
+      "waiting": "Waiting"
     },
     "turns": "{{used}} turns",
     "turnsWithMax": "{{used}} / {{max}} turns",
@@ -23633,7 +23634,8 @@
       "failed": "Failed to set goal",
       "set": "Goal set — working toward it",
       "cleared": "Goal cleared"
-    }
+    },
+    "wake": "Wake goal"
   },
   "review": {
     "sessionTitle": "Review · {{title}}",
