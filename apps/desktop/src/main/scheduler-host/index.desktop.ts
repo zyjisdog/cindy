@@ -48,6 +48,8 @@ import {
 import { DrizzleScheduleStorage } from './storage.desktop';
 import { listPluginEngineViews } from '../maker-ipc/pluginEnginesIpc.js';
 import { admitPluginEngineSwitchTarget } from '../maker-ipc/pluginEngineSessionAdmission.js';
+import { whenColdCodexMarkerSweepSettled } from '../maker-host/user-prompt-runtime-invalidation.js';
+import { manageAppPreferences } from '../app-settings/preferences.js';
 import { readModelDisableOverrides } from '../maker-host/model-disable-store.js';
 import { MakerScheduleRunner } from './runner.desktop';
 import { captureScheduledOwnerGuard } from '../maker-ipc/scheduledSessionBootstrap.js';
@@ -107,6 +109,13 @@ const desktop = createSchedulerHost<StartSchedulerDeps>({
       modelGroupStart: modelGroupSessionStart,
       recoverBoundModelGroup: (...args) => recoverScheduledBoundModelGroup(...args),
       maker: deps.maker,
+      // Electron 通道在桌面层注入；Node Host 复用 runner 时不带此依赖。
+      readCurrentUserPrompt: async () => {
+        const prefs = await manageAppPreferences('user-prompt');
+        return typeof prefs.userPrompt === 'string' ? prefs.userPrompt : undefined;
+      },
+      // 与读取器同源：定时任务读值/重建前等冷 Codex 标记清扫落定（Node Host 不注入）。
+      waitForStartupPromptSweep: whenColdCodexMarkerSweepSettled,
       bootstrapSession: bootstrapScheduledSession,
       getDb: deps.getDb,
       notifier,
