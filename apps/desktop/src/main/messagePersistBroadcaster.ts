@@ -65,7 +65,8 @@ import { getDbClient } from './localDb/client/current.js';
 import {
   markCodexPlanInterrupted,
   parseCodexPlanTerminal,
-  parseCodexPlanUpdate,
+  parseSessionPlanUpdate,
+  readCodexPlanState,
   writeCodexPlanTerminal,
   writeCodexPlanUpdate,
 } from './localDb/codexPlanState.js';
@@ -1679,8 +1680,11 @@ export function createMessagePersistence(deps: MessagePersistencePorts) {
       return persistId;
     }
 
-    if (scope === 'turn' && getSessionDbAgentKind(sessionId) === 'codex') {
-      const planUpdate = parseCodexPlanUpdate(data);
+    if (scope === 'turn') {
+      // 规范化会话计划快照:任意引擎(codex update_plan / pi+claude TodoWrite)
+      // 的主线程计划写都落同一份 codexPlanJson,最新写入胜出,引擎切换不需要
+      // 读侧门控;子代理行由 parseSessionPlanUpdate 按 parentUuid 一次性拒绝。
+      const planUpdate = parseSessionPlanUpdate(data, agentMeta);
       const currentTurnAttemptToken = _turnAttemptTokenBySession.get(sessionId);
       const turnStartedAt =
         currentTurnAttemptToken !== undefined && currentTurnAttemptToken !== turnAttemptToken
@@ -1912,6 +1916,45 @@ export function createMessagePersistence(deps: MessagePersistencePorts) {
       stamped = true;
     }
     return stamped;
+  }
+
+  /**
+   * Pi 快照的轮终收敛:Pi 的 done 事件不带计划载荷(Codex 的带),按现有快照内容
+   * 收敛——全部完成才 seal(与 Codex done→sealed 同义),仍有未完成步骤保持
+   * active,交由下轮对账继续提醒;terminal error 一律 interrupted(失败轮的全
+   * 完成收口提醒不丢)。幂等:状态一致或快照为空时 no-op。(code review P2 Acy6K)
+   */
+  async function persistSessionPlanTerminal(
+    sessionId: string,
+    terminal: 'interrupted' | 'sealed',
+  ): Promise<boolean> {
+    const snapshot = await readCodexPlanState(sessionId);
+    if (!snapshot || snapshot.plan.length === 0) return false;
+    if (snapshot.state === terminal) return false;
+    if (
+      terminal === 'sealed' &&
+      !snapshot.plan.every((entry) => entry.status === 'completed')
+    ) {
+      return false;
+    }
+    await writeCodexPlanUpdate(
+      sessionId,
+      { turnId: snapshot.turnId, plan: snapshot.plan },
+      terminal,
+    );
+    return true;
+  }
+
+  function persistSessionPlanOnDone(sessionId: string): void {
+    enqueueWrite(`session_plan_terminal:${sessionId}:done`, () =>
+      persistSessionPlanTerminal(sessionId, 'sealed'),
+    );
+  }
+
+  function persistSessionPlanOnTerminalError(sessionId: string): void {
+    enqueueWrite(`session_plan_terminal:${sessionId}:error`, () =>
+      persistSessionPlanTerminal(sessionId, 'interrupted'),
+    );
   }
 
   /**
@@ -3841,6 +3884,8 @@ export function createMessagePersistence(deps: MessagePersistencePorts) {
     onToolUseEvent,
     persistCodexPlanOnDone,
     persistCodexPlanOnTerminalError,
+    persistSessionPlanOnDone,
+    persistSessionPlanOnTerminalError,
     prepareSyntheticToolEventForBroadcast,
     onThinkingEvent,
     onToolResultEvent,

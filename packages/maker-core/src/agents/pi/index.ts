@@ -120,7 +120,13 @@ import {
   CINDY_PI_REQUEST_DIAGNOSTICS_PREFIX,
   CINDY_PI_RESPONSES_COMPLETION_PREFIX,
   projectPiRequestDiagnostics,
-  CINDY_BRIDGE_EXTENSION_SOURCE } from './cindy-bridge-source.js';
+  CINDY_BRIDGE_EXTENSION_SOURCE,
+  CINDY_PI_PLAN_EXTENSION_PATH_ENV } from './cindy-bridge-source.js';
+import {
+  CINDY_PLAN_EXTENSION_FILENAME,
+  CINDY_PLAN_EXTENSION_SOURCE,
+  isCindyTodoWriteEnabled,
+} from './cindy-plan-source.js';
 import { nativeProviderAdapterAliases } from './native-provider-adapter-source.js';
 import { parsePiNativeRuntimeSettings, resolvePiNativeReserve, type PiNativeRuntimeSettings } from './native-runtime-settings.js';
 import {
@@ -3538,6 +3544,12 @@ export class PiAgent extends BaseAgent {
     // 会导致 bridge/subagent 静默失效)。
     const bridgeExtensionPath = joinRemotePosixPath(extensionsDir, CINDY_BRIDGE_EXTENSION_FILENAME);
     await writeFile(bridgeExtensionPath, CINDY_BRIDGE_EXTENSION_SOURCE);
+    // cindy-plan extension: 只注册 TodoWrite。与 bridge/subagent 同样显式 --extension，
+    // 不依赖用户开启 package discovery。Review 与仅宿主工具的会话不挂载。
+    const planExtensionSupported =
+      isCindyTodoWriteEnabled() && !reviewMode && !opts[LOCAL_AGENT_CLIENT]?.hostToolsOnly;
+    const planExtensionPath = joinRemotePosixPath(extensionsDir, CINDY_PLAN_EXTENSION_FILENAME);
+    if (planExtensionSupported) await writeFile(planExtensionPath, CINDY_PLAN_EXTENSION_SOURCE);
     // cindy-subagent extension:与 bridge 并列的独立扩展(职责分离 —— bridge 管权限门与
     // MCP 桥,这个只管子代理)。子进程继承 PI_CODING_AGENT_DIR,因此同样加载 bridge,
     // 权限门对子代理照样生效;递归由扩展内的 depth env 自己截断。
@@ -4344,6 +4356,7 @@ export class PiAgent extends BaseAgent {
         ...(guestContextExtensionPath ? ['--extension', guestContextExtensionPath] : []),
         '--extension',
         bridgeExtensionPath,
+        ...(planExtensionSupported ? ['--extension', planExtensionPath] : []),
         ...(localSubagentSupported ? ['--extension', subagentExtensionPath] : []),
         ...(!reviewMode && !opts[LOCAL_AGENT_CLIENT]?.hostToolsOnly && planModeExtAvailable ? ['--extension', planModeExtPath] : []),
         ...(loadProjectResourcesInPlace ? projectResourceArgs : []),
@@ -6143,6 +6156,10 @@ export class PiAgent extends BaseAgent {
         // 支持者（如 Anthropic）可避免较长会话在短 TTL 后重新计费。
         PI_CACHE_RETENTION: 'long',
         ...(mcpBridge && mcpBridge.servers.length > 0 ? { [PI_MCP_BRIDGE_ENV]: JSON.stringify(mcpBridge) } : {}),
+        // TodoWrite 免审锚点:bridge 只把 sourceInfo.path 与本会话实际写入的
+        // cindy-plan.js 确切路径逐字符比对(仅 Windows 大小写漂移放宽),轮内任何
+        // 同名/同后缀的第三方扩展都冒充不了。未挂载时留空 = 全走权限门。
+        [CINDY_PI_PLAN_EXTENSION_PATH_ENV]: planExtensionSupported ? planExtensionPath : '',
         CINDY_LOCAL_HOST_TOOLS_ONLY: opts[LOCAL_AGENT_CLIENT]?.hostToolsOnly ? '1' : '',
       };
       // 不继承宿主进程里碰巧存在的同名变量；Windows 环境键大小写不敏感，必须先清掉
@@ -6168,6 +6185,8 @@ export class PiAgent extends BaseAgent {
         spawnEnv[PI_PERMISSION_HASH_ENV] = permissionSnapshotHash;
         spawnEnv[PI_EXTENSION_BUNDLE_HASH_ENV] = createHash('sha256')
           .update(CINDY_BRIDGE_EXTENSION_SOURCE)
+          .update('\n')
+          .update(planExtensionSupported ? CINDY_PLAN_EXTENSION_SOURCE : '')
           .update('\n')
           .update(CINDY_SUBAGENT_EXTENSION_SOURCE)
           .digest('hex')

@@ -1,7 +1,7 @@
-import { and, eq, sql } from 'drizzle-orm';
+import { and, desc, eq, gt, isNull, lt, or, sql } from 'drizzle-orm';
 
 import { getDbClient } from './client/current.js';
-import { sessions } from './schema.js';
+import { messages, sessions } from './schema.js';
 
 export type CodexPlanLifecycle = 'active' | 'interrupted' | 'sealed';
 
@@ -65,9 +65,52 @@ export function parseCodexPlanUpdate(
   return plan ? { turnId, plan } : null;
 }
 
+/**
+ * TodoWrite(pi/claude)写入的清单 → 与 codex update_plan 同构的计划更新。
+ * turnId 用本次调用的 toolUseId(每次提交完整清单,每次调用即一次权威全量写)。
+ */
+export function parseTodoWritePlanUpdate(
+  data: CodexPlanUpdateData | null | undefined,
+): { turnId: string; plan: CodexPlanEntry[] } | null {
+  if (data?.toolName !== 'TodoWrite') return null;
+  if (typeof data.toolUseId !== 'string' || data.toolUseId.length === 0) return null;
+  if (!data.input || typeof data.input !== 'object' || Array.isArray(data.input)) return null;
+  const todos = (data.input as Record<string, unknown>).todos;
+  if (!Array.isArray(todos)) return null;
+  const plan: CodexPlanEntry[] = [];
+  for (const item of todos) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) return null;
+    const row = item as Record<string, unknown>;
+    const status = normalizePlanStatus(row.status);
+    if (typeof row.content !== 'string' || !status) return null;
+    plan.push({ step: row.content, status });
+  }
+  return plan ? { turnId: data.toolUseId, plan } : null;
+}
+
+export interface SessionPlanUpdateMeta {
+  parentUuid?: unknown;
+}
+
+/**
+ * 规范化会话计划快照的统一写入入口:任意引擎(codex update_plan / pi+claude
+ * TodoWrite)的主线程计划写都落同一份 codexPlanJson,最新写入胜出,引擎切换
+ * 无需读侧门控。子代理行在这里一次性拒绝(子代理流带 parentUuid,主线程
+ * tool_use 不写该字段),归属判定只做这一次,读取侧不做启发式重推——
+ * 子代理清单混入主任务、长会话窗口截断这类读侧地鼠从结构上消失。
+ */
+export function parseSessionPlanUpdate(
+  data: CodexPlanUpdateData | null | undefined,
+  meta?: SessionPlanUpdateMeta | null,
+): { turnId: string; plan: CodexPlanEntry[] } | null {
+  if (typeof meta?.parentUuid === 'string' && meta.parentUuid.length > 0) return null;
+  return parseCodexPlanUpdate(data) ?? parseTodoWritePlanUpdate(data);
+}
+
 export async function writeCodexPlanUpdate(
   sessionId: string,
   update: { turnId: string; plan: CodexPlanEntry[] },
+  lifecycle: CodexPlanLifecycle = 'active',
 ): Promise<void> {
   const db = getDbClient().drizzle;
   if (update.plan.length === 0) {
@@ -79,7 +122,7 @@ export async function writeCodexPlanUpdate(
   }
   await db
     .update(sessions)
-    .set({ codexPlanJson: snapshotJson({ turnId: update.turnId, plan: update.plan, state: 'active' }) })
+    .set({ codexPlanJson: snapshotJson({ turnId: update.turnId, plan: update.plan, state: lifecycle }) })
     .where(eq(sessions.id, sessionId));
 }
 
@@ -151,14 +194,11 @@ export async function readCodexPlanState(
 ): Promise<CodexPlanStateSnapshot | null> {
   const db = getDbClient().drizzle;
   const [row] = await db
-    .select({
-      agentKind: sessions.agentKind,
-      planJson: sessions.codexPlanJson,
-    })
+    .select({ planJson: sessions.codexPlanJson })
     .from(sessions)
     .where(eq(sessions.id, sessionId))
     .limit(1);
-  if (row?.agentKind !== 'codex' || typeof row.planJson !== 'string') {
+  if (typeof row?.planJson !== 'string') {
     return null;
   }
   try {
@@ -174,6 +214,148 @@ export async function readCodexPlanState(
   } catch {
     return null;
   }
+}
+
+/**
+ * 账本重算:删除 / rewind 会挖掉计划 tool_use 行,而快照只是这些行的派生物。
+ * 不重算的话,已删除的未完成计划会在下一轮对账里反复复活,或反过来把历史里
+ * 仍然有效的计划清掉提醒。从 messages 里按时间倒序找最新的存活主线程计划行
+ * (rewind 排除、/clear 边界排除、子代理行经 parseSessionPlanUpdate 拒绝),
+ * 重放 writeCodexPlanUpdate;没有任何存活计划行则清空快照。
+ *
+ * 生命周期随行恢复:快照不只是步骤,还有 active/interrupted/sealed——全部步骤
+ * 已完成但轮次以失败结束(turnCompleted=false,账本里的 role='error' 行)的计划,
+ * 读侧仍要在下轮提醒确认收口;重放若一律写回 active,这份提醒会永久丢失。
+ * 可证信号矩阵:计划行之后存有 role='error' → interrupted;有后续行但无 error
+ * → 轮次推进且未报错,此时全部步骤已完成 = sealed,仍有未完成步骤 = active
+ * (读侧把 sealed 当收口完成的计划跳过,open 步骤误标 sealed 会丢掉后续提醒);
+ * 无任何后续行(轮尾被挖) → interrupted,宁可多提醒也不静默丢收口。
+ */
+export async function rebuildSessionPlanStateFromLedger(sessionId: string): Promise<void> {
+  const db = getDbClient().drizzle;
+  const current = await readCodexPlanState(sessionId);
+  const [session] = await db
+    .select({ clearedAt: sessions.clearedAt })
+    .from(sessions)
+    .where(eq(sessions.id, sessionId))
+    .limit(1);
+  if (!session) return;
+  const clearedAt = typeof session.clearedAt === 'number' ? session.clearedAt : null;
+  // 分页 keyset:子代理行在 parseSessionPlanUpdate 被拒后仍占候选名额,固定
+  // LIMIT 会让超量子代理行把真正的顶层计划挡在窗外(code review P2),因此
+  // 逐页向后找,直到命中顶层计划行或耗尽。
+  let cursor: { createdAt: number; rowid: number } | null = null;
+  type PlanCandidateRow = {
+    content: string;
+    agentMeta: string | null;
+    createdAt: number;
+    rowid: number;
+  };
+  for (;;) {
+    const rows: PlanCandidateRow[] = await db
+      .select({
+        content: messages.content,
+        agentMeta: messages.agentMeta,
+        createdAt: messages.createdAt,
+        rowid: sql<number>`rowid`,
+      })
+      .from(messages)
+      .where(
+        and(
+          eq(messages.sessionId, sessionId),
+          eq(messages.role, 'tool_use'),
+          isNull(messages.rewindAt),
+          ...(clearedAt !== null ? [gt(messages.createdAt, clearedAt)] : []),
+          // 快路径:只捞计划工具行,避免在长会话上展开全部 tool_use。
+          sql`json_valid(${messages.content}) AND json_extract(${messages.content}, '$.toolName') IN ('TodoWrite','update_plan')`,
+          ...(cursor
+            ? [
+                or(
+                  lt(messages.createdAt, cursor.createdAt),
+                  and(eq(messages.createdAt, cursor.createdAt), sql`rowid < ${cursor.rowid}`),
+                ),
+              ]
+            : []),
+        ),
+      )
+      // 同毫秒写入序由 rowid 保持(见 schema idxCreatedAtId 注释)。
+      .orderBy(desc(messages.createdAt), sql`rowid DESC`)
+      .limit(200);
+    if (rows.length === 0) break;
+    for (const row of rows) {
+    let data: CodexPlanUpdateData | undefined;
+    let meta: SessionPlanUpdateMeta | null = null;
+    try {
+      const parsed = JSON.parse(row.content) as unknown;
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        data = parsed as CodexPlanUpdateData;
+      }
+      if (typeof row.agentMeta === 'string' && row.agentMeta.length > 0) {
+        const parsedMeta = JSON.parse(row.agentMeta) as unknown;
+        if (parsedMeta && typeof parsedMeta === 'object' && !Array.isArray(parsedMeta)) {
+          const parentUuid = (parsedMeta as Record<string, unknown>).parentUuid;
+          meta = { parentUuid };
+        }
+      }
+    } catch {
+      data = undefined;
+    }
+    const update = parseSessionPlanUpdate(data, meta);
+    if (!update) continue;
+    // 快照已来自这行且带真实轮终事件写的终态(interrupted/sealed)时,那比任何
+    // 账本推断都权威,保持不动;只在 active(写入后轮终未落/上次重建)时按标记重推。
+    if (current?.turnId === update.turnId && current.state !== 'active') return;
+    await writeCodexPlanUpdate(
+      sessionId,
+      update,
+      await derivePlanLifecycle(db, sessionId, row, clearedAt, planFullyCompleted(update.plan)),
+    );
+    return;
+  }
+    const last: PlanCandidateRow = rows[rows.length - 1]!;
+    cursor = { createdAt: last.createdAt, rowid: last.rowid };
+    if (rows.length < 200) break;
+  }
+  if (current) await writeCodexPlanUpdate(sessionId, { turnId: '', plan: [] });
+}
+
+function planFullyCompleted(plan: CodexPlanEntry[]): boolean {
+  return plan.length > 0 && plan.every((entry) => entry.status === 'completed');
+}
+
+/**
+ * 按上文矩阵从计划行之后的存活行推导生命周期(见 rebuild 函数注释)。
+ * sealed 只属于全部完成的计划:有未完成步骤的计划即使轮次正常推进,也保持
+ * active 让下一轮对账继续提醒,否则读侧会把它当收口完成的计划跳过(code
+ * review P2:open steps + normal tail 误标 sealed)。
+ */
+async function derivePlanLifecycle(
+  db: ReturnType<typeof getDbClient>['drizzle'],
+  sessionId: string,
+  planRow: { createdAt: number; rowid: number },
+  clearedAt: number | null,
+  planCompleted: boolean,
+): Promise<CodexPlanLifecycle> {
+  const afterCondition = and(
+    eq(messages.sessionId, sessionId),
+    isNull(messages.rewindAt),
+    or(
+      gt(messages.createdAt, planRow.createdAt),
+      and(eq(messages.createdAt, planRow.createdAt), sql`rowid > ${planRow.rowid}`),
+    ),
+    ...(clearedAt !== null ? [gt(messages.createdAt, clearedAt)] : []),
+  );
+  const afterRows = await db
+    .select({ role: messages.role })
+    .from(messages)
+    .where(afterCondition)
+    .limit(200);
+  if (afterRows.length === 0) return 'interrupted';
+  return afterRows.some((entry) => entry.role === 'error')
+    ? 'interrupted'
+    : planCompleted
+      ? 'sealed'
+      : 'active';
 }
 
 export async function clearSealedCodexPlanState(

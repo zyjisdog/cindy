@@ -346,6 +346,7 @@ import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 
 import {
+  isCindyTodoWriteEnabled,
   toSessionDispatchOutcome, verifyPiResponsesCompletion, PI_CACHE_RECOVERY_EXPECTATION, AUTO_REVIEW_SOURCE_CONTENT, AUTO_REVIEW_USER_INTENT,
   INHERITED_CAPABILITY_SELECTION, MAIN_OWNED_SEND_CONTEXT, ASYNC_QUESTION_ANSWER, SUPERSEDE_ASYNC_QUESTIONS, TurnDispatchRejectedError,
 } from '@cindy/maker-core';
@@ -1559,7 +1560,11 @@ import {
   rememberSessionLastLiveUsage,
 } from './sessionLastLiveUsage.js';
 import { clearSealedCodexPlanState, readCodexPlanState } from '../localDb/codexPlanState.js';
-import { buildCompletedPlanGuardNote, buildPlanReconcileNote } from './planReconcile.js';
+import {
+  buildCompletedPlanGuardNote,
+  buildPlanReconcileNote,
+  shouldReconcileSessionPlan,
+} from './planReconcile.js';
 import { peekGoalInactiveNote } from '../goal-host/inactiveNote.js';
 import { readReplyQuoteNote, REPLY_QUOTE_SOURCE_CONTENT } from './chatReplyQuoteNote.js';
 import { readBotDmThreadContextNote } from './botDmThreadContext.js';
@@ -24307,20 +24312,32 @@ export function registerMakerIpc(maker: Maker, options: RegisterMakerIpcOptions)
     reconcileCreateOptsWithDb: reconcileCreateOptsAgainstDb,
     peekPendingHandoff: (sessionId, retryClientId) => agentHandoffPending.peek(sessionId, retryClientId),
     consumePendingHandoff: (sessionId) => agentHandoffPending.consume(sessionId),
-    peekPlanReconcileNote: async (sessionId) => {
-      const snapshot = await enqueueDurableWrite(`plan-reconcile-read:${sessionId}`, () =>
-        readCodexPlanState(sessionId),
-      );
-      if (!snapshot) return null;
-      if (snapshot.state === 'sealed') {
-        return { note: buildCompletedPlanGuardNote(), sealedTurnId: snapshot.turnId };
-      }
-      const openSteps = snapshot.plan
-        .filter((item) => item.status !== 'completed')
-        .map((item) => item.step);
-      if (openSteps.length === 0 && snapshot.state !== 'interrupted') return null;
-      return { note: buildPlanReconcileNote({ openSteps, totalSteps: snapshot.plan.length }) };
-    },
+    peekPlanReconcileNote: (sessionId) =>
+      enqueueDurableWrite(`plan-reconcile-read:${sessionId}`, async () => {
+        // 规范化会话计划快照:任意引擎(codex update_plan / pi+claude TodoWrite)
+        // 的主线程计划写入都落同一份 codexPlanJson,写入端在
+        // parseSessionPlanUpdate 处一次性拒绝子代理行;最新写入胜出,引擎切换
+        // 无需读侧门控。读侧只认快照,没有消息窗口扫描(窗口/归属/rewind 类
+        // 边界在写入端已定,不逐消费方重推)。对账按引擎能力消费
+        // (shouldReconcileSessionPlan):关掉 TodoWrite 的 pi 会话清单无法更新,
+        // 继续对账只会永远重复同一份不可收拾的快照。
+        const [row] = await getDbClient()
+          .drizzle.select({ agentKind: sessions.agentKind })
+          .from(sessions)
+          .where(eq(sessions.id, sessionId))
+          .limit(1);
+        if (!shouldReconcileSessionPlan(row?.agentKind, isCindyTodoWriteEnabled())) return null;
+        const snapshot = await readCodexPlanState(sessionId);
+        if (!snapshot) return null;
+        if (snapshot.state === 'sealed') {
+          return { note: buildCompletedPlanGuardNote(), sealedTurnId: snapshot.turnId };
+        }
+        const openSteps = snapshot.plan
+          .filter((item) => item.status !== 'completed')
+          .map((item) => item.step);
+        if (openSteps.length === 0 && snapshot.state !== 'interrupted') return null;
+        return { note: buildPlanReconcileNote({ openSteps, totalSteps: snapshot.plan.length }) };
+      }),
     consumeSealedPlanReconcileNote: (sessionId, turnId) =>
       enqueueDurableWrite(`plan-seal-consume:${sessionId}:${turnId}`, () =>
         clearSealedCodexPlanState(sessionId, turnId),

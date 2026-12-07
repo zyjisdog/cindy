@@ -1,0 +1,252 @@
+import Database from 'better-sqlite3';
+import { drizzle } from 'drizzle-orm/better-sqlite3';
+import { getTableColumns, getTableName } from 'drizzle-orm';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { messages, sessions } from '../schema';
+import type { DbClient } from '../client/DbClient';
+
+const mockState = vi.hoisted(() => ({
+  dbClient: null as DbClient | null,
+}));
+
+vi.mock('../client/current', () => ({
+  getDbClient: () => {
+    if (!mockState.dbClient) throw new Error('DB not initialized');
+    return mockState.dbClient;
+  },
+}));
+
+vi.mock('../client/current.js', () => ({
+  getDbClient: () => {
+    if (!mockState.dbClient) throw new Error('DB not initialized');
+    return mockState.dbClient;
+  },
+}));
+
+import { rebuildSessionPlanStateFromLedger } from '../codexPlanState';
+
+// 测试价值:canonical 计划快照(sessions.codex_plan_json)是 messages 里计划 tool_use
+// 行的派生物,删除/rewind 挖掉这些行后必须随账本重算,否则已删的未完成计划会在下一轮
+// 对账里复活、或历史里仍有效的计划失去提醒(Greptile P1)。覆盖:回退到更早计划、全部
+// 挖掉后清空、/clear 边界、子代理行跳过、codex update_plan 同构写入。内存 SQLite,
+// 零真实库访问。
+describe('rebuildSessionPlanStateFromLedger', () => {
+  let sqlite: Database.Database;
+  let drizzleDb: DbClient['drizzle'];
+
+  beforeEach(() => {
+    sqlite = new Database(':memory:');
+    for (const table of [sessions, messages]) {
+      sqlite.exec(
+        `CREATE TABLE "${getTableName(table)}" (${Object.values(getTableColumns(table))
+          .map((column) => `"${column.name}" ${column.getSQLType()}`)
+          .join(',')})`,
+      );
+    }
+    drizzleDb = drizzle(sqlite) as unknown as DbClient['drizzle'];
+    mockState.dbClient = { drizzle: drizzleDb } as unknown as DbClient;
+  });
+
+  afterEach(() => {
+    mockState.dbClient = null;
+    sqlite.close();
+  });
+
+  function insertSession(id: string, clearedAt: number | null = null) {
+    sqlite
+      .prepare(
+        `INSERT INTO sessions (id, title, workspace_kind, permission_mode, plan_mode_enabled, status, source, cleared_at, created_at, updated_at)
+         VALUES (?, 't', 'project', 'auto', 0, 'active', 'desktop', ?, 1, 1)`,
+      )
+      .run(id, clearedAt);
+  }
+
+  let seq = 0;
+  function insertPlanRow(input: {
+    sessionId: string;
+    toolUseId: string;
+    toolName: 'TodoWrite' | 'update_plan';
+    steps: Array<{ step: string; status: string }>;
+    createdAt: number;
+    subagent?: boolean;
+    rewindAt?: number | null;
+  }) {
+    seq += 1;
+    const payload = input.toolName === 'TodoWrite'
+      ? { toolName: 'TodoWrite', toolUseId: input.toolUseId, input: { todos: input.steps.map((s) => ({ content: s.step, status: s.status })) } }
+      : { toolName: 'update_plan', toolUseId: input.toolUseId, input: { plan: input.steps } };
+    sqlite
+      .prepare(
+        `INSERT INTO messages (id, client_id, session_id, role, content, tool_use_id, agent_meta, created_at, rewind_at)
+         VALUES (?, ?, ?, 'tool_use', ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        `m-${seq}`,
+        `c-${seq}`,
+        input.sessionId,
+        JSON.stringify(payload),
+        input.toolUseId,
+        input.subagent ? JSON.stringify({ parentUuid: 'parent-assistant-uuid' }) : null,
+        input.createdAt,
+        input.rewindAt ?? null,
+      );
+  }
+
+  type Snapshot = { turnId: string; plan: Array<{ step: string; status: string }>; state: string };
+
+  function snapshotOf(sessionId: string): Snapshot | null {
+    const raw = sqlite
+      .prepare('SELECT codex_plan_json AS v FROM sessions WHERE id = ?')
+      .get(sessionId) as { v: string | null } | undefined;
+    return raw?.v ? (JSON.parse(raw.v) as Snapshot) : null;
+  }
+
+  function insertPlainRow(input: { sessionId: string; role: 'assistant' | 'error'; createdAt: number }) {
+    seq += 1;
+    sqlite
+      .prepare(
+        `INSERT INTO messages (id, client_id, session_id, role, content, created_at)
+         VALUES (?, ?, ?, ?, '{}', ?)`,
+      )
+      .run(`m-${seq}`, `c-${seq}`, input.sessionId, input.role, input.createdAt);
+  }
+
+  function rewindByToolUseId(toolUseId: string, at: number) {
+    sqlite.prepare('UPDATE messages SET rewind_at = ? WHERE tool_use_id = ?').run(at, toolUseId);
+  }
+
+  it('最新计划行被 rewind 后回退到历史里仍有效的计划', async () => {
+    insertSession('s1');
+    insertPlanRow({ sessionId: 's1', toolUseId: 'todo-1', toolName: 'TodoWrite', steps: [{ step: '第一版', status: 'in_progress' }], createdAt: 100 });
+    insertPlanRow({ sessionId: 's1', toolUseId: 'todo-2', toolName: 'TodoWrite', steps: [{ step: '第二版', status: 'pending' }], createdAt: 200 });
+    await rebuildSessionPlanStateFromLedger('s1');
+    expect(snapshotOf('s1')?.turnId).toBe('todo-2');
+    rewindByToolUseId('todo-2', 300);
+    await rebuildSessionPlanStateFromLedger('s1');
+    expect(snapshotOf('s1')?.turnId).toBe('todo-1');
+    expect(snapshotOf('s1')?.plan).toEqual([{ step: '第一版', status: 'in_progress' }]);
+  });
+
+  it('全部计划行被挖掉后清空快照', async () => {
+    insertSession('s2');
+    insertPlanRow({ sessionId: 's2', toolUseId: 'todo-1', toolName: 'TodoWrite', steps: [{ step: '唯一计划', status: 'in_progress' }], createdAt: 100 });
+    await rebuildSessionPlanStateFromLedger('s2');
+    expect(snapshotOf('s2')?.turnId).toBe('todo-1');
+    rewindByToolUseId('todo-1', 200);
+    await rebuildSessionPlanStateFromLedger('s2');
+    expect(snapshotOf('s2')).toBeNull();
+  });
+
+  it('/clear 边界之前的计划行不再进快照', async () => {
+    insertSession('s3', 150);
+    insertPlanRow({ sessionId: 's3', toolUseId: 'todo-1', toolName: 'TodoWrite', steps: [{ step: '清空前', status: 'in_progress' }], createdAt: 100 });
+    await rebuildSessionPlanStateFromLedger('s3');
+    expect(snapshotOf('s3')).toBeNull();
+  });
+
+  it('子代理行被跳过,主线程计划照常回退', async () => {
+    insertSession('s4');
+    insertPlanRow({ sessionId: 's4', toolUseId: 'todo-main', toolName: 'TodoWrite', steps: [{ step: '主线程', status: 'in_progress' }], createdAt: 100 });
+    insertPlanRow({ sessionId: 's4', toolUseId: 'todo-sub', toolName: 'TodoWrite', steps: [{ step: '子代理', status: 'in_progress' }], createdAt: 200, subagent: true });
+    await rebuildSessionPlanStateFromLedger('s4');
+    expect(snapshotOf('s4')?.turnId).toBe('todo-main');
+    expect(snapshotOf('s4')?.plan).toEqual([{ step: '主线程', status: 'in_progress' }]);
+  });
+
+  it('计划行后仅有 error 行:全部完成也恢复 interrupted(Greptile P1:失败轮的收口提醒不丢)', async () => {
+    const sessionId = 's-error-tail';
+    insertSession(sessionId);
+    insertPlanRow({
+      sessionId,
+      toolUseId: 'todo-done',
+      toolName: 'TodoWrite',
+      steps: [
+        { step: '打包', status: 'completed' },
+        { step: '验证', status: 'completed' },
+      ],
+      createdAt: 1_000,
+    });
+    insertPlainRow({ sessionId, role: 'error', createdAt: 1_100 });
+    await rebuildSessionPlanStateFromLedger(sessionId);
+    const snapshot = snapshotOf(sessionId);
+    expect(snapshot?.state).toBe('interrupted');
+    expect(snapshot?.plan.every((entry) => entry.status === 'completed')).toBe(true);
+  });
+
+  it('计划行后有普通后续行且无 error:恢复 sealed', async () => {
+    const sessionId = 's-sealed-tail';
+    insertSession(sessionId);
+    insertPlanRow({
+      sessionId,
+      toolUseId: 'todo-2',
+      toolName: 'TodoWrite',
+      steps: [{ step: '编译', status: 'completed' }],
+      createdAt: 1_000,
+    });
+    insertPlainRow({ sessionId, role: 'assistant', createdAt: 1_100 });
+    await rebuildSessionPlanStateFromLedger(sessionId);
+    expect(snapshotOf(sessionId)?.state).toBe('sealed');
+  });
+
+  it('计划行后有普通后续行但仍有未完成步骤:保持 active,下一轮对账继续提醒', async () => {
+    const sessionId = 's-open-tail';
+    insertSession(sessionId);
+    insertPlanRow({
+      sessionId,
+      toolUseId: 'todo-open',
+      toolName: 'TodoWrite',
+      steps: [{ step: '收尾', status: 'pending' }],
+      createdAt: 1_000,
+    });
+    insertPlainRow({ sessionId, role: 'assistant', createdAt: 1_100 });
+    await rebuildSessionPlanStateFromLedger(sessionId);
+    expect(snapshotOf(sessionId)?.state).toBe('active');
+  });
+
+  it('计划行是最后存活行(轮尾被挖):按 interrupted 兜底,宁可多提醒', async () => {
+    const sessionId = 's-no-tail';
+    insertSession(sessionId);
+    insertPlanRow({
+      sessionId,
+      toolUseId: 'todo-3',
+      toolName: 'TodoWrite',
+      steps: [{ step: '收尾', status: 'pending' }],
+      createdAt: 1_000,
+    });
+    await rebuildSessionPlanStateFromLedger(sessionId);
+    expect(snapshotOf(sessionId)?.state).toBe('interrupted');
+  });
+
+  it('codex update_plan 行与 TodoWrite 同构写入,turnId 取 plan: 前缀后的部分', async () => {
+    insertSession('s5');
+    insertPlanRow({ sessionId: 's5', toolUseId: 'plan:turn-9', toolName: 'update_plan', steps: [{ step: 'Codex 步骤', status: 'pending' }], createdAt: 100 });
+    await rebuildSessionPlanStateFromLedger('s5');
+    expect(snapshotOf('s5')?.turnId).toBe('turn-9');
+    expect(snapshotOf('s5')?.plan).toEqual([{ step: 'Codex 步骤', status: 'pending' }]);
+  });
+
+  it('大量子代理行不会把顶层计划挡在分页窗口外(Acy6N)', async () => {
+    const sessionId = 's-paging';
+    insertSession(sessionId);
+    insertPlanRow({
+      sessionId,
+      toolUseId: 'todo-top',
+      toolName: 'TodoWrite',
+      steps: [{ step: '顶层计划', status: 'pending' }],
+      createdAt: 1_000,
+    });
+    for (let index = 0; index < 210; index += 1) {
+      insertPlanRow({
+        sessionId,
+        toolUseId: `todo-child-${index}`,
+        toolName: 'TodoWrite',
+        steps: [{ step: `子代理 ${index}`, status: 'in_progress' }],
+        createdAt: 2_000 + index,
+        subagent: true,
+      });
+    }
+    await rebuildSessionPlanStateFromLedger(sessionId);
+    expect(snapshotOf(sessionId)?.turnId).toBe('todo-top');
+    expect(snapshotOf(sessionId)?.plan).toEqual([{ step: '顶层计划', status: 'pending' }]);
+  });
+});
