@@ -120,6 +120,7 @@ export const DESKTOP_MODULE_SETTERS: Readonly<Record<string, DesktopModuleSetter
   'apps/desktop/src/main/maker-host/active-catalog.ts#setXdGatewayModels': { status: 'bound', where: 'apps/host/src/main.ts' },
   'apps/desktop/src/main/maker-host/attachmentPreservation.ts#bindHostedAttachmentPreservation': { status: 'internal', reason: 'Called by remote-agent/host/runHost.ts when hosting a same-account remote plugin-engine run on the Host' },
   'apps/desktop/src/main/maker-host/claude-auto-permission-fallback.ts#setClaudeAutoClassifierUnavailableListener': { status: 'bound', where: 'apps/host/src/agent/runtime.ts' },
+  'apps/desktop/src/main/maker-host/claude-hooks/orca-turn-gate-hook.ts#setOrcaTurnGateEvaluator': { status: 'internal', reason: 'Called by shared code itself: createOrcaTeamService (Orca 乙 3) hands the gate evaluator to the Stop hook forwarder every time a team service is built, on the Host as on the desktop.' },
   'apps/desktop/src/main/maker-host/claude-native-cli-status.ts#setClaudeCliLoginStatusListenerErrorHandler': { status: 'internal', reason: 'Called by maker-host/claude-native-cli.ts, which the Host provider config uses' },
   'apps/desktop/src/main/maker-host/claude-rate-limit-headers-observer.ts#setClaudeRateLimitHeadersListener': { status: 'internal', reason: 'No production caller (only its own module and tests)' },
   'apps/desktop/src/main/maker-host/claude-session-background-activity.ts#setClaudeBackgroundActivityBroadcaster': { status: 'bound', where: 'apps/host/src/main.ts' },
