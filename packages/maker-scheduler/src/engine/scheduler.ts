@@ -30,7 +30,6 @@ import {
   normalizeScheduleResidentConfig,
   resolveResidentConfig,
   residentConfigEquals,
-  normalizeScheduleGroupDelivery,
   SCRIPT_CAPABILITIES,
   SCHEDULER_SUSPEND_GAP_MS,
 } from '../types.js';

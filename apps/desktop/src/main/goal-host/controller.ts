@@ -513,6 +513,14 @@ export class GoalController {
    * 动 schema。有产出的一轮(或手动 resume)即清零。
    */
   private readonly consecutiveOverloadTurns = new Map<string, number>();
+  /**
+   * 模型吐 waiting 裁决、正在等会话外事件的会话(内存态,不落库)。
+   *
+   * waiting = active 的子态:不排立即续跑,由 intervention(worker 回报 / 用户消息)、
+   * 手动 resume、打开会话(resume-on-open)或安全网重检轮唤醒。重启后丢失 → 目标
+   * 按普通 active-dormant 处理,打开会话即补检一轮,语义自洽。
+   */
+  private readonly waitingSessions = new Map<string, { sinceMs: number }>();
   /** 断网等待态（首错时刻、当前退避阶梯、已确认在线后仍失败的次数），按 sessionId。 */
   private readonly networkOutageState = new Map<
     string,
@@ -538,6 +546,7 @@ export class GoalController {
   constructor(private readonly deps: GoalControllerDeps) {
     this.now = deps.now ?? (() => Date.now());
     this.debounceMs = deps.continuationDebounceMs ?? DEFAULT_DEBOUNCE_MS;
+    this.waitingRecheckMs = deps.waitingRecheckMs ?? DEFAULT_WAITING_RECHECK_MS;
     this.unsubscribeIntervention = deps.onIntervention?.((sessionId) => {
       // 新消息（包括同轮插话）撤销旧轮豁免；按真实来源结算后继续目标。
       const turn = this.turns.get(sessionId);

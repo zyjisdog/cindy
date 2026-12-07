@@ -2760,7 +2760,8 @@ async function listPiPackagesNow(): Promise<PiPackageListResult> {
     if (
       inspectionCache
       && inspectionCache.identity === identityAtStart
-      && inspectionCache.expiresAt > Date.now()
+      && inspectionCache.reuseMs > 0
+      && Date.now() - inspectionCache.computedAt < inspectionCache.reuseMs
     ) {
       return {
         available: true,
