@@ -82,7 +82,8 @@ import {
   prependHandoffToUserMessage,
   prependNoteToWireUserMessage,
 } from '../maker-ipc/agentHandoff.js';
-import { summarizeOpenPlan, buildPlanReconcileNote } from '../maker-ipc/planReconcile.js';
+import { resolveSessionPlanReconcileDecision } from '../maker-ipc/planReconcile.js';
+import { clearSealedCodexPlanState } from '../localDb/codexPlanState.js';
 import { peekGoalInactiveNote } from '../goal-host/inactiveNote.js';
 import { toDesktopSessionDispatchOutcome } from '../maker-host/send-outcome.js';
 import {
@@ -2228,11 +2229,21 @@ export function createMakerHookSessionRunner(
             : { type: 'user', content: sendContent };
           const planReconcileNote = req.source?.im ? await (async () => {
             try {
-              const rows = await readImRuntimePorts().enqueueDurableWrite(session.id, `plan-reconcile-read:${session.id}`, () =>
-                listMessagesForAgentHandoff(session.id, 1000),
+              const decision = await readImRuntimePorts().enqueueDurableWrite(session.id, `plan-reconcile-read:${session.id}`, () =>
+                // 三条发送路径共用的唯一入口(门控→快照→扫描兜底),与 main/IM 同语义。
+                resolveSessionPlanReconcileDecision(session.id),
               );
-              const summary = summarizeOpenPlan(rows);
-              return summary ? buildPlanReconcileNote(summary) : null;
+              // 与 register.ts 同口径:sealed 章一次性消费——注释注入即消费,
+              // 完成说明不逐轮重发(review P2)。
+              const sealedTurnId = decision?.sealedTurnId;
+              if (sealedTurnId) {
+                void readImRuntimePorts()
+                  .enqueueDurableWrite(session.id, `plan-seal-consume:${session.id}:${sealedTurnId}`, () =>
+                    clearSealedCodexPlanState(session.id, sealedTurnId),
+                  )
+                  .catch(() => undefined);
+              }
+              return decision?.note ?? null;
             } catch {
               return null;
             }
