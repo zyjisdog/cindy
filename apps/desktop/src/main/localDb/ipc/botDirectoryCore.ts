@@ -8,6 +8,7 @@ import { botInvitationProgress } from '../../../shared/botInvitation.js';
 import { type BotModelRoute, normalizeBotModelChain } from '../../../shared/botModelChain.js';
 import { isManagedBotAvatarUrl } from '../../../shared/botAvatarValue.js';
 import { readBotProjectMode } from '../../../shared/botProjectMode.js';
+import { normalizeContextWindowBudget } from '../../../shared/sessionContextWindowBudget.js';
 import { normalizeBotToolCapabilities } from '../../../shared/botCapabilitySelection.js';
 import { inferBotTemplatePresetId } from '../../../shared/botTemplatePreset.js';
 import { botProfileDir } from '../../maker-ipc/botProfileFolder.js';
@@ -28,6 +29,10 @@ export interface BotDirectoryOwner {
 interface BotProfileProjectionPorts {
   isTurnRunning(id: string): boolean;
   readModelChain(config: Record<string, unknown>): Promise<BotModelRoute[]>;
+  // 伙伴级默认预算只进 Desktop 自己的列表面（设置页回读用）。Host 的 local-db:bots:list
+  // 契约指纹已锁定（hostIpcRegistry 的 LOCKED_FINGERPRINTS），加字段会改签名，
+  // 所以 Host 侧保持缺省不投影这个字段。
+  includeContextWindowBudget?: boolean;
 }
 
 /** How many candidate rows the preview query inspects (see below). */
@@ -211,7 +216,37 @@ async function countCanonicalUnread(
   }
 }
 
-export async function readBotProfileProjection(
+/** 不带预算字段的投影形状（Host 锁定契约），预算字段只进 Desktop 的 opt-in 面。 */
+type BotProfileProjectionPayload = Awaited<ReturnType<typeof readBotProfileProjectionImpl>>;
+type BotProfileProjectionWithoutBudget = Omit<BotProfileProjectionPayload, 'capabilities' | 'contextWindowBudget'> & {
+  capabilities: Omit<BotProfileProjectionPayload['capabilities'], 'contextWindowBudget'>;
+};
+
+export function readBotProfileProjection(
+  owner: BotDirectoryOwner,
+  profile: typeof botProfiles.$inferSelect,
+  canonicalSessionId: string | null,
+  lastReadAt: number | null,
+  ports: BotProfileProjectionPorts & { includeContextWindowBudget?: false },
+): Promise<BotProfileProjectionWithoutBudget>;
+export function readBotProfileProjection(
+  owner: BotDirectoryOwner,
+  profile: typeof botProfiles.$inferSelect,
+  canonicalSessionId: string | null,
+  lastReadAt: number | null,
+  ports: BotProfileProjectionPorts & { includeContextWindowBudget: true },
+): Promise<BotProfileProjectionWithoutBudget & { contextWindowBudget: number | null }>;
+export function readBotProfileProjection(
+  owner: BotDirectoryOwner,
+  profile: typeof botProfiles.$inferSelect,
+  canonicalSessionId: string | null,
+  lastReadAt: number | null,
+  ports: BotProfileProjectionPorts,
+) {
+  return readBotProfileProjectionImpl(owner, profile, canonicalSessionId, lastReadAt, ports);
+}
+
+async function readBotProfileProjectionImpl(
   owner: BotDirectoryOwner,
   profile: typeof botProfiles.$inferSelect,
   canonicalSessionId: string | null,
@@ -381,6 +416,12 @@ export async function readBotProfileProjection(
       ...(config.inputHandoff === false ? { inputHandoff: false } : {}),
       ...(config.allowSchedulerFollow === true ? { allowSchedulerFollow: true } : {}),
       ...(readBotProjectMode(config) ? { projectMode: true } : {}),
+      // 伙伴级默认预算：设置页从这里回读，缺了会把已保存的值显示成「跟随模型默认」，
+      // 下一次保存再按「未设置」写回、把仍在生效的上限清掉。只在显式要求的面上投影
+      // （见 includeContextWindowBudget；Host 锁定契约不含此字段）。
+      ...(ports.includeContextWindowBudget === true
+        ? { contextWindowBudget: normalizeContextWindowBudget(config.contextWindowBudget) }
+        : {}),
     },
     sessions: links.flatMap((link) => {
       const row = byId.get(link.sessionId);
