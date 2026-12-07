@@ -10329,6 +10329,21 @@ describe('resident lifecycle (持续运行)', () => {
     expect(calls).toBe(1);
   });
 
+  it('resident ensure failure does not release the executor and cancel its recovery', async () => {
+    const clock = new FakeClock();
+    let releaseCalls = 0;
+    const h = makeHarness({
+      clock,
+      ensureResidentExecutor: async () => { throw new Error('executor not ready'); },
+      releaseResidentExecutor: async () => { releaseCalls += 1; },
+    });
+    await h.scheduler.start();
+    await h.scheduler.create(residentInput);
+    await yieldUntil(() => releaseCalls > 0, 20);
+    // 钩子失败时监督器自己会退避或熔断；引擎再 release 会把恢复状态清成 stopped。
+    expect(releaseCalls).toBe(0);
+  });
+
   it('resident 钩子以 runner 为接收者调用（保留 this）', async () => {
     const clock = new FakeClock();
     class ReceiverRunner {
@@ -11100,11 +11115,14 @@ describe('resident lifecycle (持续运行)', () => {
     }
   });
 
-  it('持续运行 review r3 N-2：结局已定为中止时不调钩子（监听先挂 + 入口短路）', async () => {
-    // 类定义：钩子不得在结局已定为中止后被调起。时序——runNow 卡在
-    // validate 门内时 pause 先同步中止在飞信号再等结算；放行后 ensure
-    // 入口看到已中止的信号，必须入口短路，钩子一个都不调。
+  it('持续运行 review r3 N-2：暂停先落库后中止，入口短路或迟到拉起二选一，绝不留活执行体', async () => {
+    // 类定义：结局已定为中止后不得再**持有**执行体。上游把 pause 改成「决定
+    // 先落库、再中止在飞」，中止窗口后于写库 —— 于是本轮放行后 runNow 可能
+    // 已经穿过入口调起 ensure（旧序下必然短路）。两种时序都合法，唯一的不变量
+    // 是：暂停结算后每个 ensure 起的执行体都已放开，且不留栅栏。
     let calls = 0;
+    let released = 0;
+    const ensureSignals: AbortSignal[] = [];
     let holdValidate = false;
     let validateEntered!: () => void;
     const validateEnteredPromise = new Promise<void>((resolve) => { validateEntered = resolve; });
@@ -11117,15 +11135,23 @@ describe('resident lifecycle (持续运行)', () => {
           await validateGate;
         }
       },
-      ensureResidentExecutor: async () => { calls += 1; return; },
-      releaseResidentExecutor: async () => {},
+      ensureResidentExecutor: async ({ signal }) => {
+        calls += 1;
+        if (signal) ensureSignals.push(signal);
+      },
+      releaseResidentExecutor: async () => {
+        released += 1;
+      },
       runnerImpl: async () => ({ sessionId: 'sess-r' }),
     });
     await h.scheduler.start();
     // 带 targetSessionId：validate 检查在 ensure 之前（runNowInner 顺序），
     // 才能把中止窗口稳定地卡在钩子调用前。
     const s = await h.scheduler.create({ ...residentInput, targetSessionId: 'session-normal' });
-    const callsAfterCreate = calls; // create 的后台拉起已计入
+    // create 的静默拉起是 fire-and-forget：先等它结算，否则它可能落在
+    // 本轮计数里，把「迟到拉起」和「建任务时的拉起」混在一起。
+    await yieldUntil(() => calls >= 1);
+    const callsAfterCreate = calls;
     holdValidate = true;
     const runPromise = h.scheduler.runNow(s.id);
     await validateEnteredPromise;
@@ -11142,7 +11168,23 @@ describe('resident lifecycle (持续运行)', () => {
     releaseValidate();
     await expect(pausePromise).resolves.toBeTruthy();
     await expect(runPromise).resolves.toBeTruthy();
-    expect(calls).toBe(callsAfterCreate);
+    // 旧序（中止先于落库）→ calls 不变；新序（落库先于中止）→ 迟到拉起已被中止。
+    if (calls > callsAfterCreate) {
+      expect(ensureSignals[ensureSignals.length - 1]?.aborted).toBe(true);
+    }
+    // 不论哪种时序：暂停结算后不得留下任何被持有的执行体。钩子可能被调多次
+    // （建任务拉起 + 迟到拉起），持有按任务 id 只记一份，所以断言看持有表与
+    // 放掉次数，不看「一次拉起一次放开」的机械配对。
+    await yieldUntil(() => released >= 1);
+    expect(released).toBeGreaterThanOrEqual(1);
+    const holders = (h.scheduler as unknown as {
+      residentExecutorHolders: Map<string, unknown>;
+    }).residentExecutorHolders;
+    expect(holders.has(s.id)).toBe(false);
+    const fences = (h.scheduler as unknown as {
+      residentTeardownFences: Map<string, number>;
+    }).residentTeardownFences;
+    expect(fences.size).toBe(0);
   });
 
   it('持续运行 review r3 P1-C：过期收口先中止并等待在飞事件，再放掉执行体', async () => {
@@ -12850,6 +12892,7 @@ describe('resident lifecycle (持续运行)', () => {
     });
     const h = makeHarness({
       clock,
+
       ensureResidentExecutor: async () => {
         ensureCalls += 1;
       },
@@ -12872,6 +12915,7 @@ describe('resident lifecycle (持续运行)', () => {
     const s2 = await h.scheduler.create({ ...residentInput, name: 'r11-s2' });
     void h.scheduler.runNow(s2.id);
     await yieldUntil(() => runnerStarted); // s2 的 run 在飞
+
     const realUpdate = h.storage.update.bind(h.storage);
     const updateSpy = vi.spyOn(h.storage, 'update').mockImplementation(async (id, patch) => {
       if ((patch as { status?: string } | undefined)?.status === 'paused') {

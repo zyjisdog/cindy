@@ -1,7 +1,9 @@
 import { findTrustedXdGhostForScript, getGhostCardService, getGhostPipeDispatcher } from '../cindy-brain/index.js';
 import { tryGetOrcaCollabService } from '../maker-ipc/register.js';
 import { getSessionRowSnapshotStrict, restoreArchivedSessionForSend } from '../localDb/ipc/sessions';
+import type { Schedule } from '@cindy/maker-scheduler';
 import { type ResidentStateStoreShape } from './resident-state-store';
+import type { ResidentLeaseStore } from './resident-lease-store';
 import { SchedulerScriptCapabilityBroker as SharedBroker } from './script-capability-broker';
 import { readSubscriptionUsage } from '../subscription-accounts/runtime.js';
 import { captureProviderManagementScope } from '../provider-group/managementScope.js';
@@ -18,9 +20,11 @@ export class SchedulerScriptCapabilityBroker extends SharedBroker {
       residentStateStore?: ResidentStateStoreShape;
       /** 惰性工厂：首次状态调用才构造（装配点不必在测试环境触达 app.getPath）。 */
       residentStateStoreFactory?: () => ResidentStateStoreShape;
+      residentLeaseStore?: ResidentLeaseStore;
+      notifyUser?: (input: { schedule: Schedule; title: string; body: string }) => void;
     } = {},
   ) {
-    const { residentStateStore, residentStateStoreFactory, ...rest } = deps;
+    const { residentStateStore, residentStateStoreFactory, residentLeaseStore, notifyUser, ...rest } = deps;
     let lazyStore: ResidentStateStoreShape | undefined;
     const resolveStore = (): ResidentStateStoreShape | undefined => {
       if (residentStateStore !== undefined) return residentStateStore;
@@ -47,6 +51,9 @@ export class SchedulerScriptCapabilityBroker extends SharedBroker {
             preSend: () => { guard(); options?.preSend?.(); } }), device, request),
       },
       residentStateStore: resolveStore,
+      // 代次门卫读的就是这份租约存储：漏传会让 STALE_GENERATION 静默失效。
+      residentLeaseStore,
+      notifyUser,
     });
   }
 }

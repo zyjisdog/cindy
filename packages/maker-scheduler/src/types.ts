@@ -11,7 +11,7 @@ export type ScheduleAgentKind = AgentKind | 'acp';
 export type ScheduleStatus = 'active' | 'paused' | 'expired';
 export type ScheduleWorkspaceKind = 'project' | 'dialogue';
 export type ScheduleExecutionMode = 'agent' | 'script';
-export type ScriptCapability = 'github.read' | 'jira.read' | 'jira.comment' | 'sessions.dispatch' | 'feishu.read' | 'settings.read' | 'usage.read' | 'state.get' | 'state.set';
+export type ScriptCapability = 'github.read' | 'jira.read' | 'jira.comment' | 'sessions.dispatch' | 'feishu.read' | 'settings.read' | 'usage.read' | 'state.get' | 'state.set' | 'notify';
 
 /**
  * Host-owned session context key for the scheduler run currently dispatched
@@ -133,6 +133,7 @@ export const SCRIPT_CAPABILITIES: readonly ScriptCapability[] = [
   'usage.read',
   'state.get',
   'state.set',
+  'notify',
 ];
 
 /**
@@ -153,6 +154,12 @@ export interface ScriptExecutionConfig {
  *   （spec「准入条件」；AI 任务的执行体保活等对话型保温立项后再放开）。
  */
 export type ScheduleLifecycle = 'oneshot' | 'resident';
+
+/**
+ * 系统挂起缺口阈值（ms）：tick 间隔超过它视为刚从睡眠恢复，先对齐活性再判超时。
+ * 引擎与执行体监督器共用这一个来源，避免两边口径漂移。
+ */
+export const SCHEDULER_SUSPEND_GAP_MS = 30_000;
 
 /** 持续运行阈值配置；全部可省，生效值按 {@link RESIDENT_CONFIG_DEFAULTS} 补齐。 */
 export interface ScheduleResidentConfig {

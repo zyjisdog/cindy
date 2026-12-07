@@ -37,6 +37,7 @@ import {
 import { skippedInvalidatedProjectFire } from './fireAdmissionCore';
 import type { SchedulerDrizzleDb } from './storage.desktop';
 import type { isManagedScheduledTarget, restoreScheduledTarget } from './restore-target.desktop';
+import type { ResidentSupervisor } from './resident-supervisor';
 
 const OUTPUT_CAP = 64 * 1024;
 // 子进程已退出、还在等在途 broker 调用落地时的宿主截止时间。这段等待只为给
@@ -100,7 +101,7 @@ export interface ScriptCapabilityBroker {
   call(
     request: ScriptCapabilityCall,
     granted: ReadonlySet<ScriptCapability>,
-    context: { schedule: Schedule; runId?: string },
+    context: { schedule: Schedule; runId?: string; generation?: number },
   ): Promise<unknown>;
   /**
    * 本轮 fire 终结(成功/失败/放弃等待在途调用)的统一收口:让残留的脚本
@@ -123,6 +124,8 @@ export interface ScriptScheduleRunnerDeps {
   resolvePluginSkillProjection?: () => PluginSkillProjectionRemapTarget | undefined;
   /** Node Host injects a per-fire environment without its service credentials. */
   hookEnv?: () => NodeJS.ProcessEnv;
+  /** Resident lifecycle: event delivery and executor supervision. */
+  residentSupervisor?: Pick<ResidentSupervisor, 'deliver'>;
 }
 
 function safeError(error: unknown): { code: string; message: string } {
@@ -335,8 +338,16 @@ export class ScriptScheduleRunner {
     if ((ctx.confirmDispatch && !await ctx.confirmDispatch()) || ctx.canDispatch?.() === false) {
       return skippedInvalidatedProjectFire(schedule, ctx, '') ?? { sessionId: '', deferred: true };
     }
+    // A bound task that started moving must not be handed to the resident executor
+    // either: the events belong to wherever the task lands, not to this computer.
     const movedBeforeSpawn = taskMoveOutcome(schedule);
     if (movedBeforeSpawn) return movedBeforeSpawn;
+    // 持续运行：不再为每次触发起进程，事件交给常驻执行体（spec「触发是投递」）。
+    if (schedule.lifecycle === 'resident') {
+      const supervisor = this.deps.residentSupervisor;
+      if (!supervisor) throw new Error('resident executor supervisor is not wired');
+      return supervisor.deliver(schedule, ctx);
+    }
     const granted = new Set(config.capabilities);
     const startedAt = Date.now();
     let child: ChildProcess;
