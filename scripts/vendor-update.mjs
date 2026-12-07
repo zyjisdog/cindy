@@ -216,7 +216,14 @@ async function sha256OfUrl(url) {
 export async function verifyPinnedVendors({ platforms, log = defaultLog }) {
   const sdk = JSON.parse(fs.readFileSync(path.join(root, 'node_modules', SDK, 'package.json'), 'utf8')).version;
   if (sdk !== pinnedVersion('claude-sdk')) throw new Error(`claude-sdk: node_modules has ${sdk}, pin is ${pinnedVersion('claude-sdk')}; run pnpm install`);
-  const checks = platforms.flatMap((platform) => shippedKinds(platform).map((kind) => ({ kind, platform })));
+  // 本地打包可限定只校验进包的那几类:CINDY_VENDOR_VERIFY=ripgrep。
+  // claude/codex/pi 不进包,装好后由客户端按 CDN 自取,校验它们对成品字节无影响,
+  // 而一次 260 MB 的下载会让整轮打包被瞬时网络抖动打断。缺省(未设变量)仍全量校验。
+  const onlyKinds = (process.env.CINDY_VENDOR_VERIFY ?? '').split(',').map((s) => s.trim()).filter(Boolean);
+  const checks = platforms
+    .flatMap((platform) => shippedKinds(platform).map((kind) => ({ kind, platform })))
+    .filter(({ kind }) => onlyKinds.length === 0 || onlyKinds.includes(kind));
+  if (onlyKinds.length) log(`CINDY_VENDOR_VERIFY=${onlyKinds.join(',')}: 只校验进包的运行时,其余按 pin 记录`);
   const results = await Promise.all(checks.map(async ({ kind, platform }) => {
     const asset = readJson(PIN[kind]).runtimeAssets?.[platform];
     const name = `${kind} ${pinnedVersion(kind)} ${platform}`;
