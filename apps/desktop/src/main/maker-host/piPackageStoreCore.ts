@@ -55,6 +55,7 @@ import {
   type PiPackageMutationGrant,
 } from './pi-package-mutation-grant.js';
 import { killProcessTree } from '../scheduler-host/proc-util.js';
+import { bumpSkillFactsGeneration } from '../skillFactsGeneration.js';
 
 import { createPiPackageCommandError, piPackageCommandDiagnostic, piPackageMutationFailureCategory } from './pi-package-diagnostic.js';
 
@@ -244,6 +245,9 @@ function onPiPackagesChanged(
 }
 
 function notifyPiPackagesChanged(origin: PiPackagesChangeOrigin): void {
+  // Managed package resources back the Skills the palette lists; every change
+  // (install, removal, external edit) drops the generation-cached scans.
+  bumpSkillFactsGeneration();
   for (const listener of changeListeners) {
     try {
       listener(origin);

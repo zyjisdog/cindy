@@ -17,6 +17,7 @@ import type { Maker } from '@cindy/maker-core';
 import type { BuiltInSkillDescriptor } from '../maker-host/built-in-skills';
 import { BrowserWindow, dialog, ipcMain } from 'electron';
 import { paletteSkillListReuse } from '../maker-ipc/paletteSkillListCache';
+import { bumpSkillFactsGeneration } from '../skillFactsGeneration.js';
 import { getCurrentDataOwnerId } from '../authManager';
 import { activeOwnerScopeKey, getActiveDataOwnerPushStamp, isAppSessionBoundaryPending } from '../appSessionState';
 import { ensureReady as ensureLocalDbReady } from '../localDb';
@@ -545,7 +546,10 @@ export function registerSkillhubIpc(options: RegisterSkillhubIpcOptions): void {
       // The edited SKILL.md may have been mounted with a stale description; the
       // palette roster must drop even while no composer is mounted to hear the
       // announcement below.
-      if (result.success) broadcastLocalChange();
+      if (result.success) {
+        bumpSkillFactsGeneration();
+        broadcastLocalChange();
+      }
       return result;
     },
   );
