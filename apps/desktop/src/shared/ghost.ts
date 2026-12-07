@@ -9671,7 +9671,40 @@ export interface GhostEventTurnEndData extends GhostEventTurnStartData {
     outputTokens?: number;
     cacheReadTokens?: number;
     cacheCreationTokens?: number;
+    /** 引擎上报的**逐请求真实用量分段**(Pi `usage.segments` / CC
+     *  `usageSegments` / ACP `usageParts` 原样透传,形状参考 maker-core
+     *  `UsageSegment`)。宿主只做行级清洗(丢弃无有效 token 数的行),不改写
+     *  字段口径。缺省 = 引擎本回合未上报分段。 */
+    requests?: GhostTurnUsageSegment[];
   };
+}
+
+/** 引擎逐请求用量分段的插件侧形状:`UsageSegment` 的通用字段集,全可选——
+ *  各引擎上报丰富度不同,意识作者不要假设字段必在;协议之外的引擎附加字段
+ *  按原样透传,但不在本类型里承诺。 */
+export interface GhostTurnUsageSegment {
+  inputTokens?: number;
+  outputTokens?: number;
+  cacheReadTokens?: number;
+  /** Pi/CC 分段命名(UsageSegment);ACP 的嵌套计数用 cacheCreationTokens,见 usage。 */
+  cacheCreateTokens?: number;
+  /** 1h TTL 写入部分(Pi/CC 分段才有)。 */
+  cacheCreate1hTokens?: number;
+  reasoningTokens?: number;
+  model?: string;
+  modelConfirmed?: boolean;
+  priceVariant?: string;
+  complete?: boolean;
+  requestBoundaryUnknown?: boolean;
+  /** ACP 形态:计数嵌在 part.usage(AcpTurnUsage),原样透传不拉平。 */
+  usage?: {
+    inputTokens?: number;
+    outputTokens?: number;
+    cacheReadTokens?: number;
+    cacheCreationTokens?: number;
+  };
+  /** ACP 行上与 usage 同级的模型名。 */
+  usageModel?: string;
 }
 
 /** did-session-* 载荷。 */

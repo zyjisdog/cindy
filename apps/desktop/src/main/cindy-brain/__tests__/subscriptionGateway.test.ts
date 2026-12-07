@@ -1938,6 +1938,76 @@ describe('GhostTurnTranslator(status/done/error → did-turn-*)', () => {
     expect(normalizeTurnUsage({})).toBeUndefined();
     expect(normalizeTurnUsage('x')).toBeUndefined();
   });
+
+  it('normalizeTurnUsage:usage.requests 三种引擎分段键都透传,行原样保留', () => {
+    const piRow = {
+      id: 'req-1',
+      model: 'glm-5.3',
+      inputTokens: 120,
+      outputTokens: 30,
+      cacheReadTokens: 80,
+      complete: true,
+    };
+    expect(normalizeTurnUsage({ inputTokens: 150, outputTokens: 30, segments: [piRow] })).toEqual({
+      inputTokens: 150,
+      outputTokens: 30,
+      requests: [piRow],
+    });
+    // Pi 嵌套形态:聚合与分段都在 data.usage 里(新桥),整份载荷传入也能抽到。
+    expect(
+      normalizeTurnUsage({ usage: { inputTokens: 150, outputTokens: 30, segments: [piRow] } }),
+    ).toEqual({
+      inputTokens: 150,
+      outputTokens: 30,
+      requests: [piRow],
+    });
+    // CC 真实形态:聚合在 data.usage(snake_case),分段 usageSegments 在事件顶层。
+    expect(
+      normalizeTurnUsage({
+        usage: { input_tokens: 100, output_tokens: 20, cache_read_input_tokens: 8 },
+        usageSegments: [{ inputTokens: 5, model: 'step-5', modelConfirmed: true }],
+      }),
+    ).toEqual({
+      inputTokens: 100,
+      outputTokens: 20,
+      cacheReadTokens: 8,
+      requests: [{ inputTokens: 5, model: 'step-5', modelConfirmed: true }],
+    });
+    // ACP 真实形态:计数嵌在 part.usage,行原样透传不拉平。
+    const acpRow = {
+      usage: { inputTokens: 9, outputTokens: 2, cacheCreationTokens: 1 },
+      usageModel: 'glm',
+    };
+    expect(normalizeTurnUsage({ usageParts: [acpRow] })?.requests).toEqual([acpRow]);
+  });
+
+  it('normalizeTurnUsage:usage.requests 行级清洗——脏行丢弃,全脏则整体缺省', () => {
+    const mixed = normalizeTurnUsage({
+      segments: ['garbage', null, { outputTokens: 3 }, { inputTokens: Number.NaN }, { inputTokens: 7 }],
+    });
+    expect(mixed?.requests).toEqual([{ inputTokens: 7 }]);
+    // 全脏 → requests 不出现;聚合字段也没有 → usage 整体 undefined
+    expect(normalizeTurnUsage({ segments: ['x', { outputTokens: 1 }] })).toBeUndefined();
+    // 计数嵌在 row.usage 的 ACP 行算有效;嵌套里也没有输入计数的行丢弃。
+    expect(
+      normalizeTurnUsage({
+        usageParts: [
+          { usageModel: 'glm', usage: { inputTokens: 3, outputTokens: 1 } },
+          { usageModel: 'glm', usage: { cacheReadTokens: 5 } },
+          { usage: 'garbage' },
+        ],
+      })?.requests,
+    ).toEqual([{ usageModel: 'glm', usage: { inputTokens: 3, outputTokens: 1 } }]);
+    // 多键并存取第一个非空(segments 优先于 usageSegments)
+    expect(
+      normalizeTurnUsage({ segments: [{ inputTokens: 1 }], usageSegments: [{ inputTokens: 2 }] })
+        ?.requests,
+    ).toHaveLength(1);
+    // 只有分段、无聚合字段也照常下发
+    expect(normalizeTurnUsage({ usageSegments: [{ inputTokens: 4 }] })).toEqual({
+      requests: [{ inputTokens: 4 }],
+    });
+  });
 });
 
 describe('readStatusIsRunning', () => {
