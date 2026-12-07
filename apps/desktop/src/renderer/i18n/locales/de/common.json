@@ -18815,6 +18815,13 @@
       "locateProject": "Projekt finden",
       "shiftClick": "Umschalt+Klick"
     },
+    "pluginRecommendation": {
+      "title": "Empfohlene Plugins",
+      "install": "{{name}} installieren",
+      "mute": "Nicht mehr empfehlen",
+      "muteNamed": "{{name}} nicht mehr empfehlen",
+      "installed": "Installiert"
+    },
     "ghostSummon": {
       "directiveLabel": "Anweisung für das Modell angehängt",
       "legend": "Hervorgehoben = aus dem Plugin-Manifest eingefügt · der Rest ist die feste Systemvorlage",
@@ -23349,6 +23356,7 @@
       "moreSettings": "Weitere Einstellungen",
       "executionDeviceLabel": "Ausführen auf",
       "thisComputer": "Lokal",
+      "leadComputer": "Computer des Leads",
       "deviceOnline": "Online",
       "deviceNeedsUpdate": "Update erforderlich",
       "executionDeviceHint": "Es werden nur Computer dieses Kontos angezeigt, die online sind und auf denen die Fernsteuerung aktiviert ist.",

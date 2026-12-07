@@ -18835,6 +18835,13 @@
       "locateProject": "Temukan proyek",
       "shiftClick": "Shift+klik"
     },
+    "pluginRecommendation": {
+      "title": "Plugin yang disarankan",
+      "install": "Pasang {{name}}",
+      "mute": "Jangan sarankan lagi",
+      "muteNamed": "Jangan sarankan {{name}} lagi",
+      "installed": "Terpasang"
+    },
     "ghostSummon": {
       "directiveLabel": "Instruksi yang ditambahkan untuk model",
       "legend": "Disorot = disuntikkan dari manifes Plugin · sisanya template sistem tetap",
@@ -23312,6 +23319,7 @@
       "moreSettings": "Pengaturan lainnya",
       "executionDeviceLabel": "Dijalankan di",
       "thisComputer": "Komputer ini",
+      "leadComputer": "Komputer Lead",
       "deviceOnline": "Online",
       "deviceNeedsUpdate": "Perlu pembaruan",
       "executionDeviceHint": "Hanya menampilkan komputer dengan akun sama yang online dan mengaktifkan kontrol jarak jauh.",

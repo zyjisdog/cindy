@@ -18758,6 +18758,13 @@
       "locateProject": "プロジェクトを表示",
       "shiftClick": "Shift+クリック"
     },
+    "pluginRecommendation": {
+      "title": "おすすめのプラグイン",
+      "install": "{{name}} をインストール",
+      "mute": "今後はおすすめしない",
+      "muteNamed": "今後 {{name}} をおすすめしない",
+      "installed": "インストール済み"
+    },
     "ghostSummon": {
       "directiveLabel": "モデルに追加された指示",
       "legend": "ハイライト = プラグインのマニフェスト由来の注入値 · それ以外はシステム固定テンプレート",
@@ -23219,6 +23226,7 @@
       "moreSettings": "その他の設定",
       "executionDeviceLabel": "実行デバイス",
       "thisComputer": "このデバイス",
+      "leadComputer": "Lead のコンピューター",
       "deviceOnline": "オンライン",
       "deviceNeedsUpdate": "要アップデート",
       "executionDeviceHint": "同じアカウントで、オンラインかつリモート操作が有効なコンピューターのみ表示します。",

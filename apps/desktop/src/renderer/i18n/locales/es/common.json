@@ -19005,6 +19005,13 @@
       "locateProject": "Localizar proyecto",
       "shiftClick": "Shift+clic"
     },
+    "pluginRecommendation": {
+      "title": "Complementos recomendados",
+      "install": "Instalar {{name}}",
+      "mute": "No volver a recomendar",
+      "muteNamed": "No volver a recomendar {{name}}",
+      "installed": "Instalado"
+    },
     "ghostSummon": {
       "directiveLabel": "Directiva añadida para el modelo",
       "legend": "Resaltado = inyectado desde el manifiesto del complemento · el resto es la plantilla fija del sistema",
@@ -23610,6 +23617,7 @@
       "moreSettings": "Más configuración",
       "executionDeviceLabel": "Ejecutar en",
       "thisComputer": "Local",
+      "leadComputer": "Computadora del Lead",
       "deviceOnline": "En línea",
       "deviceNeedsUpdate": "Requiere actualización",
       "executionDeviceHint": "Solo se muestran los equipos de esta cuenta que están en línea y tienen el control remoto habilitado.",

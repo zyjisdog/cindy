@@ -18850,6 +18850,13 @@
       "locateProject": "Locate project",
       "shiftClick": "Shift+click"
     },
+    "pluginRecommendation": {
+      "title": "Suggested plugins",
+      "install": "Install {{name}}",
+      "mute": "Don't recommend again",
+      "muteNamed": "Don't recommend {{name}} again",
+      "installed": "Installed"
+    },
     "ghostSummon": {
       "directiveLabel": "Directive appended for the model",
       "legend": "Highlighted = injected from the plugin's manifest · the rest is the fixed system template",
@@ -23347,6 +23354,7 @@
       "moreSettings": "More Settings",
       "executionDeviceLabel": "Run on",
       "thisComputer": "Local",
+      "leadComputer": "Lead's computer",
       "deviceOnline": "Online",
       "deviceNeedsUpdate": "Needs update",
       "executionDeviceHint": "Only computers on this account that are online and have remote control enabled are listed.",

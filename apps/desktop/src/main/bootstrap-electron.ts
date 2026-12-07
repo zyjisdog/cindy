@@ -1525,6 +1525,7 @@ import {
   notifyPluginIdleOwnerChanged,
   notifyPluginIdleScreenLocked,
   notifyPluginIdleSystemResume,
+  muteTaskPluginRecommendation,
   registerPluginMarketIpc,
   syncDefaultMarketPlugins,
   refreshForegroundMarketPlugins,
@@ -3866,6 +3867,8 @@ setRemotePluginManagementServices({
     snapshot: legacyCatalog => getPluginMarketService().snapshot({ discoveryOnly: true, legacyCatalog }),
     query: input => getPluginMarketService().query(input),
     recommendations: publishers => getPluginMarketService().recommendations(undefined, publishers),
+    taskRecommendations: taskId => getPluginMarketService().taskPluginRecommendations(taskId),
+    muteTaskRecommendation: muteTaskPluginRecommendation,
     detail: id => getPluginMarketService().detail(id),
     install: (id, options, prompt, assertCurrent, assertScope, remoteOperation) =>
       getPluginMarketService().install(id, options, {
