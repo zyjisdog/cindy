@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest';
 import {
   buildCompletedPlanGuardNote,
   buildPlanReconcileNote,
+  shouldReconcileSessionPlan,
   summarizeOpenPlan,
   type PlanReconcileCandidateRow,
 } from '../planReconcile';
@@ -42,6 +43,31 @@ describe('summarizeOpenPlan', () => {
 
     expect(summary).toEqual({
       openSteps: ['Open work', 'Future work'],
+      totalSteps: 3,
+    });
+  });
+
+  it('reconciles a pi TodoWrite plan without any snapshot pipeline', () => {
+    // hook/scheduled 会话的对账扫描直接认 TodoWrite 工具行的 input.todos,
+    // 不需要 tool_result 配对;聊天主发送路径已改读 canonical 快照(register),
+    // 这条纯函数路径只服务无快照的消费方。
+    const summary = summarizeOpenPlan([
+      row('user', { text: '继续' }),
+      row('tool_use', {
+        toolUseId: 'call_todo_1',
+        toolName: 'TodoWrite',
+        input: {
+          todos: [
+            { content: 'Pull upstream', status: 'completed' },
+            { content: 'Rebase PRs', status: 'in_progress' },
+            { content: 'Package build', status: 'pending' },
+          ],
+        },
+      }),
+    ]);
+
+    expect(summary).toEqual({
+      openSteps: ['Rebase PRs', 'Package build'],
       totalSteps: 3,
     });
   });
@@ -213,5 +239,29 @@ describe('buildCompletedPlanGuardNote', () => {
     expect(note).toContain('不要因为用户只说“继续”');
     expect(note).toContain('没有未完成计划');
     expect(note).toContain('以下是用户的新消息');
+  });
+});
+
+describe('shouldReconcileSessionPlan', () => {
+  it('skips claude sessions that already nudge via the engine reminder', () => {
+    expect(shouldReconcileSessionPlan('claude-code', true)).toBe(false);
+    expect(shouldReconcileSessionPlan('claude-code', false)).toBe(false);
+  });
+
+  it('skips pi sessions only while the TodoWrite tool is not mounted', () => {
+    expect(shouldReconcileSessionPlan('pi', true)).toBe(true);
+    expect(shouldReconcileSessionPlan('pi', false)).toBe(false);
+  });
+
+  it('keeps codex and legacy rows reconciled', () => {
+    expect(shouldReconcileSessionPlan('codex', false)).toBe(true);
+    expect(shouldReconcileSessionPlan(null, false)).toBe(true);
+    expect(shouldReconcileSessionPlan(undefined, false)).toBe(true);
+  });
+
+  it('excludes acp: its update_plan is the plugin engine own report, fail-closed for unknown kinds', () => {
+    expect(shouldReconcileSessionPlan('acp', true)).toBe(false);
+    expect(shouldReconcileSessionPlan('acp', false)).toBe(false);
+    expect(shouldReconcileSessionPlan('some-future-engine', true)).toBe(false);
   });
 });

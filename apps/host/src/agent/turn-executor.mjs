@@ -23,7 +23,12 @@ import { createHostContextRecovery } from './context-recovery.ts';
 import { createHostSilentStop } from './silent-stop.ts';
 import { createHostWorkingDirectory } from './working-directory.ts';
 import { clearSealedCodexPlanState, readCodexPlanState } from '../../../desktop/src/main/localDb/codexPlanState.ts';
-import { buildCompletedPlanGuardNote, buildPlanReconcileNote } from '../../../desktop/src/main/maker-ipc/planReconcile.ts';
+import {
+  buildCompletedPlanGuardNote,
+  buildPlanReconcileNote,
+  shouldReconcileSessionPlan,
+} from '../../../desktop/src/main/maker-ipc/planReconcile.ts';
+import { isCindyTodoWriteEnabled } from '../../../../packages/maker-core/src/agents/pi/cindy-plan-source.ts';
 import { peekGoalInactiveNote } from '../../../desktop/src/main/goal-host/inactiveNote.ts';
 import { createTurnModelAttribution } from '../../../desktop/src/main/maker-ipc/turnModelAttribution.ts';
 import { patchMessageAgentMetaWithResultRow } from '../../../desktop/src/main/localDb/messageMutations.ts';
@@ -38,6 +43,7 @@ import { eq } from 'drizzle-orm';
 import { isPiPromptRpcTimeoutError } from '../../../desktop/src/shared/inputError.ts';
 import { isTurnContinuationBoundaryEvent } from '@cindy/maker-shared/turn-continuation';
 import { isTerminalTurnErrorEvent } from '../../../desktop/src/main/maker-ipc/sessionTurnActivityTracker.ts';
+
 import { noteClaudeSessionTurnState } from '../../../desktop/src/main/maker-host/claude-session-background-activity.ts';
 import { syncBackgroundCommandWork } from '../../../desktop/src/main/maker-host/claude-background-command-work-sync.ts';
 import { clearPendingTurnChangeSets, finalizeTurnChangeSet, noteTurnDiffEvent } from '../../../desktop/src/main/turn-change-set/store.ts';
@@ -1324,9 +1330,22 @@ export function createTurnExecutor(deps) {
     // The plan reconciliation and goal notes, read behind the task's durable writes, as register.ts
     // reads them behind its write FIFO (so a reply still being stored is not missed).
     peekPlanReconcileNote: async id => {
+      // register.ts 同款能力门控:claude 引擎自带使用间隔提醒,不宿主对账;
+      // pi 会话仅在 TodoWrite 挂载时消费快照(开关关掉后旧快照不再注入
+      // 模型无法执行的指令);codex 与存量行为不变。
+      const [row] = await getDbClient()
+        .drizzle.select({ agentKind: sessions.agentKind })
+        .from(sessions)
+        .where(eq(sessions.id, id))
+        .limit(1);
+      if (!shouldReconcileSessionPlan(row?.agentKind ?? null, isCindyTodoWriteEnabled())) return null;
       const snapshot = await behindDurableWrites(id, `plan-reconcile-read:${id}`, () => readCodexPlanState(id));
       if (!snapshot) return null;
-      if (snapshot.state === 'sealed') return { note: buildCompletedPlanGuardNote(), sealedTurnId: snapshot.turnId };
+      if (snapshot.state === 'sealed') {
+        // 已被接受的派发消费过的完成提醒不再重复(review P2)。
+        if (snapshot.consumed) return null;
+        return { note: buildCompletedPlanGuardNote(), sealedTurnId: snapshot.turnId };
+      }
       const openSteps = snapshot.plan.filter(item => item.status !== 'completed').map(item => item.step);
       if (openSteps.length === 0 && snapshot.state !== 'interrupted') return null;
       return { note: buildPlanReconcileNote({ openSteps, totalSteps: snapshot.plan.length }) };

@@ -141,7 +141,8 @@ import {
 import { beginGroupHistoryAccess, type GroupHistoryAccessScope } from './groupHistoryAccess';
 import { beginTelegramReplyMediaScope, beginChannelToolScope, readChannelToolScope, type ChannelToolScope } from './channelToolScope';
 import { prependHandoffToUserMessage, prependNoteToWireUserMessage } from '../../maker-ipc/agentHandoff';
-import { buildPlanReconcileNote, summarizeOpenPlan } from '../../maker-ipc/planReconcile';
+import { resolveSessionPlanReconcileDecision } from '../../maker-ipc/planReconcile';
+import { clearSealedCodexPlanState } from '../../localDb/codexPlanState';
 import { peekGoalInactiveNote } from '../../goal-host/inactiveNote';
 import { isSilencedTurnEvent } from '../../maker-ipc/turnNotificationState';
 import { captureImAccountGeneration, isImAccountGenerationCurrent } from '../accountBoundary';
@@ -2359,15 +2360,18 @@ export function createTurnRunner(
       // makerSendTransaction 的注入同语义(未收口旧计划让 agent 顺手交代)。
       // IM 消息天然无斜杠控制/合成触发形态,来源即真人,免白名单分类;
       // 读库失败静默跳过,不挡发送。
+      let planSealedTurnId: string | null = null;
       const planReconcileNote = await (async () => {
         try {
-          // 与 register.ts 同口径:读排在持久化 FIFO 之后,不然会读到终态章/失败
-          // 印记尚未落库的旧快照(review P2)。
-          const rows = await enqueueDurableWrite(rowId, `plan-reconcile-read:${rowId}`, () =>
-            listMessagesForAgentHandoff(rowId, 1000),
+          // 与 register.ts 同口径:唯一入口(门控→快照→扫描兜底),读排在持久化
+          // FIFO 之后,不然会读到终态章/失败印记尚未落库的旧快照(review P2)。
+          const decision = await enqueueDurableWrite(rowId, `plan-reconcile-read:${rowId}`, () =>
+            resolveSessionPlanReconcileDecision(rowId),
           );
-          const summary = summarizeOpenPlan(rows);
-          return summary ? buildPlanReconcileNote(summary) : null;
+          // sealed 章在此只捕获不消费:消费点在派发被接受之后,取消/拒绝的
+          // 发送保留下次提醒(review P2:准备阶段就消费会吞掉取消轮的提醒)。
+          planSealedTurnId = decision?.sealedTurnId ?? null;
+          return decision?.note ?? null;
         } catch {
           return null;
         }
@@ -2639,6 +2643,13 @@ export function createTurnRunner(
       }
       if (pendingHandoff && sendResult.accepted) {
         agentHandoffPending.consume(rowId);
+      }
+      // sealed 章必须在派发被接受之后消费:发送取消/拒绝时保留,下一轮仍提醒(review P2)。
+      if (planSealedTurnId && sendResult.accepted) {
+        const sealedTurnId = planSealedTurnId;
+        await enqueueDurableWrite(rowId, `plan-seal-consume:${rowId}:${sealedTurnId}`, () =>
+          clearSealedCodexPlanState(rowId, sealedTurnId),
+        ).catch(() => undefined);
       }
       const outcome = toDesktopSessionDispatchOutcome(sendResult, {
         source: `${channel}-runner`,

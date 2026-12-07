@@ -194,11 +194,15 @@ vi.mock('../../messagePersistBroadcaster.desktop.js', () => ({
   drainPersistQueue: effects.fn('drainPersistQueue'),
   flushOrphanToolResults: effects.fn('flushOrphanToolResults'),
   isSuccessfulCodexDoneEventData: effects.fn('isSuccessfulCodexDoneEventData'),
+  isSuccessfulClaudeDoneEventData: effects.fn('isSuccessfulClaudeDoneEventData'),
   markAssistantTurnCompleted: effects.fn('markAssistantTurnCompleted'),
   markAssistantTurnFailed: effects.fn('markAssistantTurnFailed'),
   clearCodexPlanRowsForSession: effects.fn('clearCodexPlanRowsForSession'),
   persistCodexPlanOnDone: effects.fn('persistCodexPlanOnDone'),
   persistCodexPlanOnTerminalError: effects.fn('persistCodexPlanOnTerminalError'),
+  persistSessionPlanOnDone: effects.fn('persistSessionPlanOnDone'),
+  persistSessionPlanOnTurnEnd: effects.fn('persistSessionPlanOnTurnEnd'),
+  persistSessionPlanOnTerminalError: effects.fn('persistSessionPlanOnTerminalError'),
   preserveTurnPersistStateForBackground: effects.fn('preserveTurnPersistStateForBackground'),
   onTurnErrorEvent: effects.fn('onTurnErrorEvent'),
   releaseReservedTurnErrorPersistId: effects.fn('releaseReservedTurnErrorPersistId'),
@@ -2258,6 +2262,24 @@ describe('production Session event pipeline', () => {
     expect(effects.fn('maybeGenerateSessionTaskSummary')).toHaveBeenCalledWith('task', {
       force: true,
     });
+    await h.dispose();
+  });
+
+  // Pi 快照的轮终收敛只属于前台轮:后台轮(子代理/后台任务)收尾不碰前台计划快照,
+  // 否则 sealed 会被误翻回 interrupted,完成说明重新逐轮注入(review P2)。
+  it('skips session plan terminal convergence for background Pi turns', async () => {
+    const h = harness(undefined, 'pi');
+    h.emit(event('status', { isRunning: true }, { source: 'pi' }));
+    effects.calls.length = 0;
+    h.emit(event('done', { status: 'completed' }, { source: 'pi', turnScope: 'background' }));
+    expect(effects.fn('persistSessionPlanOnDone')).not.toHaveBeenCalled();
+    h.emit(event('error', new Error('background failed'), { source: 'pi', turnScope: 'background' }));
+    expect(effects.fn('persistSessionPlanOnTerminalError')).not.toHaveBeenCalled();
+    h.emit(event('done', { status: 'completed' }, { source: 'pi' }));
+    expect(effects.fn('persistSessionPlanOnDone')).toHaveBeenCalledExactlyOnceWith(
+      'task',
+      { status: 'completed' },
+    );
     await h.dispose();
   });
 

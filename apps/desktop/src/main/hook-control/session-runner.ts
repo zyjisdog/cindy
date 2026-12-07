@@ -83,7 +83,8 @@ import {
   prependHandoffToUserMessage,
   prependNoteToWireUserMessage,
 } from '../maker-ipc/agentHandoff.js';
-import { summarizeOpenPlan, buildPlanReconcileNote } from '../maker-ipc/planReconcile.js';
+import { resolveSessionPlanReconcileDecision } from '../maker-ipc/planReconcile.js';
+import { clearSealedCodexPlanState } from '../localDb/codexPlanState.js';
 import { peekGoalInactiveNote } from '../goal-host/inactiveNote.js';
 import { toDesktopSessionDispatchOutcome } from '../maker-host/send-outcome.js';
 import {
@@ -2233,13 +2234,17 @@ export function createMakerHookSessionRunner(
                 pendingHandoff,
               ) as UserMessage)
             : { type: 'user', content: sendContent };
+          let planSealedTurnId: string | null = null;
           const planReconcileNote = req.source?.im ? await (async () => {
             try {
-              const rows = await readImRuntimePorts().enqueueDurableWrite(session.id, `plan-reconcile-read:${session.id}`, () =>
-                listMessagesForAgentHandoff(session.id, 1000),
+              const decision = await readImRuntimePorts().enqueueDurableWrite(session.id, `plan-reconcile-read:${session.id}`, () =>
+                // 三条发送路径共用的唯一入口(门控→快照→扫描兜底),与 main/IM 同语义。
+                resolveSessionPlanReconcileDecision(session.id),
               );
-              const summary = summarizeOpenPlan(rows);
-              return summary ? buildPlanReconcileNote(summary) : null;
+              // sealed 章在此只捕获不消费:消费点在 onAccepted(派发被接受)之后,
+              // 取消/拒绝的发送保留下次提醒(review P2:准备阶段就消费会吞掉取消轮的提醒)。
+              planSealedTurnId = decision?.sealedTurnId ?? null;
+              return decision?.note ?? null;
             } catch {
               return null;
             }
@@ -2321,6 +2326,17 @@ export function createMakerHookSessionRunner(
               // (桌面端聊天记录据此渲染出图片; parseUserContent 只认这种形态,
               // 裸 path 的 image block 会被忽略), 无图为纯文本 string。
               await persistHookUserMessage();
+              // sealed 章必须在派发被接受之后消费:取消/拒绝的发送保留下次提醒(review P2)。
+              if (planSealedTurnId) {
+                const sealedTurnId = planSealedTurnId;
+                await readImRuntimePorts()
+                  .enqueueDurableWrite(
+                    session.id,
+                    `plan-seal-consume:${session.id}:${sealedTurnId}`,
+                    () => clearSealedCodexPlanState(session.id, sealedTurnId),
+                  )
+                  .catch(() => undefined);
+              }
               await readImRuntimePorts().sessionControl.beginTurnChangeSetAtDispatch(session, turnChangeAnchorClientId);
               turnChangeSetStarted = true;
               // 每次被接受的 IM 消息都是一次用户发送: bump userSendAt 让排序
