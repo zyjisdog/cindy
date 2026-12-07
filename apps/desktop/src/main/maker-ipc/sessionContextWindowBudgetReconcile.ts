@@ -128,8 +128,6 @@ export function createSessionContextWindowBudgetReconcile(ports: SessionContextW
       : previous ?? (readBotContextWindowBudget ? await readBotContextWindowBudget(sessionId) : null);
     if (!contextWindowBudgetChangesEffectiveWindow({
       catalog, agent, providerId, modelId: row.model,
-      // `previousWindow`：伙伴通知里就是旧伙伴值；任务通知里回落到当下伙伴默认
-      // （活实例承的是伙伴级默认，拿 null 比会把「伙伴 50K → 任务 200K」判成没变）。
       previous: previousWindow, next: latestBudget,
       // 引擎在另一台电脑上：路由可能只在那台的目录里，本机收敛不出值也要按保存值的变化重建
       // （否则两边都算成 null，判为「没变」，执行端永远停在旧窗口）。
