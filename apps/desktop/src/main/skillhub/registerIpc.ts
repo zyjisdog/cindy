@@ -1,4 +1,5 @@
 import { projectSkillList } from './customizationScanHost';
+import { bumpSkillFactsGeneration } from '../skillFactsGeneration';
 import { inspectSkillListGrants } from './customizationScanHost';
 import { createRemoteSkillsHost } from './remoteManagementHost';
 import { joinSharedSkillPreparation } from './sharedSkillPreparation';
@@ -505,10 +506,14 @@ export function registerSkillhubIpc(options: RegisterSkillhubIpcOptions): void {
         return { success: false, error: 'Cindy built-in Skills are read-only' };
       }
       const result = await writeSkillFile(params);
-      // The edited SKILL.md may have been mounted with a stale description; the
-      // palette roster must drop even while no composer is mounted to hear the
-      // announcement below.
-      if (result.success) broadcastLocalChange();
+      if (result.success) {
+        // The edited SKILL.md may have been mounted with a stale description; the
+        // palette roster must drop even while no composer is mounted to hear the
+        // announcement below. The facts cache is keyed by generation, so it has to
+        // advance as well or the roster rebuild reuses the pre-edit facts.
+        bumpSkillFactsGeneration();
+        broadcastLocalChange();
+      }
       return result;
     },
   );
