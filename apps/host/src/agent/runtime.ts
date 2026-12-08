@@ -703,6 +703,13 @@ export function createHostAgentGraph(options: HostAgentGraphOptions) {
     getRemoteAgentFileOps: undefined,
     remoteCcQueryFactory: undefined,
     resolveRemoteClaudeRoute: undefined,
+    // Pi-only model-catalog reconciliation ports: the desktop binds them from its active catalog
+    // (pi-host.ts); the Host has no desktop catalog, so old-session switches keep the startup
+    // snapshot (the ports' undefined contract: keep the current state, never guess).
+    readModelImageInput: undefined,
+    readModelCatalogImageCapability: undefined,
+    readModelCatalogThinkingTiers: undefined,
+    // Teammate tasks are refused here too; their session environment comes with them (section 4, M3).
     resolveSessionEnvironment: undefined,
     scanLocalCustomizations: undefined,
   })) : null;
@@ -769,6 +776,10 @@ export function createHostAgentGraph(options: HostAgentGraphOptions) {
         prepareCodexSkills: undefined,
         resolveSessionEnvironment: undefined,
         scanLocalCustomizations: undefined,
+        // Pi-only model-catalog reconciliation ports (see the Claude bag above): not bound on the Host.
+        readModelImageInput: undefined,
+        readModelCatalogImageCapability: undefined,
+        readModelCatalogThinkingTiers: undefined,
       }))
     : null;
   const piNativeCompatOverrides = createPiNativeCompatOverridesStore({ app: { getPath: () => options.userDataDir } });
@@ -888,6 +899,13 @@ export function createHostAgentGraph(options: HostAgentGraphOptions) {
         remotePiSkipMcpBridge: undefined,
         resolveRemotePiBinaryPath: undefined,
         resolvePiProjectTrustInput: undefined,
+        // Pi-only model-catalog reconciliation ports: the desktop binds them from its active catalog
+        // (pi-host.ts); the Host has no desktop catalog, so old-session switches keep the startup
+        // snapshot (the ports' undefined contract: keep the current state, never guess).
+        readModelImageInput: undefined,
+        readModelCatalogImageCapability: undefined,
+        readModelCatalogThinkingTiers: undefined,
+        // Teammate tasks are refused here too (section 4, M3).
         resolveSessionEnvironment: undefined,
         scanLocalCustomizations: undefined,
       }))
