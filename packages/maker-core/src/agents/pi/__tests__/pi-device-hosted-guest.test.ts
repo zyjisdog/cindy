@@ -227,8 +227,8 @@ describe('Pi device-hosted guest sessions', () => {
       ]));
       expect(repeatedArgValues(args, '--extension')).toEqual([
         path.posix.join(extensionsDir, CINDY_GUEST_CONTEXT_EXTENSION_FILENAME),
-        path.posix.join(extensionsDir, 'cindy-bridge.ts'),
         path.posix.join(extensionsDir, 'cindy-plan.js'),
+        path.posix.join(extensionsDir, 'cindy-bridge.ts'),
         path.posix.join(extensionsDir, 'cindy-subagent.ts'),
       ]);
       expect(repeatedArgValues(args, '--skill')).toEqual([realpathSync(path.join(cwd, '.pi', 'skills', 'demo'))]);
@@ -423,8 +423,8 @@ describe('Pi device-hosted guest sessions', () => {
         expect(args).not.toContain(flag);
       }
       expect(repeatedArgValues(args, '--extension')).toEqual([
-        path.posix.join(extensionsDir, 'cindy-bridge.ts'),
         path.posix.join(extensionsDir, 'cindy-plan.js'),
+        path.posix.join(extensionsDir, 'cindy-bridge.ts'),
         path.posix.join(extensionsDir, 'cindy-subagent.ts'),
         realpathSync(path.join(cwd, '.pi', 'extensions', 'hook.ts')),
       ]);
