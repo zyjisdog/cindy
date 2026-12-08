@@ -256,7 +256,11 @@ function GoalEditor({
 export function GoalIndicator({ sessionId }: GoalIndicatorProps): React.ReactElement | null {
   const { t } = useTranslation();
   const goal = useGoalStatus(sessionId);
-  const active = goal?.status === 'active';
+  // waiting = active 的子态(模型在等会话外事件):不算"进行中",不 tick 时钟,
+  // 时长冻结在进入等待的那一刻。
+  const waiting = goal?.status === 'active' && goal?.waitingSince != null;
+  // 实时运行时长:仅 active(非 waiting)时每秒 tick(非 active 冻结时长无意义,不显示也不计时)。
+  const active = goal?.status === 'active' && !waiting;
   const [nowMs, setNowMs] = useState(() => Date.now());
   useEffect(() => {
     if (!active) return;
@@ -269,13 +273,19 @@ export function GoalIndicator({ sessionId }: GoalIndicatorProps): React.ReactEle
   const attention = isAttentionStatus(goal.status);
   const isCapacityBackoff = isGoalCapacityBackoff(goal.status, goal.lastReason);
   const isNetworkWaiting = isGoalNetworkWaiting(goal.status, goal.lastReason);
-  const statusLabel = isCapacityBackoff
-    ? t('goal.status.capacityLimited')
-    : isNetworkWaiting
-      ? t('goal.status.networkWaiting')
-      : t(`goal.status.${goal.status}`);
+  const statusLabel = waiting
+    ? t('goal.status.waiting')
+    : isCapacityBackoff
+      ? t('goal.status.capacityLimited')
+      : isNetworkWaiting
+        ? t('goal.status.networkWaiting')
+        : t(`goal.status.${goal.status}`);
   const resetTimeText = formatResetTime(goal.usageResetAt);
-  const elapsedMs = active ? Math.max(0, nowMs - goal.startedAt) : 0;
+  const elapsedMs = waiting
+    ? Math.max(0, (goal.waitingSince ?? goal.startedAt) - goal.startedAt)
+    : active
+      ? Math.max(0, nowMs - goal.startedAt)
+      : 0;
   const reason = goal.lastReason?.trim();
   const unknownReason =
     !reason ||
@@ -342,7 +352,8 @@ export function GoalIndicator({ sessionId }: GoalIndicatorProps): React.ReactEle
             ? t('goal.turns', { used: goal.turnsUsed })
             : t('goal.turnsWithMax', { used: goal.turnsUsed, max: goal.maxTurns })}
         </span>
-        {active && (
+        {/* 实时运行时长(active 每秒刷新;waiting 冻结在进入等待时刻) */}
+        {(active || waiting) && (
           <span
             className="shrink-0 tabular-nums"
             style={{ color: 'var(--text-tertiary)' }}
@@ -366,13 +377,15 @@ export function GoalIndicator({ sessionId }: GoalIndicatorProps): React.ReactEle
             <Pause size={12} strokeWidth={2} />
           </button>
         )}
+        {/* 恢复 / 唤醒(paused / blocked / usageLimited 恢复;waiting 唤醒):保留计数继续推进 */}
         {(goal.status === 'paused' ||
           goal.status === 'blocked' ||
-          goal.status === 'usageLimited') && (
+          goal.status === 'usageLimited' ||
+          waiting) && (
           <button
             type="button"
-            aria-label={t('goal.resume')}
-            title={t('goal.resume')}
+            aria-label={t(waiting ? 'goal.wake' : 'goal.resume')}
+            title={t(waiting ? 'goal.wake' : 'goal.resume')}
             className="flex h-4 w-4 shrink-0 items-center justify-center rounded-full transition-colors hover:opacity-80"
             style={{ color: 'var(--accent-cta-bg)' }}
             onClick={() => {
