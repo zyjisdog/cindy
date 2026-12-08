@@ -5,6 +5,7 @@ import { DesktopHeartbeatHistory } from '../../shared/remoteDesktopDiagnostics';
 import type { ViewerDisplayHandle } from './viewerDisplay';
 import {
   parseRemoteDesktopRequest,
+  REMOTE_DESKTOP_CHANNEL_TIMEOUT_MS,
   REMOTE_DESKTOP_LEASE_MS,
   REMOTE_DESKTOP_MAX_FRAME_BYTES,
   type DesktopInput,
@@ -316,7 +317,7 @@ export class RemoteDesktopController {
   private clipboardTransfer = new ClipboardTransfer();
   private lastFrame = -Infinity;
   private controlGeneration = 0;
-  private inputStarting = false;
+  private inputStarting: Promise<void> | null = null;
   private inputRecoveryUsed = false;
   private userStopped = new Map<string, string>();
   private coveredExits = new Map<string, string>();
@@ -738,13 +739,37 @@ export class RemoteDesktopController {
     recovering = false,
   ): Promise<void> {
     if (this.locking) throw new Error('DESKTOP_BUSY');
-    if (this.inputStarting) throw new Error('DESKTOP_INPUT_BUSY');
+    const inFlight = this.inputStarting;
+    if (inFlight) {
+      const queuedAt = performance.now();
+      const awaited = this.controlGeneration;
+      await inFlight.catch(() => {});
+      if (this.active !== active) throw new Error('DESKTOP_LEASE_EXPIRED');
+      if (awaited !== this.controlGeneration)
+        throw new Error(
+          this.userStopped.get(peer) === active.lease
+            ? 'DESKTOP_STOPPED'
+            : 'DESKTOP_LEASE_EXPIRED',
+        );
+      if (active.controlling) {
+        this.require(peer, active.lease);
+        this.deps.changed();
+        return;
+      }
+      if (this.inputStarting) throw new Error('DESKTOP_INPUT_BUSY');
+      if (performance.now() - queuedAt >= REMOTE_DESKTOP_CHANNEL_TIMEOUT_MS)
+        throw new Error('DESKTOP_INPUT_UNAVAILABLE');
+    }
     if (!recovering) this.inputRecoveryUsed = false;
     this.setBackgroundViewing(active, false);
     this.clipboardTransfer.reset();
     const generation = ++this.controlGeneration;
     if (!active.controlling) {
-      this.inputStarting = true;
+      let settle!: () => void;
+      const starting = new Promise<void>((resolve) => {
+        settle = resolve;
+      });
+      this.inputStarting = starting;
       try {
         if (!active.screen)
           await (active.handoff
@@ -771,7 +796,8 @@ export class RemoteDesktopController {
           );
         throw error;
       } finally {
-        this.inputStarting = false;
+        this.inputStarting = null;
+        settle();
       }
     }
     this.deps.changed();

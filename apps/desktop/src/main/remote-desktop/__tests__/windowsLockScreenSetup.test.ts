@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 const execFile = vi.hoisted(() => vi.fn());
+const desktopOpen = vi.hoisted(() => vi.fn());
 const electronApp = vi.hoisted(() => ({
   isPackaged: true,
   getAppPath: vi.fn(),
@@ -12,6 +13,17 @@ vi.mock('node:child_process', async (importOriginal) => ({
   ...(await importOriginal<typeof import('node:child_process')>()),
   execFile,
 }));
+vi.mock('node:module', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:module')>();
+  const realRequire = actual.createRequire(import.meta.url);
+  return {
+    ...actual,
+    createRequire: () => (id: string) =>
+      id.endsWith('cindy-windows-desktop-host.node')
+        ? { DesktopConnection: { open: desktopOpen } }
+        : realRequire(id),
+  };
+});
 vi.mock('electron', () => ({ app: electronApp }));
 vi.mock('../../logger', () => ({
   createLogger: () => ({
@@ -28,6 +40,7 @@ import {
   configureWindowsDesktopSupport,
   readWindowsDesktopDetail,
   readWindowsDesktopSupport,
+  resetWindowsDesktopSupportCache,
   windowsCargoTarget,
   WindowsDesktopSetupError,
 } from '../windowsHost';
@@ -47,6 +60,9 @@ afterEach(() => {
   electronApp.getAppPath.mockReset();
   electronApp.getPath.mockReset();
   execFile.mockReset();
+  desktopOpen.mockReset();
+  desktopOpen.mockImplementation(async () => ({ request: vi.fn(), close: vi.fn() }));
+  resetWindowsDesktopSupportCache();
 });
 Object.defineProperty(process, 'resourcesPath', {
   value: 'C:\\Program Files\\Cindy\\resources',
@@ -101,5 +117,83 @@ describe.skipIf(process.platform !== 'win32')('windows lock-screen setup diagnos
   it('does not offer setup when the helper cannot locate an installation', async () => {
     helperPrints('installRequired protected-root 0');
     expect(await readWindowsDesktopSupport()).toBe('unavailable');
+  });
+
+  it('shares one status read between simultaneous callers', async () => {
+    helperPrints('missing');
+    const [first, second] = await Promise.all([
+      readWindowsDesktopSupport(),
+      readWindowsDesktopSupport(),
+    ]);
+    expect([first, second]).toEqual(['missing', 'missing']);
+    expect(execFile).toHaveBeenCalledTimes(1);
+  });
+
+  it('re-reads a missing service instead of remembering it', async () => {
+    helperPrints('missing');
+    expect(await readWindowsDesktopSupport()).toBe('missing');
+    helperPrints('missing');
+    expect(await readWindowsDesktopSupport()).toBe('missing');
+    expect(execFile).toHaveBeenCalledTimes(2);
+  });
+
+  it('forgets a ready answer once a setup run finishes', async () => {
+    helperPrints('ready');
+    expect(await readWindowsDesktopSupport()).toBe('ready');
+    expect(await readWindowsDesktopSupport()).toBe('ready');
+    expect(execFile).toHaveBeenCalledTimes(1);
+    await configureWindowsDesktopSupport(true);
+    helperPrints('missing');
+    expect(await readWindowsDesktopSupport()).toBe('missing');
+    expect(execFile).toHaveBeenCalledTimes(4);
+  });
+
+  it('does not cache a probe that started before the cache was reset', async () => {
+    const answers: Array<(stdout: string) => void> = [];
+    execFile.mockImplementation((_binary, _args, _options, callback) => {
+      answers.push((stdout) => callback(null, { stdout, stderr: '' }));
+    });
+    const stale = readWindowsDesktopSupport();
+    await vi.waitFor(() => expect(answers).toHaveLength(1));
+    resetWindowsDesktopSupportCache();
+    const fresh = readWindowsDesktopSupport();
+    await vi.waitFor(() => expect(answers).toHaveLength(2));
+    answers[0]('ready');
+    answers[1]('missing');
+    expect(await stale).toBe('ready');
+    expect(await fresh).toBe('missing');
+    helperPrints('missing');
+    expect(await readWindowsDesktopSupport()).toBe('missing');
+    expect(execFile).toHaveBeenCalledTimes(3);
+  });
+
+  it('does not retry a probe that already burned its time budget', async () => {
+    helperPrints('ready');
+    let now = 1_000;
+    const clock = vi.spyOn(performance, 'now').mockImplementation(() => now);
+    desktopOpen.mockImplementationOnce(async () => {
+      now = 9_000;
+      throw new Error('DESKTOP_SYSTEM_SERVICE_UNAVAILABLE');
+    });
+    expect(await readWindowsDesktopSupport()).toBe('missing');
+    expect(desktopOpen).toHaveBeenCalledTimes(1);
+    clock.mockRestore();
+  });
+
+  it('verifies a fresh install instead of joining a read that started during it', async () => {
+    const callbacks: Array<(stdout: string) => void> = [];
+    execFile.mockImplementation((_binary, _args, _options, callback) => {
+      callbacks.push((stdout) => callback(null, { stdout, stderr: '' }));
+    });
+    const setup = configureWindowsDesktopSupport(true);
+    await vi.waitFor(() => expect(callbacks).toHaveLength(1));
+    const raced = readWindowsDesktopSupport();
+    await vi.waitFor(() => expect(callbacks).toHaveLength(2));
+    callbacks[0]('ready');
+    await vi.waitFor(() => expect(callbacks).toHaveLength(3));
+    callbacks[2]('ready');
+    expect(await setup).toBeUndefined();
+    callbacks[1]('missing');
+    expect(await raced).toBe('missing');
   });
 });
