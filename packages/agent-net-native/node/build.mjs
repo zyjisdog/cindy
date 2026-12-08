@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { spawnSync } from 'node:child_process';
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, renameSync, rmSync } from 'node:fs';
-import { homedir, tmpdir } from 'node:os';
+import { copyFileSync, existsSync, mkdirSync, renameSync } from 'node:fs';
+import { homedir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -16,7 +16,9 @@ if (!target) throw new Error('AGENT_NET_NODE_REQUIRES_RUST: no Rust toolchain fo
 const out = path.resolve(option('--out') ?? path.join(root, '..', '..', '..', 'apps', 'desktop', 'resources', 'agent-net', 'cindy-agent-net.node'));
 const built = target.includes('windows') ? 'cindy_agent_net_node.dll' : target.includes('apple') ? 'libcindy_agent_net_node.dylib' : 'libcindy_agent_net_node.so';
 
-const targetDir = mkdtempSync(path.join(tmpdir(), 'cindy-agent-net-node-'));
+// A persistent target dir: a temp dir recompiles the crate graph on every package (taskbar, updater).
+const targetDir = path.join(root, '..', '..', '..', 'node_modules', '.cache', 'cindy-cargo', `agent-net-node-${target}`);
+mkdirSync(targetDir, { recursive: true });
 try {
   const result = spawnSync(cargo, ['build', '--release', '--locked', '--target', target, '--manifest-path', path.join(root, 'Cargo.toml'),
     '--target-dir', targetDir], { stdio: 'inherit', windowsHide: true });
@@ -27,5 +29,5 @@ try {
   renameSync(partial, out);
   console.log(`[agent-net-native] ${target} -> ${out}`);
 } finally {
-  rmSync(targetDir, { recursive: true, force: true });
+  // The target dir is a persistent cache: keep it so the next package reuses compiled deps.
 }

@@ -1059,7 +1059,9 @@ function buildWindowsTaskbarAddon(platform: ForgePlatform, arch: ForgeArch): voi
     arch === 'arm64' ? 'aarch64-pc-windows-msvc' : arch === 'x64' ? 'x86_64-pc-windows-msvc' : null;
   if (!target) throw new Error(`[forge] Unsupported Windows taskbar architecture: ${arch}`);
   const source = path.join(__dirname, 'native', 'windows-taskbar');
-  const build = fs.mkdtempSync(path.join(os.tmpdir(), 'cindy-taskbar-build-'));
+  // Persistent target dir: a fresh temp dir recompiles the whole dependency graph on every package.
+  const build = path.join(__dirname, '..', '..', 'node_modules', '.cache', 'cindy-cargo', `taskbar-${target}`);
+  fs.mkdirSync(build, { recursive: true });
   try {
     const userCargo = path.join(os.homedir(), '.cargo', 'bin', 'cargo.exe');
     const result = spawnSync(
@@ -1088,7 +1090,7 @@ function buildWindowsTaskbarAddon(platform: ForgePlatform, arch: ForgeArch): voi
       path.join(dest, 'cindy-windows-taskbar.node'),
     );
   } finally {
-    fs.rmSync(build, { recursive: true, force: true });
+    // The target dir is a persistent cache: keep it so the next package reuses compiled deps.
   }
 }
 

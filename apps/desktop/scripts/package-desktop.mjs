@@ -264,15 +264,30 @@ async function finishWindows({ artifactDir, baseName, appName, versionless, allo
     const hotfixZipPath = path.join(artifactDir, `${baseName}-hotfix.zip`);
     console.log('==> Creating hotfix ZIP from packaged app...');
     if (fs.existsSync(hotfixZipPath)) fs.unlinkSync(hotfixZipPath);
-    execFileSync(
-      'powershell',
-      [
-        '-NoProfile',
-        '-Command',
-        `Compress-Archive -Path '${psq(packagedDir)}\\*' -DestinationPath '${psq(hotfixZipPath)}'`,
-      ],
-      { stdio: 'inherit' },
-    );
+    // 7z -mx1 比 Compress-Archive 快一个量级；热更包只用于整目录覆盖，压缩率不重要。
+    // 没装 7-Zip 的机器退回 PowerShell，行为不变。
+    const sevenZip = [
+      'C:\\Program Files\\7-Zip\\7z.exe',
+      'C:\\Program Files (x86)\\7-Zip\\7z.exe',
+    ].find((candidate) => fs.existsSync(candidate));
+    if (sevenZip) {
+      execFileSync(sevenZip, ['a', '-tzip', '-mx1', '-r', '-bso0', '-bsp0', hotfixZipPath, '*'], {
+        cwd: packagedDir,
+        stdio: 'inherit',
+      });
+    } else {
+      execFileSync(
+        'powershell',
+        [
+          '-NoProfile',
+          '-Command',
+          `Compress-Archive -Path '${psq(packagedDir)}\\*' -DestinationPath '${psq(hotfixZipPath)}'`,
+        ],
+        { stdio: 'inherit' },
+      );
+    }
+    if (!fs.existsSync(hotfixZipPath) || fs.statSync(hotfixZipPath).size < 1024 * 1024)
+      throw new Error(`hotfix ZIP 没生成或不完整: ${hotfixZipPath}`);
     files.push(fileEntry('hotfix', hotfixZipPath));
   }
 
