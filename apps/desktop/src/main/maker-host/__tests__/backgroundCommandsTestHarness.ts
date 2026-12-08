@@ -12,12 +12,14 @@ export function createTestLogDir(): Promise<string> {
 }
 
 export async function removeTestLogDir(logDir: string): Promise<void> {
-  for (let i = 0; i < 6; i += 1) {
+  // 6×250ms 不够：dispose 的 killProcessTree 是异步的，机器有负载时子进程
+  // 退出要 2–5s，1.5s 窗口会在 afterEach 里稳定 EBUSY（连跑两轮门禁各红一次）。
+  for (let i = 0; i < 24; i += 1) {
     try {
       await rm(logDir, { recursive: true, force: true });
       break;
     } catch (error) {
-      if (i === 5) throw error;
+      if (i === 23) throw error;
       // real-wait: 清理重试等待被杀进程树的句柄释放，无事件可等。
       await new Promise((resolve) => setTimeout(resolve, 250));
     }

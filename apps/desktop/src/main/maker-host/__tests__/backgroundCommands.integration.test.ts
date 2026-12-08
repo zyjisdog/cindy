@@ -66,7 +66,11 @@ it('宿主中断遗言：flushTerminationReports 投「宿主中断」报告，�
   const service = buildService(capture, logDir);
   await service.start({
     sessionId: 'sess-flush',
-    command: `${JSON.stringify(process.execPath)} -e "setTimeout(() => process.exit(0), 30_000)"`,
+    // 3s 而不是 30s:命令只需活到下一行的 flushTerminationReports 那一刻。
+    // 30s 的活儿杀树后未必真死——默认 shell 是 Git Bash,MSYS 的 fork 进程在 Windows
+    // 上父子关系不连续,taskkill /T 会漏掉孙进程,它持着日志 fd 让 afterEach 的 rm
+    // 稳定 EBUSY(2026-12-08 连红两轮)。3s 保证句柄在清理重试窗口(6s)内自然释放。
+    command: `${JSON.stringify(process.execPath)} -e "setTimeout(() => process.exit(0), 3_000)"`,
     cwd: logDir,
   });
   await service.flushTerminationReports();

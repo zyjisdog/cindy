@@ -129,6 +129,12 @@ export function composePiSystemPrompt(hostPrompt: string, agentPrompt: string): 
     .join('\n\n');
 }
 
+// Desktop Pi 会话的真实 system prompt（共享身份/归属段 + Pi 行为段 + 追加在末尾的计划书写规范）。
+// 独立导出供测试走生产入口断言，不必复制 ?raw 源文本。
+export function desktopPiSystemPrompt(): string {
+  return composePiSystemPrompt(`${hostSystemPrompt.trim()}\n\n${businessOwnershipPrompt.trim()}`, piSystemPrompt);
+}
+
 export interface PiRuntimeConfigHost {
   readMemorySettings(): MemorySettings;
   ripgrepPath: string;
@@ -142,7 +148,7 @@ export function buildPiRuntimeConfig(host: PiRuntimeConfigHost): AgentRuntimeCon
   const config: AgentRuntimeConfig = {
     behaviorFlags: (ctx) => ctx.spawnMode === 'remote' ? {} : toolchainThreadCapEnv(),
     taskShellEnv: inputHandoffTaskShellEnv,
-    systemPrompt: composePiSystemPrompt(`${hostSystemPrompt.trim()}\n\n${businessOwnershipPrompt.trim()}`, piSystemPrompt),
+    systemPrompt: desktopPiSystemPrompt(),
     answerDeliveryPrompt: PI_ANSWER_DELIVERY_PROMPT,
     managedExecutablePaths: { ripgrep: ripgrepPath },
     userDataPath: host.userDataPath,

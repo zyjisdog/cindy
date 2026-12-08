@@ -3,7 +3,7 @@ import { fileURLToPath } from 'node:url';
 
 import { runTs7Typecheck } from '../../../scripts/run-ts7-typecheck.mjs';
 
-export const HEAP_LIMIT_MB = 12288;
+export const HEAP_LIMIT_MB = 16384;
 export const WARN_RATIO = 0.85;
 
 export function parseMemoryUsedMb(output) {
