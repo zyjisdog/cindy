@@ -30,13 +30,18 @@ function recoverEscapedLocalUrl(parsedUrl: string, raw: string): string | null {
   dest = dest.replace(/\s+("[^"]*"|'[^']*'|\([^)]*\))\s*$/, '').trim();
   if (dest.startsWith('<') && dest.endsWith('>')) dest = dest.slice(1, -1);
   if (!dest || dest === parsedUrl) return null;
-  // 源文本自带 `\\\\` 时解析结果才是对的(模型按 JSON 写法给路径)。
+  // 源文本自带 `\\` 时解析结果才是对的(模型按 JSON 写法给路径)。
   if (dest.includes('\\\\')) return null;
   // Windows 与 POSIX 的绝对路径都算; 判定不依赖运行平台, 解析结果才有确定性。
   if (!path.win32.isAbsolute(dest) && !path.posix.isAbsolute(dest)) return null;
   return dest;
 }
 
+/**
+ * Parse Markdown, rather than treating examples in code or HTML as deliveries.
+ * Local destinations with bare spaces are not CommonMark images; they are
+ * recovered from the inline source, with offsets in the original text.
+ */
 export function taskImageReferences(text: string): TaskImageReference[] {
   if (!text.includes('![')) return [];
   const images: TaskImageReference[] = [];
@@ -62,6 +67,7 @@ export function taskImageReferences(text: string): TaskImageReference[] {
         start,
         end,
       });
+    }
   });
   for (const image of recoverBareSpaceLocalImages(tree, text)) {
     images.push({ ...image, raw: text.slice(image.start, image.end) });
@@ -69,24 +75,29 @@ export function taskImageReferences(text: string): TaskImageReference[] {
   return images.sort((a, b) => a.start - b.start);
 }
 
-export function markdownImageDestination(url: string, alwaysBracket = false): string {
-  const destination = url.replace(/[\\<>]/g, '\\$&').replaceAll('&', '&amp;');
-  return alwaysBracket || /[\s()]/.test(destination) ? `<${destination}>` : destination;
+/** CommonMark destination for a rewritten reference; bare spaces need `<...>`. */
+export function markdownImageDestination(url: string): string {
+  return /\s/.test(url) ? `<${url}>` : url;
 }
 
 export function localTaskImagePath(url: string): string | null {
   let value = url;
+  // A model sometimes copies the xdt-file example and substitutes xdt-image.
+  // Only this unambiguous, hostless shape is recoverable; the old protocol stays strict.
   if (value.startsWith('xdt-image:///') || value.startsWith('xdt-file:///')) {
     value = value.slice(value.indexOf('://') + 3);
     try {
-      value = decodeURIComponent(value.replace(/%(?![\da-f]{2})/gi, '%25'));
+      value = decodeURIComponent(value);
     } catch {
+      // Model-written paths can contain a literal '%' (e.g. shot (100%).png).
+      // Keep the original payload on malformed escapes, like the renderer bridge.
     }
     if (/^\/[A-Za-z]:[\\/]/.test(value)) value = value.slice(1);
   }
   return !value.includes('\0') && path.isAbsolute(value) ? value : null;
 }
 
+/** Network and device namespaces must never be touched by failure diagnostics. */
 export function isUnsafeLocalTaskImagePath(value: string): boolean {
   return /^[\\/]{2}|^[\\/]\?\?[\\/]/.test(value);
 }
@@ -97,6 +108,7 @@ export function hasLocalTaskImages(text: unknown): text is string {
   );
 }
 
+/** Replace exact AST spans, preserving surrounding formatting and code examples. */
 export function rewriteTaskImageReferences(
   text: string,
   replacements: ReadonlyMap<string, string>,
@@ -122,6 +134,8 @@ export function rewriteTaskImageReferences(
   }
   const tree = parser.parse(text);
   const sharedDefinitions = new Set<string>();
+  // Materialization can inline the image while leaving a shared definition.
+  // Match its managed destination as well when the channel removes the image.
   const seenDefinitions = new Set<string>();
   visit(tree, 'definition', (node) => {
     if (seenDefinitions.has(node.identifier)) return;
@@ -143,6 +157,7 @@ export function rewriteTaskImageReferences(
       sharedDefinitions.add(node.identifier);
       return;
     }
+    // Remove only link delimiters, preserving emphasis and nested image edits.
     const start = node.position?.start.offset;
     const end = node.position?.end.offset;
     const first = node.children[0]?.position?.start.offset;
@@ -170,7 +185,7 @@ export function rewriteTaskImageReferences(
         start,
         end,
         text: sharedDefinitions.has(node.identifier)
-          ? `[${label}]: ${markdownImageDestination(replacedDefinitions.get(node.identifier)!, true)}${title}`
+          ? `[${label}]: <${replacedDefinitions.get(node.identifier)}>${title}`
           : '',
       });
     }
@@ -188,7 +203,9 @@ export function isPathWithin(root: string, target: string): boolean {
 }
 
 export interface TaskImageMaterializeDeps {
+  /** Returns a stable managed URL. Validates scope and image bytes before importing. */
   importImage(source: string): Promise<string>;
+  /** Diagnostics only; a failed image still keeps its original reference. */
   onFailure?(source: string, error: unknown): void;
 }
 

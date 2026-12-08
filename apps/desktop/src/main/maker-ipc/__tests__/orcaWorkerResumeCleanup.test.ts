@@ -62,7 +62,7 @@ describe('resumeOrcaWorkerSessionIfMissing runtime cleanup', () => {
       permissionModeOrAsk: (value: unknown) => value,
       directoryGrantsForRuntime: () => ({}),
       ensureRemoteReadyForSessionStart: async () => undefined,
-      getActiveCatalog: () => undefined,
+      getActiveCatalog: () => ({}),
       applySessionContextWindowBudgetToCreateOpts: async () => undefined,
       bootstrapSession,
       markOrcaRoleIfNeeded,

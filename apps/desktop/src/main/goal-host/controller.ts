@@ -380,9 +380,18 @@ export class GoalController {
     { boundary: TurnAccumulator; usageResetAt: number | null }
   >();
   private readonly consecutiveOverloadTurns = new Map<string, number>();
-    /** waiting 目标的补检间隔；0 表示不自动补检（测试/关闭用）。 */
-    private readonly waitingRecheckMs: number;
-  private readonly networkOutageTrack?: Map<string, { firstFailedAt: number; onlineAttempts: number; nextRetryAt: number }>;
+  /**
+   * 模型吐 waiting 裁决、正在等会话外事件的会话(内存态,不落库)。
+   *
+   * waiting = active 的子态:不排立即续跑,由 intervention(worker 回报 / 用户消息)、
+   * 手动 resume、打开会话(resume-on-open)或安全网重检轮唤醒。重启后丢失 → 目标
+   * 按普通 active-dormant 处理,打开会话即补检一轮,语义自洽。
+   */
+  private readonly waitingSessions = new Map<string, { sinceMs: number }>();
+  private readonly networkOutageState = new Map<
+    string,
+    { firstFailedAt: number; step: number; onlineAttempts: number }
+  >();
   private readonly now: () => number;
   private readonly debounceMs: number;
   private readonly waitingRecheckMs: number;

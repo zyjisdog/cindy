@@ -7114,6 +7114,8 @@ export class PiAgent extends BaseAgent {
       // 会在 RPC 发出前把它误判为不可用、让切换失败。校验只是预检,活动快照
       // 仍只在切模成功后落定(见 routeUnchanged 早退与成功落定两处)。
       const nextEffortSnapshot = resolveAppliedEffortSnapshot(provider, model);
+      const nativeTarget = nativeModelFor(provider, model);
+      const requiresThinking = !!nativeTarget?.requiredThinkingDefault;
       const preflightEffortSnapshot = pendingThinkingTiers
         ? pendingThinkingTiers.tiers
         : nextEffortSnapshot;

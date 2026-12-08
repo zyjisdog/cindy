@@ -649,6 +649,23 @@ function isReadProbeHeld(): boolean {
   return storeClosed || isProfileHeld?.() === true;
 }
 
+function hasActiveMutation(): boolean {
+  return pendingMutationCount > 0;
+}
+
+async function whenMutationsIdle(): Promise<void> {
+  while (pendingMutationCount > 0) {
+    await mutationTail;
+  }
+}
+
+async function close(): Promise<void> {
+  storeClosed = true;
+  changeListeners.clear();
+  stopPiPackageChangeTokenWatcher();
+  await whenMutationsIdle();
+}
+
 let inspectionPromise: Promise<ServedInspection> | undefined;
 interface InspectionCacheEntry {
   readonly identity: string;
@@ -2561,7 +2578,8 @@ async function listPiPackagesNow(): Promise<PiPackageListResult> {
     if (
       inspectionCache
       && inspectionCache.identity === identityAtStart
-      && Date.now() - inspectionCache.computedAt < INSPECTION_CACHE_MS
+      && inspectionCache.reuseMs > 0
+      && Date.now() - inspectionCache.computedAt < inspectionCache.reuseMs
     ) {
       return {
         available: true,
