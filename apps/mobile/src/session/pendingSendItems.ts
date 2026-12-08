@@ -4,6 +4,7 @@ import { forwardedRequestDisplayText } from '@cindy/maker-shared/message-source'
 import { isHiddenPendingQueueClientId, queueItemVisibleText, type QueueRowPresentation } from '@cindy/maker-shared/queue';
 import { syntheticTriggerKind } from '@cindy/maker-shared/synthetic-trigger';
 import {
+  isBackgroundCommandSchedulerOrigin,
   isHookSchedulerOrigin,
   readMessageSourceDevice,
   readMessageSourcePlugin,
@@ -207,7 +208,7 @@ export function pendingSendSource(
   item: Partial<Pick<QueuedRemoteMessage, 'origin' | 'persistedContent'>> & { sourcePlugin?: unknown },
 ): MobilePendingSendSource | null {
   const origin = readRecord(item.origin);
-  if (isHookSchedulerOrigin(origin)) return null;
+  if (isHookSchedulerOrigin(origin) || isBackgroundCommandSchedulerOrigin(origin)) return null;
   if (origin?.kind === 'scheduler') {
     const scheduleId = readNonEmptyString(origin.scheduleId);
     const scheduleName = scheduleId ? sanitizeSourceName(origin.scheduleName) : undefined;

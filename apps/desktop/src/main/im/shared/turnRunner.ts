@@ -3679,7 +3679,9 @@ export function createTurnRunner(
       state.scheduledTranspond = {
         silentStopSettleUnsub: null,
         header: origin?.kind === 'scheduler'
-          ? ui.agent.scheduledTaskHeader(origin.scheduleName ?? null)
+          ? (typeof origin.scheduleId === 'string' && origin.scheduleId.startsWith('bgcmd:')
+            ? null
+            : ui.agent.scheduledTaskHeader(origin.scheduleName ?? null))
           : null,
         origin,
         finalRouteCurrent: state.finalRouteCurrent,

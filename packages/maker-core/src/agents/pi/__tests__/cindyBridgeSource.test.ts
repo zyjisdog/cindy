@@ -24,6 +24,7 @@ import ts from 'typescript';
 import { describe, expect, it, vi } from 'vitest';
 
 import {
+  CINDY_BG_CMD_HINT,
   CINDY_BRIDGE_EXTENSION_SOURCE,
   CINDY_PI_BASH_DEFAULT_TIMEOUT_SECONDS,
   CINDY_PI_BASH_MAX_TIMEOUT_SECONDS,
@@ -3075,4 +3076,54 @@ it('leaves a direct tool alone when its required name is not the Cindy envelope'
     .rejects.toThrow(/write_file failed/);
   expect(requests).toHaveLength(1);
   expect(requests[0].params).toEqual({ name: 'write_file', arguments: { content: 'text' } });
+});
+
+describe('background command discovery', () => {
+  it('appends the run_command_background hint to both bash and powershell descriptions, and keeps the module-level hint in sync with the bridge source', () => {
+    const source = CINDY_BRIDGE_EXTENSION_SOURCE;
+    const occurrences = source.match(/CINDY_BG_CMD_HINT/g) ?? [];
+    expect(occurrences.length).toBeGreaterThanOrEqual(3);
+    expect(source.includes(CINDY_BG_CMD_HINT)).toBe(true);
+    expect(CINDY_BG_CMD_HINT).toContain(
+      'cindy_mcp_call_tool({server:"cindy_helper", tool:"call_tool", args:{name:"run_command_background", args:{command:"..."}}})',
+    );
+    expect(CINDY_BG_CMD_HINT).toContain('gh run view');
+  });
+
+  it('blocks the third same-turn identical shell call via the registered handler, resets per turn, and never parses command semantics', () => {
+    const source = CINDY_BRIDGE_EXTENSION_SOURCE;
+    const start = source.indexOf('const repeatCallCounts');
+    const end = source.indexOf("pi.on('tool_call', async", start);
+    expect(start).toBeGreaterThan(0);
+    expect(end).toBeGreaterThan(start);
+    const compiled = ts.transpileModule(source.slice(start, end), {
+      compilerOptions: { target: ts.ScriptTarget.ES2022 },
+    }).outputText;
+    const sandbox: any = { result: undefined as any, callbacks: [] as Array<[string, (event?: any) => any]> };
+    sandbox.pi = { on: (name: string, fn: (event?: any) => any) => sandbox.callbacks.push([name, fn]) };
+    runInNewContext(compiled + '\nresult = { onToolCall: callbacks[1][1], bumpTurn: callbacks[0][1], counts: repeatCallCounts };', sandbox);
+    expect(sandbox.callbacks.map(([name]: string) => name)).toEqual(['before_agent_start', 'tool_call']);
+    const onToolCall = sandbox.result.onToolCall as (event: any) => any;
+    const bumpTurn = sandbox.result.bumpTurn as () => void;
+    const run = (cmd: string, toolName = 'bash') => onToolCall({ toolName, input: { command: cmd } });
+    expect(run('gh run watch 12345678 --exit-status')).toBeUndefined();
+    expect(run('gh run watch 12345678 --exit-status')).toBeUndefined();
+    const third = run('gh run watch 12345678 --exit-status');
+    expect(third && third.block).toBe(true);
+    expect(third.reason).toContain('run_command_background');
+    expect(third.reason).toContain('cindy_mcp_call_tool');
+    expect(third.reason).toContain('rephrase');
+    expect(run('gh run watch 12345678 --exit-status')?.block).toBe(true);
+    expect(run('gh run watch  12345678  --exit-status ')?.block).toBe(true);
+    expect(run('gh run view 12345678')).toBeUndefined();
+    expect(run('sleep 60 && gh run view 12345678')).toBeUndefined();
+    expect(run('gh pr checks 7846')).toBeUndefined();
+    bumpTurn();
+    expect(sandbox.result.counts.size).toBe(0);
+    expect(run('gh run watch 12345678 --exit-status')).toBeUndefined();
+    expect(run('Get-Content log.txt', 'powershell')).toBeUndefined();
+    expect(onToolCall({ toolName: 'read', input: { command: 'x' } })).toBeUndefined();
+    expect(onToolCall({ toolName: 'bash', input: {} })).toBeUndefined();
+    expect(run('   ')).toBeUndefined();
+  });
 });

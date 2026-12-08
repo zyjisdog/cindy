@@ -537,6 +537,23 @@ describe('helper task workspace and SkillHub publication authorization', () => {
     expect(getDesktopClaudeReadOnlyAllowedTools()).not.toContain('mcp__cindy_helper__call_tool');
   });
 
+  it('reviews each background command invocation across payload representations', () => {
+    const input = { command: 'pnpm test', timeout_seconds: 600 };
+    for (const args of [input, JSON.stringify(input)]) {
+      expect(policy('run_command_background', args)).toBe('prompt-each-time');
+      for (const name of ['run_command_background', ' run_command_background ']) {
+        const params = { name, args };
+        for (const toolName of ['call_tool', undefined]) {
+          expect(policy(toolName, params)).toBe('prompt-each-time');
+          expect(policy(toolName, JSON.stringify(params))).toBe('prompt-each-time');
+        }
+      }
+    }
+    expect(getDesktopClaudeReadOnlyAllowedTools()).not.toContain(
+      'mcp__cindy_helper__run_command_background',
+    );
+  });
+
   it('reviews each move across progressive payload representations', () => {
     for (const working_dir of ['/project', null]) {
       for (const args of [

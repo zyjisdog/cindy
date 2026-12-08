@@ -1084,6 +1084,8 @@ function sendFailureMessage(result: AgentInputSendFailure): string {
 }
 
 const REMOTE_COMPAT_QUEUE_REFUSAL = 'REMOTE_COMPAT_MODE_UNSUPPORTED';
+const QUEUE_SNAPSHOT_PERSIST_RETRY_BUDGET = 6;
+const QUEUE_SNAPSHOT_PERSIST_RETRY_MAX_DELAY_MS = 5_000;
 const MAX_UNSENT_INPUTS = 4;
 type SnapshotQueueItem = AgentInputQueueSnapshotItem & { dispatchRefusal?: unknown };
 
@@ -1252,6 +1254,12 @@ export class AgentInputCoordinator {
   private readonly queuedRemoteCompatRefusals = new WeakSet<AgentInputQueuedMessage>();
   private readonly manualUiInputs = new WeakSet<AgentInputQueuedMessage>();
   private readonly priorityInputs = new WeakSet<AgentInputQueuedMessage>();
+  private readonly snapshotPersistedHooks = new WeakMap<
+    AgentInputQueuedMessage,
+    () => void | Promise<void>
+  >();
+  private readonly snapshotRetryAttempts = new Map<string, number>();
+  private readonly snapshotRetryTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly ownerManualCompanionFailoverItems = new WeakSet<AgentInputQueuedMessage>();
   private readonly localSessionReconnectTargets = new WeakMap<AgentInputQueuedMessage, Session>();
   private readonly restoredOrcaReports = new WeakSet<AgentInputQueuedMessage>();
@@ -2039,6 +2047,7 @@ export class AgentInputCoordinator {
       resumeRestorePausedQueue?: boolean;
       manualUiSend?: boolean;
       onDuplicate?: () => void;
+      onSnapshotPersisted?: () => void | Promise<void>;
       [startupInterruptedContinuation]?: true;
     },
     sharedReconnectTarget?: Session,
@@ -2056,6 +2065,7 @@ export class AgentInputCoordinator {
       return this.getProjection(sessionId);
     }
     item = stampHostAcceptedAt(item, state.clearBoundaryMs);
+    if (opts?.onSnapshotPersisted) this.snapshotPersistedHooks.set(item, opts.onSnapshotPersisted);
     if (opts?.manualUiSend && isManualUiOrigin(item.origin) && !item.autoResume && !item.originalSyntheticTrigger) {
       this.manualUiInputs.add(item);
     }
@@ -5143,7 +5153,10 @@ export class AgentInputCoordinator {
     this.maybePersistQueueSnapshot(sessionId);
   }
 
-  private computeQueueSnapshotItems(sessionId: string, state: SessionInputState): AgentInputQueueSnapshotItem[] {
+  private computeQueueSnapshotItems(sessionId: string, state: SessionInputState): {
+    items: AgentInputQueueSnapshotItem[];
+    sourceItems: AgentInputQueuedMessage[];
+  } {
     const active = state.activeTurn;
     const activeItem = (active?.batchItems ?? (active?.item ? [active.item] : [])).filter(item =>
       (this.orcaBatchDispatch.has(item) || (!active?.persisted && !active?.batchPersistedClientIds?.has(item.clientId))) &&
@@ -5160,9 +5173,11 @@ export class AgentInputCoordinator {
         : undefined;
       return receipts?.length ? { ...sanitized, ownedAttachmentReceipts: receipts } : sanitized;
     };
-    return [...queued, ...steeringReports]
+    const sourceItems: AgentInputQueuedMessage[] = [];
+    const result = [...queued, ...steeringReports]
       .filter((item) => !isSchedulerManagedInput(item) && !isRemoteExecBackgroundWakeupClientId(item.clientId))
       .map((item) => {
+        sourceItems.push(item);
         const sanitized = snapshotItem(item);
         const batchDispatch = this.orcaBatchDispatch.get(item);
         if (batchDispatch) sanitized.orcaBatchDispatch = batchDispatch;
@@ -5177,6 +5192,7 @@ export class AgentInputCoordinator {
         ...snapshotItem(item),
         unsentGeneration: generation,
       })));
+    return { items: result, sourceItems };
   }
 
   private maybePersistQueueSnapshot(sessionId: string): void {
@@ -5184,7 +5200,7 @@ export class AgentInputCoordinator {
     if (!this.restoredQueueSessions.has(sessionId)) return;
     const state = this.states.get(sessionId);
     if (!state) return;
-    const items = this.computeQueueSnapshotItems(sessionId, state);
+    const { items, sourceItems } = this.computeQueueSnapshotItems(sessionId, state);
     const orcaReportsStopped = state.orcaReportsStopped === true;
     const queuePausedByUser = items.length > 0 && state.queuePaused && !state.queuePausedByRestore;
     const json = JSON.stringify([items, orcaReportsStopped, queuePausedByUser]);
@@ -5195,12 +5211,58 @@ export class AgentInputCoordinator {
       : orcaReportsStopped
         ? this.deps.persistQueueSnapshot(sessionId, items, true)
         : this.deps.persistQueueSnapshot(sessionId, items);
-    if (result && typeof (result as Promise<void>).catch === 'function') {
-      (result as Promise<void>).catch(() => {
+    if (!result || typeof (result as Promise<void>).then !== 'function') {
+      this.notifySnapshotPersisted(sourceItems);
+      return;
+    }
+    (result as Promise<void>).then(
+      () => {
+        this.snapshotRetryAttempts.delete(sessionId);
+        const inFlight = this.snapshotRetryTimers.get(sessionId);
+        if (inFlight) clearTimeout(inFlight);
+        this.snapshotRetryTimers.delete(sessionId);
+        this.notifySnapshotPersisted(sourceItems);
+      },
+      () => {
         if (this.lastQueueSnapshotJson.get(sessionId) === json) {
           this.lastQueueSnapshotJson.delete(sessionId);
         }
-      });
+        const attempts = (this.snapshotRetryAttempts.get(sessionId) ?? 0) + 1;
+        this.snapshotRetryAttempts.set(sessionId, attempts);
+        if (attempts > QUEUE_SNAPSHOT_PERSIST_RETRY_BUDGET) return;
+        const timer = setTimeout(() => {
+          this.snapshotRetryTimers.delete(sessionId);
+          this.maybePersistQueueSnapshot(sessionId);
+        }, Math.min(250 * 2 ** (attempts - 1), QUEUE_SNAPSHOT_PERSIST_RETRY_MAX_DELAY_MS));
+        timer.unref?.();
+        const previous = this.snapshotRetryTimers.get(sessionId);
+        if (previous) clearTimeout(previous);
+        this.snapshotRetryTimers.set(sessionId, timer);
+      },
+    );
+  }
+
+  private notifySnapshotPersisted(items: readonly AgentInputQueueSnapshotItem[]): void {
+    for (const item of items) {
+      const hook = this.snapshotPersistedHooks.get(item as AgentInputQueuedMessage);
+      if (!hook) continue;
+      this.snapshotPersistedHooks.delete(item as AgentInputQueuedMessage);
+      try {
+        const outcome = hook();
+        if (outcome && typeof (outcome as Promise<void>).catch === 'function') {
+          (outcome as Promise<void>).catch((error: unknown) => {
+            log.warn('[agent-input] onSnapshotPersisted hook failed', {
+              clientId: item.clientId,
+              error: error instanceof Error ? error.message : String(error),
+            });
+          });
+        }
+      } catch (error) {
+        log.warn('[agent-input] onSnapshotPersisted hook failed', {
+          clientId: item.clientId,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
     }
   }
 

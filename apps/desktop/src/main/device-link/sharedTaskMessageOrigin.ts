@@ -1,4 +1,4 @@
-import { readMessageSourceGroup } from '@cindy/maker-shared/message-source';
+import { BGCMD_SCHEDULE_ID_PREFIX, readMessageSourceGroup } from '@cindy/maker-shared/message-source';
 import { queueItemVisibleText } from '@cindy/maker-shared/queue';
 import { projectMcpAppHistory } from '../mcp-apps/history.js';
 
@@ -13,6 +13,9 @@ function redactOriginForSharedGuest(origin: Record<string, unknown>): Record<str
       return origin.scheduleId === HOOK_SCHEDULE_ID_PREFIX && Object.keys(origin).length === 2
         ? null
         : { kind: 'scheduler', scheduleId: HOOK_SCHEDULE_ID_PREFIX };
+    }
+    if (typeof origin.scheduleId === 'string' && origin.scheduleId.startsWith(BGCMD_SCHEDULE_ID_PREFIX)) {
+      return { kind: 'scheduler', scheduleId: BGCMD_SCHEDULE_ID_PREFIX };
     }
     return Object.keys(origin).some((key) => key !== 'kind') ? { kind: 'scheduler' } : null;
   }

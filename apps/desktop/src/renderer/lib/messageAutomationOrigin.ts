@@ -16,7 +16,12 @@ export function toMessageAutomationOrigin(origin: unknown): MessageAutomationOri
   }
   if (!origin || typeof origin !== 'object') return undefined;
   const value = origin as Partial<StoredMessageOrigin> & Record<string, unknown>;
-  if (value.kind === 'scheduler') return value as MessageAutomationOrigin;
+  if (value.kind === 'scheduler') {
+    if (typeof value.scheduleId === 'string' && value.scheduleId.startsWith(BGCMD_SCHEDULE_ID_PREFIX)) {
+      return undefined;
+    }
+    return value as MessageAutomationOrigin;
+  }
   if (value.kind !== 'session' && value.kind !== 'orca') return undefined;
   const senderSessionId = readNonEmptyString(value.senderSessionId);
   const senderMessageClientId = senderSessionId
@@ -55,6 +60,7 @@ export function toMessageAutomationOrigin(origin: unknown): MessageAutomationOri
 }
 
 const HOOK_SCHEDULE_ID_PREFIX = 'hook:';
+const BGCMD_SCHEDULE_ID_PREFIX = 'bgcmd:';
 const HOOK_SCHEDULE_NAME_PREFIX = /^Hook\s*·\s*/;
 
 export function isHookSchedulerOrigin(origin: MessageAutomationOrigin | undefined): boolean {

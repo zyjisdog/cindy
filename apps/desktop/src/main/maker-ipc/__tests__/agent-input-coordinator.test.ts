@@ -24304,3 +24304,110 @@ describe('queue message hold (stop point)', () => {
     expect(h.coordinator.getProjection(sid).queuePaused).toBe(true);
   });
 });
+
+describe('queue snapshot persistence acknowledgement (#7846)', () => {
+  const setup = async () => {
+    const h = createHarness(), sid = 'persist-ack';
+    await h.coordinator.ensureQueueRestored(sid);
+    h.setRunning(true);
+    return { h, sid };
+  };
+
+  it('fires onSnapshotPersisted once the snapshot containing the item is written', async () => {
+    const { h, sid } = await setup();
+    let resolveWrite: () => void = () => {};
+    h.persistQueueSnapshot.mockImplementation(() => new Promise<void>((resolve) => { resolveWrite = resolve; }));
+    const persisted = vi.fn();
+    h.coordinator.enqueue(sid, makeItem('bg-report', 'done'), { onSnapshotPersisted: persisted });
+    await flush();
+    expect(persisted).not.toHaveBeenCalled();
+    expect(latestSnapshotClientIds(h.persistQueueSnapshot)).toContain('bg-report');
+    resolveWrite();
+    await flush();
+    expect(persisted).toHaveBeenCalledOnce();
+  });
+
+  it('does not fire when the write fails; fires after the bounded retry succeeds', async () => {
+    const { h, sid } = await setup();
+    h.persistQueueSnapshot.mockRejectedValueOnce(new Error('disk full'));
+    const persisted = vi.fn();
+    h.coordinator.enqueue(sid, makeItem('bg-report', 'done'), { onSnapshotPersisted: persisted });
+    await flush();
+    expect(persisted).not.toHaveBeenCalled();
+    h.persistQueueSnapshot.mockResolvedValue(undefined);
+    await vi.waitFor(() => expect(persisted).toHaveBeenCalledOnce(), { timeout: 4_000 });
+    expect(h.persistQueueSnapshot.mock.calls.length).toBeGreaterThanOrEqual(2);
+  });
+
+  it('gives up after the retry budget so the owner layer (startup reconcile) takes over', async () => {
+    const { h, sid } = await setup();
+    h.persistQueueSnapshot.mockRejectedValue(new Error('disk dead'));
+    const persisted = vi.fn();
+    vi.useFakeTimers({ toFake: ['setTimeout'] });
+    try {
+      h.coordinator.enqueue(sid, makeItem('bg-report', 'done'), { onSnapshotPersisted: persisted });
+      await flush();
+      const first = h.persistQueueSnapshot.mock.calls.length;
+      expect(first).toBe(1);
+      for (let attempt = 1; attempt <= 6; attempt += 1) {
+        await vi.advanceTimersByTimeAsync(Math.min(250 * 2 ** (attempt - 1), 5_000));
+        await flush();
+      }
+      expect(h.persistQueueSnapshot.mock.calls.length).toBe(first + 6);
+      await vi.advanceTimersByTimeAsync(60_000);
+      await flush();
+      expect(h.persistQueueSnapshot.mock.calls.length).toBe(first + 6);
+      expect(persisted).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('keeps the proof alive when the item starts dispatching before the write lands', async () => {
+    const { h, sid } = await setup();
+    const resolvers: Array<() => void> = [];
+    h.persistQueueSnapshot.mockImplementation(
+      () => new Promise<void>((resolve) => { resolvers.push(resolve); }),
+    );
+    const persisted = vi.fn();
+    h.coordinator.enqueue(sid, makeItem('bg-report', 'done'), { onSnapshotPersisted: persisted });
+    await flush();
+    h.setRunning(false);
+    h.coordinator.wakeSession(sid, 'idle');
+    await vi.waitFor(() => expect(h.sendToAgent).toHaveBeenCalledOnce());
+    await flush();
+    expect(persisted).not.toHaveBeenCalled();
+    resolvers[0]!();
+    await flush();
+    expect(persisted).toHaveBeenCalledOnce();
+  });
+
+  it('a committed route change does not void the proof for a queued item', async () => {
+    const { h, sid } = await setup();
+    const resolvers: Array<() => void> = [];
+    h.persistQueueSnapshot.mockImplementation(
+      () => new Promise<void>((resolve) => { resolvers.push(resolve); }),
+    );
+    const persisted = vi.fn();
+    h.coordinator.enqueue(sid, makeItem('bg-report', 'done'), { onSnapshotPersisted: persisted });
+    await flush();
+    h.coordinator.refreshQueuedRoute(sid, { model: 'new-model', providerId: 'new-provider' });
+    await flush();
+    resolvers[0]!();
+    await flush();
+    expect(persisted).toHaveBeenCalledOnce();
+  });
+
+  it('voids the hook when the item is removed from the queue before the write resolves', async () => {
+    const { h, sid } = await setup();
+    let resolveWrite: () => void = () => {};
+    h.persistQueueSnapshot.mockImplementation(() => new Promise<void>((resolve) => { resolveWrite = resolve; }));
+    const persisted = vi.fn();
+    h.coordinator.enqueue(sid, makeItem('bg-report', 'done'), { onSnapshotPersisted: persisted });
+    await flush();
+    h.coordinator.remove(sid, 'bg-report');
+    resolveWrite();
+    await flush();
+    expect(persisted).not.toHaveBeenCalled();
+  });
+});

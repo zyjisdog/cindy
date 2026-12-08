@@ -286,8 +286,13 @@ export function describeHandoffUserSource(message: Pick<HandoffSourceMessage, 'c
   const isHookOrigin = origin?.kind === 'scheduler'
     && typeof origin.scheduleId === 'string'
     && origin.scheduleId.startsWith('hook:');
+  const isBgcmdOrigin = origin?.kind === 'scheduler'
+    && typeof origin.scheduleId === 'string'
+    && origin.scheduleId.startsWith('bgcmd:');
   if (isHookOrigin) {
     if (im === undefined) parts.push('来自外部渠道');
+  } else if (isBgcmdOrigin) {
+    parts.push('由宿主后台命令回调发送');
   } else if (origin?.kind === 'scheduler') {
     parts.push(`由定时任务${formatSourceRef(origin.scheduleName, 'schedule_id', origin.scheduleId)} 触发`);
   } else if (origin?.kind === 'orca') {

@@ -44,6 +44,7 @@ import {
   placeAnsweredAsyncQuestionsAtReplies,
 } from '@cindy/maker-shared/interaction';
 import {
+  isBackgroundCommandSchedulerOrigin,
   isHookSchedulerOrigin,
   readMessageSourceDevice,
   readMessageSourceGroup,
@@ -1174,7 +1175,7 @@ function readAutomationOrigin(message: RemoteMessage): Pick<NormalizedRemoteMess
   const origin = readRecord(message.agentMeta?.origin);
   if (!origin || origin.kind !== 'scheduler') return {};
   const scheduleId = readString(origin.scheduleId);
-  if (isHookSchedulerOrigin(origin)) return {};
+  if (isHookSchedulerOrigin(origin) || isBackgroundCommandSchedulerOrigin(origin)) return {};
   if (!scheduleId) return { automationOrigin: {} };
   const scheduleName = readString(origin.scheduleName);
   return {

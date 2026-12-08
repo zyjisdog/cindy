@@ -274,6 +274,7 @@ export function getDesktopMcpToolApprovalPolicy(
     if (action === 'move_session' || action === 'publish_skill' || action === 'create_task_worktree') {
       return 'prompt-each-time';
     }
+    if (action === 'run_command_background') return 'prompt-each-time';
     if (action === 'manage_session_prs' && args?.action !== 'list') return 'prompt-each-time';
     if (action === 'move_teammate_home') return 'prompt-each-time';
     if (action === 'teammate_workspace_migration' && !['preview', 'status'].includes(String(args?.action))) return 'prompt-each-time';

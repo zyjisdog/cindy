@@ -22,6 +22,7 @@ import { createSessionToolCatalogExecutor } from '../maker-ipc/sessionToolCatalo
 import { updateProjectInfo } from '../localDb/ipc/projectAliases.js';
 import { deviceName } from '../device-link/deviceName';
 import { randomUUID } from 'node:crypto';
+import { onQuit } from '../lifecycle.js';
 import { permissionModeOrAsk } from '@cindy/maker-shared/permission-mode';
 import { gateBuiltinMcpProviders } from './provider-gate.js';
 import { createIMessageMcpServer } from './imessageMcpServer';
@@ -296,7 +297,45 @@ const feishuTransportFor = createFeishuTransportResolver({
   personalIm: feishuIm,
 });
 
+let backgroundCommandServiceSingleton: Promise<
+  import('../maker-host/background-commands.js').BackgroundCommandService
+> | null = null;
+let backgroundCommandQuitHookRegistered = false;
+async function getBackgroundCommandService(): Promise<
+  import('../maker-host/background-commands.js').BackgroundCommandService
+> {
+  if (!backgroundCommandServiceSingleton) {
+    if (!backgroundCommandQuitHookRegistered) {
+      backgroundCommandQuitHookRegistered = true;
+      onQuit('background-commands', async () => {
+        const service = await backgroundCommandServiceSingleton?.catch(() => null);
+        if (!service) return;
+        await service.flushTerminationReports().catch(() => {});
+        service.dispose();
+      }, 'async');
+    }
+    backgroundCommandServiceSingleton = import('../maker-host/background-commands.js').then(({ createBackgroundCommandService }) =>
+      createBackgroundCommandService({
+        enqueueReport: (req) =>
+          import('../maker-ipc/register.js').then((m) => m.enqueueSchedulerPrompt(req)),
+        resolveLogDir: () => ownerScopedUserDataPath('background-commands'),
+        logger: createLogger('mcp/background-commands'),
+      }));
+  }
+  return backgroundCommandServiceSingleton;
+}
+
+export function resetBackgroundCommandService(): void {
+  const pending = backgroundCommandServiceSingleton;
+  backgroundCommandServiceSingleton = null;
+  void pending?.then(async (service) => {
+    await service.flushTerminationReports().catch(() => {});
+    service.dispose();
+  });
+}
+
 export function createDesktopMcpProviders(deps: DesktopMcpProvidersDeps): LiziMcpProvider[] {
+  void getBackgroundCommandService().catch(() => {});
   setSessionPathAuthorizer((request) =>
     authorizeDesktopSessionPath(request, deps.getLiveSessionGrantState),
   );
@@ -1233,6 +1272,15 @@ export function createDesktopMcpProviders(deps: DesktopMcpProvidersDeps): LiziMc
         const plugin = getPluginHostToolCaller();
         const result = await executeTaskTags(request, { sessionId: callerSessionId }, plugin?.assertCurrent);
         return ['update', 'delete'].includes(request.action) ? { ...result, sessions: [] } : result;
+      },
+      backgroundCommands: async (request) => {
+        if (
+          request.sessionInstanceId
+          && deps.isCurrentLocalSessionInstance?.(request.sessionId, request.sessionInstanceId) === false
+        ) {
+          return { ok: false, errorCode: 'STALE_CALLER', message: 'This task instance is no longer current.' };
+        }
+        return (await getBackgroundCommandService()).start(request);
       },
       ...createProjectToolCallbacks({
         beginProjectImportWait: deps.beginProjectImportWait,

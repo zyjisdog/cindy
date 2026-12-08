@@ -1,5 +1,9 @@
-import { isAsyncQuestionReplyClientId } from '@cindy/maker-shared/interaction';
-import { forwardedRequestDisplayText, isHookSchedulerOrigin } from '@cindy/maker-shared/message-source';
+import { isAnsweredAsyncQuestionClientId, isAsyncQuestionReplyClientId } from '@cindy/maker-shared/interaction';
+import {
+  forwardedRequestDisplayText,
+  isBackgroundCommandSchedulerOrigin,
+  isHookSchedulerOrigin,
+} from '@cindy/maker-shared/message-source';
 import i18n from '@/i18n';
 import { isOrcaAutoBridgeBatch } from '@/lib/messageAutomationOrigin';
 import { isHiddenPendingQueueClientId, queueItemVisibleSource, queueItemVisibleText } from '@cindy/maker-shared/queue';
@@ -30,14 +34,17 @@ export function getPendingQueueRowPresentation(entry: QueuedMessage): PendingQue
   const origin = entry.origin;
   const isOrca = origin?.kind === 'orca';
   const isHookOrigin = isHookSchedulerOrigin(origin);
-  const isScheduler = origin?.kind === 'scheduler' && !isHookOrigin;
+  const isBgcmdOrigin = isBackgroundCommandSchedulerOrigin(origin);
+  const isScheduler = origin?.kind === 'scheduler' && !isHookOrigin && !isBgcmdOrigin;
   const isPlugin = !isOrca && origin?.kind !== 'scheduler' && Boolean(entry.sourcePlugin?.pluginId);
   const isSession = origin?.kind === 'session' && !isPlugin;
-  const isMachineGenerated = isOrca || isScheduler || isSession || isPlugin || isHookOrigin;
+  const isMachineGenerated =
+    isOrca || isScheduler || isSession || isPlugin || isHookOrigin || isBgcmdOrigin;
   const isSyntheticTrigger = entry.text.startsWith(UI_ACTION_TRIGGER_PREFIX);
   const isHiddenQueueItem = isHiddenPendingQueueClientId(entry.clientId);
   const isContinueTrigger =
     entry.text === CONTINUE_AFTER_APP_EXIT_PROMPT || entry.text === CONTINUE_AFTER_ERROR_PROMPT;
+  const usesMachineVisibleText = isScheduler || isSession || isPlugin || isBgcmdOrigin;
   const isPendingEnqueue = entry.isPendingEnqueue === true;
 
   return {
@@ -61,15 +68,17 @@ export function getPendingQueueRowPresentation(entry: QueuedMessage): PendingQue
     senderBotId: isSession && origin?.kind === 'session' ? (origin.senderBotId ?? null) : null,
     displayText: isOrca
       ? (origin.displayText ?? entry.text)
-      : isScheduler || isSession || isPlugin
-        ? (isSession ? forwardedRequestDisplayText(queueItemVisibleText(entry)) : queueItemVisibleText(entry))
+      : usesMachineVisibleText
+        ? isSession
+          ? forwardedRequestDisplayText(queueItemVisibleText(entry))
+          : queueItemVisibleText(entry)
         : entry.chatMessage.quotesEncoded === true
           ? stripChatQuoteMarkerLines(entry.text)
           : isAsyncQuestionReplyClientId(entry.clientId)
             ? queueItemVisibleText(entry)
             : entry.text,
     rangedSourceText:
-      isScheduler || isSession || isPlugin
+      usesMachineVisibleText
         ? (() => {
             const source = queueItemVisibleSource(entry);
             return source.replaceRanges ? source.text : null;

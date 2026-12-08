@@ -274,6 +274,7 @@ function asRecord(value: unknown): Record<string, unknown> | undefined {
 }
 
 export const HOOK_SCHEDULE_ID_PREFIX = 'hook:';
+export const BGCMD_SCHEDULE_ID_PREFIX = 'bgcmd:';
 
 export function isHookSchedulerOrigin(origin: unknown): boolean {
   const record = asRecord(origin);
@@ -281,6 +282,15 @@ export function isHookSchedulerOrigin(origin: unknown): boolean {
     record?.kind === 'scheduler' &&
     typeof record.scheduleId === 'string' &&
     record.scheduleId.startsWith(HOOK_SCHEDULE_ID_PREFIX)
+  );
+}
+
+export function isBackgroundCommandSchedulerOrigin(origin: unknown): boolean {
+  const record = asRecord(origin);
+  return (
+    record?.kind === 'scheduler' &&
+    typeof record.scheduleId === 'string' &&
+    record.scheduleId.startsWith(BGCMD_SCHEDULE_ID_PREFIX)
   );
 }
 
@@ -470,7 +480,7 @@ export function messageSourceIdEntries(meta: unknown): MessageSourceIdEntry[] {
     const sessionId = readString(origin, 'senderSessionId');
     return sessionId ? [{ kind: 'session', id: sessionId }] : [];
   }
-  if (origin?.kind === 'scheduler' && !isHookSchedulerOrigin(origin)) {
+  if (origin?.kind === 'scheduler' && !isHookSchedulerOrigin(origin) && !isBackgroundCommandSchedulerOrigin(origin)) {
     const scheduleId = readString(origin, 'scheduleId');
     return scheduleId ? [{ kind: 'automation', id: scheduleId }] : [];
   }

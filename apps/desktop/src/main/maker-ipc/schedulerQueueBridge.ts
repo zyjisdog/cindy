@@ -39,7 +39,9 @@ export interface SchedulerQueuedPromptRequest {
   onPersistedFailure?: (message: string, recovering: boolean) => void;
   onAccepted: (queuedPermissions?: { permissionMode?: string; planMode?: boolean }) => void | Promise<void>;
   onAcceptedRollback?: () => void | Promise<void>;
+  onAcceptedCommit?: () => void | Promise<void>;
   onDiscarded?: () => void;
+  onSnapshotPersisted?: () => void | Promise<void>;
 }
 
 export type SchedulerEnqueueResult = { clientId: string; queuedBehindBusy?: boolean } | { duplicate: true } | { retry: true };
@@ -73,6 +75,8 @@ interface SchedulerQueueBridgeDeps<Meta> {
     inheritTargetPlanMode?: boolean; meta: NonNullable<Meta>; dbRow: SessionRowSnapshot;
     onAccepted: SchedulerQueuedPromptRequest['onAccepted'];
     onAcceptedRollback?: SchedulerQueuedPromptRequest['onAcceptedRollback'];
+    onAcceptedCommit?: SchedulerQueuedPromptRequest['onAcceptedCommit'];
+    onSnapshotPersisted?: SchedulerQueuedPromptRequest['onSnapshotPersisted'];
     origin: SchedulerQueuedPromptRequest['origin'];
     manualUiSend?: boolean;
   }): Promise<void>;
@@ -198,6 +202,8 @@ export function createSchedulerQueueBridge<Meta>(deps: SchedulerQueueBridgeDeps<
           dbRow,
           onAccepted,
           onAcceptedRollback: req.onAcceptedRollback,
+          onAcceptedCommit: req.onAcceptedCommit,
+          onSnapshotPersisted: req.onSnapshotPersisted,
           origin: req.origin,
           manualUiSend: true,
         });
