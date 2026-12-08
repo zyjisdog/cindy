@@ -22,7 +22,7 @@ import {
 import { bindSessionUsageAccount } from '../usage/sessionUsageOwner.js';
 import { readContextRecoverySessionWithPorts, classifyCodexHistoryWithPorts, commitContextRecoveryWithPorts, replayContextRecoveryWithPorts, contextRecoveryRebuilt } from './contextRecoveryAssembly.js';
 import { desktopContextRecoveryAbortSignal } from './contextRecoveryAssembly.desktop.js';
-import { createSessionContextWindowBudgetReconcile } from './sessionContextWindowBudgetReconcile.js';
+import { createSessionContextWindowBudgetReconcile, type SessionContextWindowBudgetChange } from './sessionContextWindowBudgetReconcile.js';
 import { appliedContextWindowBudgets, pendingSessionContextWindowBudgetReconciles } from './sessionContextWindowBudgetState.js';
 import {
   bindSessionSubscriptionAccount,
@@ -320,7 +320,8 @@ import { readSshCodexModelList } from '../remote-ssh/codex-model-list.js';
 import { prepareCodexCustomContextCatalog } from '../maker-host/codex-custom-context-catalog.js';
 import { resolveConnectedDefaultProviderIdForModel } from '../maker-host/provider-route.js';
 import { bindGroupFastPolicy } from '../provider-group/fastPolicyRuntime.js';
-import { resolveConfiguredContextWindow, resolveDesktopHandoffWindow, contextWindowBudgetChangesEffectiveWindow, resolveDesktopModelContextProviderId, resolveSessionContextWindowBounds, readStoredSessionContextWindowBudget, applySessionContextWindowBudgetToCreateOpts } from '../maker-host/model-context-settings.js';
+import { resolveConfiguredContextWindow, resolveDesktopHandoffWindow, contextWindowBudgetChangesEffectiveWindow, resolveDesktopModelContextProviderId, resolveSessionContextWindowBounds, readStoredSessionContextWindowBudget, readEffectiveStoredContextWindowBudget, applySessionContextWindowBudgetToCreateOpts } from '../maker-host/model-context-settings.js';
+import { readBotContextWindowBudget } from '../maker-host/bot-context-budget.js';
 import { isSessionContextWindowBudgetCustomized, readSessionContextWindowBudget } from '../maker-host/session-context-budget-store.js';
 import { MAX_CONTEXT_WINDOW_BUDGET, MIN_CONTEXT_WINDOW_BUDGET } from '../../shared/sessionContextWindowBudget.js';
 import { getCodexHome } from '../maker-host/auth-adapters.js';
@@ -998,6 +999,7 @@ import { configureBotCanonicalReplacementCoordinator } from './botCanonicalRepla
 import { configureBotModelSelectionCoordinator, createBotModelSelectionCoordinator } from './botModelSelectionCoordinator.js';
 import { botSessionInputBlockReason, isShadowedCompanionSession, SHADOWED_COMPANION_INPUT_MESSAGE } from './botSessionInputGuard.js';
 import { configureBotRuntimeEpochRefreshRequest } from './botRuntimeEpochRefreshSignal.js';
+import { configureBotContextWindowBudgetApply } from './botContextWindowBudgetSignal.js';
 import { createGitSnapshotCoordinator } from '../maker-host/git-snapshot-host.js';
 import {
   cancelCodexAuthModeChange,
@@ -5708,12 +5710,12 @@ export function readLocalTaskQueuePaused(sessionId: string): boolean | undefined
 let contextOverflowRolloverHolder: ReturnType<typeof createContextOverflowRollover> | null = null;
 
 let sessionContextWindowBudgetApplier:
-  | ((sessionId: string, change: { previous: number | null; next: number | null }) => Promise<void>)
+  | ((sessionId: string, change: SessionContextWindowBudgetChange) => Promise<void>)
   | null = null;
 
 export async function applySessionContextWindowBudgetChange(
   sessionId: string,
-  change: { previous: number | null; next: number | null },
+  change: SessionContextWindowBudgetChange,
 ): Promise<void> {
   await sessionContextWindowBudgetApplier?.(sessionId, change);
 }
@@ -7893,10 +7895,14 @@ export function registerMakerIpc(maker: Maker, options: RegisterMakerIpcOptions)
   };
   configureAdditionalModelRuntime({ pricingChanged: broadcastReferenceModelPricing, refreshTools: async () => { await refreshCodexMcpEnvironment({ restartCodex: restartCodexAfterAuthModeChange, shutdownCodexEnvironment, onDeferred: () => deferredCodexRestartHolder?.schedule('Codex Browser capability routing changed'), logger: log }); }, refreshContext: () => refreshContextSettings(), accessChanged: () => { broadcastToAllWindows(MAKER_PUSH.PROVIDER_CHANGED, {}); } });
   const contextWindowBudgetReconcile = createSessionContextWindowBudgetReconcile({
-    getMakerIfReady, readStoredSessionContextWindowBudget, contextWindowBudgetChangesEffectiveWindow,
+    getMakerIfReady, readStoredSessionContextWindowBudget: readEffectiveStoredContextWindowBudget,
+    readBotContextWindowBudget,
+    contextWindowBudgetChangesEffectiveWindow,
     getPendingCredentialSwitchTarget, registerPendingCredentialSwitchForSession, runtimeMutationDeps, log,
   });
   sessionContextWindowBudgetApplier = contextWindowBudgetReconcile.sessionContextWindowBudgetApplier;
+  configureBotContextWindowBudgetApply((sessionId, change) =>
+    applySessionContextWindowBudgetChange(sessionId, { ...change, source: 'bot' }));
   const { replayPendingSessionContextWindowBudgetUnderLock } = contextWindowBudgetReconcile;
 
   setModelContextRuntimeRefreshListener(() => {
@@ -25836,7 +25842,7 @@ export function registerMakerIpc(maker: Maker, options: RegisterMakerIpcOptions)
     markRemoteSettingPersistedInsideHandler,
     getDesktopProviderService,
     resolveConfiguredContextWindow,
-    readStoredSessionContextWindowBudget,
+    readStoredSessionContextWindowBudget: readEffectiveStoredContextWindowBudget,
     listSshCodexProviders,
     getCodexProxyAuthInjectionState,
     recordSessionContextSnapshot,
