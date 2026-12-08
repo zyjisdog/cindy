@@ -290,6 +290,7 @@ beforeEach(() => {
   }));
   mocks.getMaker.mockReturnValue({
     getSession: vi.fn((id: string) => harnesses.get(id)?.session),
+    readLatestStartupUserPrompt: vi.fn(async () => ({ status: 'ok', userPrompt: undefined, generation: 0 })),
     on: vi.fn(() => () => undefined),
     recyclePiRuntimeIfResourcesDrifted: vi.fn(async () => false),
     createSession: vi.fn(async (args: { id?: string }) => {
@@ -872,6 +873,7 @@ describe('turnRunner: connection handed to a companion bot', () => {
       createSession: base.createSession,
       recyclePiRuntimeIfResourcesDrifted: vi.fn(async () => false),
       getSession: vi.fn((id: string) => live ?? harnesses.get(id)?.session),
+      isIsolatedBotSession: vi.fn(() => true),
       on: vi.fn((listener: (event: MakerEvent) => void) => {
         listeners.push(listener);
         return () => undefined;
@@ -923,6 +925,8 @@ describe('turnRunner: connection handed to a companion bot', () => {
     };
     mocks.getMaker.mockReturnValue({
       recyclePiRuntimeIfResourcesDrifted: vi.fn(async () => false),
+      isIsolatedBotSession: vi.fn(() => true),
+      readLatestStartupUserPrompt: vi.fn(async () => ({ status: 'ok', userPrompt: undefined, generation: 0 })),
       createSession: vi.fn(async (args: { id?: string }) => {
         if (args.id === 'mimi-main' && live === null) {
           live = rebuilt.session;

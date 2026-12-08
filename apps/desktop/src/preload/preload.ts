@@ -2,6 +2,7 @@ import { HOST_CLIENT_MODE_ARGUMENT } from '../shared/windowSlashCommands';
 import { parseSettingsNavigationTarget, type SettingsNavigationTarget } from '@cindy/maker-shared/settings-navigation';
 import type { HostConnectionState } from '@cindy/maker-shared/host-event-stream';
 import { APP_PREFERENCE_REQUEST, APP_PREFERENCE_REPLY, APP_SETTINGS_CHANGED, type AppPreferenceControlBridge } from '../shared/appPreferenceControl.js';
+import { USER_PROMPT_MUTATED, type UserPromptRuntimeBridge } from '../shared/userPromptRuntime.js';
 import { cloudWindowBridges } from './cloudBridges';
 import type { VoiceConversationApi } from '../shared/voiceConversation';
 import { PERFORMANCE_TRACE_CHANNEL, PERFORMANCE_TRACE_EVENTS_CHANNEL, PERFORMANCE_TRACE_STATE_CHANNEL, type PerformanceTraceAPI, type PerformanceTraceState } from '../shared/performanceTrace';
@@ -1183,6 +1184,10 @@ contextBridge.exposeInMainWorld('electronAPI', {
     },
     reply: (reply) => ipcRenderer.send(APP_PREFERENCE_REPLY, reply),
   } satisfies AppPreferenceControlBridge,
+  userPromptRuntime: {
+    mutated: (): Promise<{ requested: number; deferred: number; failed: number }> =>
+      ipcRenderer.invoke(USER_PROMPT_MUTATED),
+  } satisfies UserPromptRuntimeBridge,
   localAgent: {
     onConfirmation: (listener: (request: import('../shared/localAgent').LocalAgentConfirmation) => void): (() => void) => {
       const receive = (_event: Electron.IpcRendererEvent, request: import('../shared/localAgent').LocalAgentConfirmation) => listener(request);
