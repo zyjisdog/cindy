@@ -95,8 +95,6 @@ it('rechecks owner scope after acquiring a lease and releases it if the task cha
   expect(grants.mock.calls.map(c => c[0])).toEqual(['acquire', 'release']);
 });
 
-// PR #15827 review (P1): the resident executor was attached at the outermost hook, so a
-// scheduler on the wrong computer started the script before any host check ran.
 it('gates the resident executor behind the same host check as fire', async () => {
   const fired = vi.fn(async () => ({ sessionId: 'synthetic' }));
   const started = vi.fn(async () => {});
@@ -108,6 +106,7 @@ it('gates the resident executor behind the same host check as fire', async () =>
     config: {} as never,
     signal,
   });
+  const selection = (isPrimary: boolean) => async () => ({ selected: true, isPrimary, deviceName: isPrimary ? 'This Mac' : 'Studio' });
 
   const offline = withPluginAutomationHost(runner);
   await offline.ensureResidentExecutor!(input({ primaryHostKey: 'public/cindy-house' }));
@@ -118,8 +117,36 @@ it('gates the resident executor behind the same host check as fire', async () =>
   await remote.ensureResidentExecutor!(input({ modelAgentDeviceId: 'studio' }));
   expect(started).not.toHaveBeenCalled();
 
-  await remote.ensureResidentExecutor!(input({ primaryHostKey: undefined }));
-  await remote.ensureResidentExecutor!(input({}));
-  expect(started).toHaveBeenCalledTimes(2);
-  expect(released).toHaveBeenCalledTimes(2);
+  const follower = withPluginAutomationHost(runner, () => ({ run: async () => ({ granted: true, validForMs: 60_000 }), read: selection(false) }));
+  await follower.ensureResidentExecutor!(input({}));
+  expect(started).not.toHaveBeenCalled();
+
+  const unreachable = withPluginAutomationHost(runner, () => ({
+    run: async () => ({ granted: true, validForMs: 60_000 }),
+    read: async () => { throw new Error('offline'); },
+  }));
+  await unreachable.ensureResidentExecutor!(input({ primaryHostKey: 'public/cindy-house' }));
+  expect(started).toHaveBeenCalledTimes(1);
+
+  const primary = withPluginAutomationHost(runner, () => ({ run: async () => ({ granted: true, validForMs: 60_000 }), read: selection(true) }));
+  await primary.ensureResidentExecutor!(input({}));
+  await primary.ensureResidentExecutor!(input({ primaryHostKey: undefined }));
+  expect(started).toHaveBeenCalledTimes(3);
+  expect(released).toHaveBeenCalledTimes(3);
+});
+
+it('stops a local resident executor when the host lease is denied', async () => {
+  const fired = vi.fn(async () => ({ sessionId: 'synthetic' }));
+  const released = vi.fn(async () => {});
+  const guard = withPluginAutomationHost({ fire: fired, releaseResidentExecutor: released }, () => ({
+    run: async () => ({ granted: false }),
+    read: async () => ({ selected: true, isPrimary: false, deviceName: 'Studio' }),
+  }));
+
+  expect(await guard.fire({ ...schedule, lifecycle: 'resident' }, context())).toMatchObject({ skipped: true });
+  expect(released).toHaveBeenCalledOnce();
+
+  expect(await guard.fire({ ...schedule, lifecycle: 'oneshot' }, context())).toMatchObject({ skipped: true });
+  expect(released).toHaveBeenCalledOnce();
+  expect(fired).not.toHaveBeenCalled();
 });

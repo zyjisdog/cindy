@@ -1,11 +1,3 @@
-/**
- * 跨语言协议常驻验收:scheduler-host/python-client 的权威 Python 客户端
- * (protocol.py / maker_client.py / demo.py)对接真实 ScriptScheduleRunner,
- * 锁住 cindy-script/1 两端实现的兼容性(帧格式、UTF-8、stdout 纪律、
- * 能力降级)。协议或模板任何一端改动破坏兼容,这里先红。
- *
- * 机器上没有可用的 python 时整组 skip(不阻塞无 Python 的 CI 环境)。
- */
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { cpSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -36,8 +28,6 @@ afterAll(() => {
 });
 
 function detectPython(): { command: string; executable: string } | null {
-  // Windows: pyenv shim is a .bat, which spawnSync cannot start without a shell;
-  // cmd re-splits arguments, so the probe runs from a file instead of `-c` code.
   const useShell = process.platform === 'win32';
   const probeFile = path.join(tmp, 'python-probe.py');
   writeFileSync(probeFile, 'import json, sys\nprint(json.dumps(sys.executable))\n', 'utf8');
@@ -125,11 +115,6 @@ async function waitFor(predicate: () => boolean, timeoutMs = 10_000): Promise<vo
   }
 }
 
-/**
- * 释放测试子进程：失败路径（waitFor 超时等）可能让常驻 Python 进程仍在运行，
- * 必须先终止并等 close（stdio 句柄释放），afterAll 才能清理工作目录；
- * Windows 上句柄未释放会导致目录删除 EBUSY。
- */
 async function disposeChild(child: ChildProcess): Promise<void> {
   if (child.exitCode === null && child.signalCode === null) child.kill();
   await new Promise<void>((resolve) => {
@@ -316,12 +301,6 @@ describe.skipIf(!PYTHON)('script automation Python client', () => {
   }, 30_000);
 });
 
-/**
- * 持续运行(resident)跨语言验收:假宿主(本测试)驱动真实 Python 客户端的
- * run_events 事件循环——ready 声明、event/event_result 往返、state 读写
- * 跨语言参数、cancel 应答、自动心跳、stop 后干净退出。宿主侧编解码由
- * scriptProtocol.test.ts 单测锁定;监督器接管真实 Runner 驱动后再补全链路。
- */
 describe.skipIf(!PYTHON)('resident Python client event loop', () => {
   it('readies, serves events with state roundtrip, answers cancel, beats, and exits cleanly on stop', async () => {
     for (const file of ['protocol.py', 'maker_client.py']) {
@@ -375,10 +354,9 @@ describe.skipIf(!PYTHON)('resident Python client event loop', () => {
         try {
           frame = JSON.parse(line) as Record<string, unknown>;
         } catch {
-          continue; // 协议外杂音:由宿主纪律单测负责,这里忽略
+          continue;
         }
         frames.push(frame);
-        // 能力调用与帧到达共用同一个拼接出口：跨块帧在这里已经完整，不会再被丢。
         answerCalls(frame);
         const matched = waiters.findIndex((w) => w.predicate(frame));
         if (matched !== -1) {
@@ -459,7 +437,6 @@ describe.skipIf(!PYTHON)('resident Python client event loop', () => {
       const done3 = await nextFrame((f) => f.type === 'event_result' && f.seq === 3, 10_000);
       expect(done3.ok).toBe(true);
       expect(String(done3.summary)).toContain('tick 3');
-      // seq=2 的 handler 完成了写入才被记取消(协作取消不打断已发生的副作用)，游标可能是 1 或 2
       expect(String(done3.summary)).toMatch(/'last': [12]/);
 
       await nextFrame((f) => f.type === 'heartbeat', 8_000);
@@ -468,7 +445,6 @@ describe.skipIf(!PYTHON)('resident Python client event loop', () => {
         child.once('exit', (code) => resolve(code));
       });
       send({ type: 'stop', reason: 'test done' });
-      // spec §stop：收到 stop 后必须发出最终 complete 再退出（P1-3 守卫）
       const finalComplete = await nextFrame((f) => f.type === 'complete', 8_000);
       expect(String(finalComplete.resultText ?? '')).toBeTruthy();
       const exitCode = await Promise.race([
@@ -512,7 +488,6 @@ describe.skipIf(!PYTHON)('resident Python client event loop', () => {
       const exited = new Promise<number | null>((resolve) => {
         child.once('exit', (code) => resolve(code));
       });
-      // 宿主发完 start 立即 EOF：call 的挂起登记必须在超时前被 fail-fast 清掉
       child.stdin?.write(`${JSON.stringify({
         protocol: 'cindy-script/1',
         type: 'start',
@@ -533,8 +508,6 @@ describe.skipIf(!PYTHON)('resident Python client event loop', () => {
 
   it('marks a None handler result as quiet so empty ticks do not produce unread', async () => {
     if (!PYTHON) return;
-    // PR #15827 review (P2)：None 是「安静成功」的约定写法；只回 ok 不回 quiet，
-    // 宿主就会把每次空跑当有结果计入未读。
     for (const file of ['protocol.py', 'maker_client.py']) {
       cpSync(path.join(PYTHON_CLIENT_DIR, file), path.join(tmp, file));
     }
@@ -564,7 +537,6 @@ describe.skipIf(!PYTHON)('resident Python client event loop', () => {
           try {
             frames.push(JSON.parse(line) as Record<string, unknown>);
           } catch {
-            // 协议外杂音忽略
           }
         }
       });
@@ -622,7 +594,6 @@ describe.skipIf(!PYTHON)('resident Python client event loop', () => {
           try {
             frames.push(JSON.parse(line) as Record<string, unknown>);
           } catch {
-            // 杂音忽略
           }
         }
       });
@@ -650,7 +621,6 @@ describe.skipIf(!PYTHON)('resident Python client event loop', () => {
         }, 10_000);
       });
       expect(frames.some((f) => f.type === 'ready'), JSON.stringify(frames)).toBe(true);
-      // 宿主死亡（EOF）：读线程发现 EOF 后停机，不发 complete/event_result（tasks 3.2 守卫）
       child.stdin?.end();
       const exitCode = await Promise.race([
         exited,
@@ -697,7 +667,6 @@ describe.skipIf(!PYTHON)('resident Python client event loop', () => {
           try {
             frames.push(JSON.parse(line) as Record<string, unknown>);
           } catch {
-            // 杂音忽略
           }
         }
       });
@@ -759,7 +728,6 @@ describe.skipIf(!PYTHON)('resident Python client event loop', () => {
           try {
             frames.push(JSON.parse(line) as Record<string, unknown>);
           } catch {
-            // 杂音忽略
           }
         }
       });

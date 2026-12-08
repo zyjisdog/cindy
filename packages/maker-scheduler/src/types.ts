@@ -84,42 +84,21 @@ export interface ScriptExecutionConfig {
   capabilities: ScriptCapability[];
 }
 
-/**
- * 运行方式。
- * - 'oneshot'（缺省）：到点冷启动跑一轮，跑完即止，既有行为；
- * - 'resident'：持续运行 —— 到点 / Webhook / 手动运行都变成「给常驻执行体投递
- *   一个事件」，执行体由运行器保活，跨触发保持内存状态。第一期仅限脚本执行
- *   （spec「准入条件」；AI 任务的执行体保活等对话型保温立项后再放开）。
- */
 export type ScheduleLifecycle = 'oneshot' | 'resident';
 
-/**
- * 系统挂起缺口阈值（ms）：tick 间隔超过它视为刚从睡眠恢复，先对齐活性再判超时。
- * 引擎与执行体监督器共用这一个来源，避免两边口径漂移。
- */
 export const SCHEDULER_SUSPEND_GAP_MS = 30_000;
 
-/** 持续运行阈值配置；全部可省，生效值按 {@link RESIDENT_CONFIG_DEFAULTS} 补齐。 */
 export interface ScheduleResidentConfig {
-  /** 心跳间隔（执行体 → 宿主）。 */
   heartbeatIntervalMs?: number;
-  /** 心跳超时：连续缺席超过它即判失活。必须 ≥ heartbeatIntervalMs。 */
   heartbeatTimeoutMs?: number;
-  /** 启动硬上限：握手 + 首个 ready 在它之内未完成即启动失败。 */
   startTimeoutMs?: number;
-  /** 事件硬上限：单个事件的处理（含保证已启动）在它之内未完成即失败收尾。 */
   eventHardCapMs?: number;
-  /** 停止宽限：放掉执行体时给它自行收尾的时间，超时后按进程树强杀。 */
   stopGraceMs?: number;
-  /** 每小时自动重启上限，超过即熔断。 */
   maxRestartsPerHour?: number;
-  /** 熔断冷却：熔断后至少等多久才允许再次自动拉起。 */
   breakerCooldownMs?: number;
-  /** 常驻进程内存上限（RSS，MB），超限按失活处置。 */
   memoryLimitMb?: number;
 }
 
-/** 持续运行阈值默认值 —— 唯一事实来源；界面与 Agent 工具的「有效值」展示从这里读。 */
 export const RESIDENT_CONFIG_DEFAULTS: Required<ScheduleResidentConfig> = {
   heartbeatIntervalMs: 10_000,
   heartbeatTimeoutMs: 60_000,
@@ -131,7 +110,6 @@ export const RESIDENT_CONFIG_DEFAULTS: Required<ScheduleResidentConfig> = {
   memoryLimitMb: 256,
 } as const;
 
-/** 阈值字段清单与各自合法区间 —— 归一化与界面/工具校验共用同一份。 */
 export const RESIDENT_CONFIG_KEYS = [
   'heartbeatIntervalMs',
   'heartbeatTimeoutMs',
@@ -156,12 +134,10 @@ const RESIDENT_CONFIG_RANGES: Record<ScheduleResidentConfigKey, { min: number; m
   memoryLimitMb: { min: 32, max: 4_096, integer: true },
 };
 
-/** 按默认值补齐为生效配置 —— 所有消费方（引擎 / 界面 / Agent 工具）统一从这里读。 */
 export function resolveResidentConfig(config?: ScheduleResidentConfig | null): Required<ScheduleResidentConfig> {
   return { ...RESIDENT_CONFIG_DEFAULTS, ...(config ?? {}) };
 }
 
-/** 两份生效配置是否完全一致（修改路径判断「阈值变了」用）。 */
 export function residentConfigEquals(
   a: Required<ScheduleResidentConfig>,
   b: Required<ScheduleResidentConfig>,
@@ -169,11 +145,6 @@ export function residentConfigEquals(
   return RESIDENT_CONFIG_KEYS.every((key) => a[key] === b[key]);
 }
 
-/**
- * 归一化阈值配置：undefined = 未提供；null = 清空（JSON 边界）；对象逐键校验
- * 范围与相互约束，非法值抛错并指出字段，未知键忽略。与 normalizePreRunPlugin
- * 同风格（spec「阈值配置与默认值」）。
- */
 export function normalizeScheduleResidentConfig(value: unknown): ScheduleResidentConfig | null | undefined {
   if (value === undefined) return undefined;
   if (value === null) return null;
@@ -201,30 +172,17 @@ export function normalizeScheduleResidentConfig(value: unknown): ScheduleResiden
     throw new Error('Invalid resident config: heartbeatTimeoutMs must be >= heartbeatIntervalMs');
   }
   if (resolved.eventHardCapMs < resolved.startTimeoutMs) {
-    // 相互约束（review P2-7 采纳）：启动等待预算必须落在单个事件硬上限之内，两类等待口径不能倒挂。
     throw new Error('Invalid resident config: eventHardCapMs must be >= startTimeoutMs');
   }
   return result;
 }
 
-/**
- * 归一化运行方式：undefined / null → 'oneshot'（既有行为不变）；只认两个合法
- * 值，其余抛错并指出字段（spec「运行方式与缺省」）。
- */
 export function normalizeScheduleLifecycle(value: unknown): ScheduleLifecycle {
   if (value === undefined || value === null) return 'oneshot';
   if (value === 'oneshot' || value === 'resident') return value;
   throw new Error(`Invalid schedule lifecycle: ${String(value)}`);
 }
 
-/**
- * 'aborted': 用户暂停/删除计划，或调度器 stop（切账号/退出）主动中断。
- * 视为终态；落库时自带 readAt（不是用户要处理的失败，不产生未读红点）。
- * 'interrupted': app 关闭/崩溃时残留为 'running' 的 run，下次启动时由
- * Scheduler.start() 统一改写为本状态，区别于用户主动 abort。视为终态。
- * 'skipped': 前置检查脚本（preRunHook）exit 2 拦截，本轮未启动 agent。
- * 视为终态；落库时自带 readAt（生而已读，不产生未读红点）。
- */
 export type RunStatus = 'running' | 'success' | 'failed' | 'aborted' | 'interrupted' | 'skipped';
 export type JobType = 'prompt' | 'issue-triage';
 
@@ -412,15 +370,8 @@ export interface Schedule {
   silentWhenIdle?: boolean;
   executionMode?: ScheduleExecutionMode;
   scriptConfig?: ScriptExecutionConfig;
-  /** 运行方式；缺省 = 'oneshot'（跑完即止，既有行为）。详见 ScheduleLifecycle。 */
   lifecycle?: ScheduleLifecycle;
-  /** 持续运行阈值配置；undefined/null = 全部用默认值。详见 ScheduleResidentConfig。 */
   residentConfig?: ScheduleResidentConfig | null;
-  /**
-   * 前置检查脚本。undefined = 未配置，完全走原有流程（零行为变化）。
-   * 详见 PreRunHookConfig。
-   */
-  /** null disables earlier command-based detection; absence preserves older schedules. */
   prTrigger?: import('./pr-trigger.js').SchedulePrTrigger | null;
   preRunHook?: PreRunHookConfig;
   webhookTrigger?: ScheduleWebhookTrigger;
@@ -526,16 +477,8 @@ export interface CreateScheduleInput {
   silentWhenIdle?: boolean;
   executionMode?: ScheduleExecutionMode;
   scriptConfig?: ScriptExecutionConfig | null;
-  /** 运行方式；缺省 = 'oneshot'。详见 Schedule.lifecycle。 */
   lifecycle?: ScheduleLifecycle;
-  /** 持续运行阈值配置；null/缺省 = 全部用默认值。详见 ScheduleResidentConfig。 */
   residentConfig?: ScheduleResidentConfig | null;
-  /**
-   * 前置检查脚本；undefined = 不启用。详见 PreRunHookConfig。
-   * update patch 里允许显式传 null = 关闭并清空（跨 JSON 边界的调用方——MCP /
-   * device-link——无法用“带 key 的 undefined”表达清列,null 是等价通道;
-   * create 时 null 与 undefined 同义,引擎归一成 undefined）。
-   */
   prTrigger?: import('./pr-trigger.js').SchedulePrTrigger | null;
   preRunHook?: PreRunHookConfig | null;
   webhookTrigger?: ScheduleWebhookTriggerInput | null;

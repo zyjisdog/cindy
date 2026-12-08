@@ -40,10 +40,6 @@ import type { isManagedScheduledTarget, restoreScheduledTarget } from './restore
 import type { ResidentSupervisor } from './resident-supervisor';
 
 const OUTPUT_CAP = 64 * 1024;
-// 子进程已退出、还在等在途 broker 调用落地时的宿主截止时间。这段等待只为给
-// 本轮 run 定成败(脚本已收不到 call_result),不该被一个卡死的 broker 调用
-// 拖成"schedule 锁占到重启"——与 scriptConfig.timeoutMs(整轮、可不配)独立,
-// 恒生效。broker 调用(jira/feishu/dispatch)正常秒级返回,30s 已非常宽裕。
 const POST_EXIT_CALL_SETTLE_TIMEOUT_MS = 30_000;
 
 const SCRIPT_ENV_ALLOWLIST = new Set([
@@ -108,7 +104,6 @@ export interface ScriptScheduleRunnerDeps {
   diagnosePreRunHookFailure?: DiagnosePreRunHookFailure;
   resolvePluginSkillProjection?: () => PluginSkillProjectionRemapTarget | undefined;
   hookEnv?: () => NodeJS.ProcessEnv;
-  /** Resident lifecycle: event delivery and executor supervision. */
   residentSupervisor?: Pick<ResidentSupervisor, 'deliver'>;
 }
 
@@ -303,11 +298,8 @@ export class ScriptScheduleRunner {
     if ((ctx.confirmDispatch && !await ctx.confirmDispatch()) || ctx.canDispatch?.() === false) {
       return skippedInvalidatedProjectFire(schedule, ctx, '') ?? { sessionId: '', deferred: true };
     }
-    // A bound task that started moving must not be handed to the resident executor
-    // either: the events belong to wherever the task lands, not to this computer.
     const movedBeforeSpawn = taskMoveOutcome(schedule);
     if (movedBeforeSpawn) return movedBeforeSpawn;
-    // 持续运行：不再为每次触发起进程，事件交给常驻执行体（spec「触发是投递」）。
     if (schedule.lifecycle === 'resident') {
       const supervisor = this.deps.residentSupervisor;
       if (!supervisor) throw new Error('resident executor supervisor is not wired');
@@ -355,9 +347,6 @@ export class ScriptScheduleRunner {
     const seenIds = new Set<string>();
     const inflightCalls = new Set<Promise<void>>();
     let cutoffReject: ((error: Error) => void) | null = null;
-    // 首帧必须让只认识旧协议名的已部署脚本也能启动。客户端首次回帧后锁定
-    // 它实际使用的协议，后续 call_result 再按同一版本返回。新客户端会接受旧
-    // start 帧、主动用 cindy-script/1 回帧，因此双方可无停机迁移。
     let peerProtocol: ScriptProtocolName | null = null;
 
     const writeFrame = (frame: Record<string, unknown>): void => {
@@ -472,8 +461,6 @@ export class ScriptScheduleRunner {
         stdoutBuffer = stdoutBuffer.slice(newline + 1);
         handleLine(line);
       }
-      // 上限只约束"没有换行的残行"(它再长也不可能是合法帧);先消费完整帧再查,
-      // 避免同一 chunk 里的合法多帧突发被整体误杀(review Angle A 发现)。
       if (stdoutBuffer.length > SCRIPT_FRAME_CAP) {
         protocolError = new Error('script protocol frame too large');
         killTree();

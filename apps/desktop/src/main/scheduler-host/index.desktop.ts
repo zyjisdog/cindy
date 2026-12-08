@@ -3,6 +3,8 @@ import * as path from 'node:path';
 import { ResidentStateStore } from './resident-state-store.js';
 import { DrizzleResidentLeaseStore } from './resident-lease-store.js';
 import { ResidentSupervisor } from './resident-supervisor.js';
+import { setResidentSupervisorForIpc } from './resident-control.js';
+import { t } from '../i18n.desktop.js';
 import { modelGroupSessionStart } from '../model-groups/sessionStart.desktop.js';
 import { app, Notification } from 'electron';
 import { warnMissingHookNode } from './missing-hook-node.desktop.js';
@@ -80,6 +82,7 @@ import {
 import { createLogger } from '../logger';
 import type { ScheduleRunner } from '@cindy/maker-scheduler';
 import { pluginAutomationAccount } from '../device-link/pluginAutomationHost.desktop.js';
+import { automationHostVerdict } from './pluginAutomationHostGuard.js';
 import { companionHomes } from '../companion-cloud/homes.js';
 import { startScheduleWebhooks, stopScheduleWebhooks } from './webhook/runtime.js';
 
@@ -208,7 +211,6 @@ const desktop = createSchedulerHost<StartSchedulerDeps>({
     });
     const supervisor = new ResidentSupervisor({
       leaseStore,
-      // 被动实例只服务本进程手动 Run now，清扫会把正式实例的健康租约当孤儿。
       isPassive: () => !app.isPackaged && process.env.XDT_SCHEDULER_PASSIVE === '1',
       logger: deps.logger,
       callCapability: ({ schedule, generation, runId, method, params }) => broker.call(
@@ -218,13 +220,23 @@ const desktop = createSchedulerHost<StartSchedulerDeps>({
       ),
       finalizeCapabilityCalls: runId => broker.finalizeActiveCalls(runId),
       expireSchedule: (schedule) => {
-        // 复用既有「到期」出口：写过去时刻的截止时间，引擎下一轮 tick 正常过期。
         const scheduler = getSchedulerIfInitialized();
         return scheduler ? scheduler.update(schedule.id, { expireAt: Date.now() }).then(() => undefined) : undefined;
       },
-      notify: ({ schedule, reason }) => showAutomationNotification(schedule.name, reason),
+      notify: ({ schedule, reason }) => showAutomationNotification(
+        `${schedule.name} · ${t('scheduler.resident.notificationTitle')}`,
+        reason ? `${t('scheduler.resident.notificationBody')}\n${reason}` : t('scheduler.resident.notificationBody'),
+      ),
+      authorizeStart: (schedule) => {
+        if (!schedule.primaryHostKey) return 'allowed';
+        return automationHostVerdict(pluginAutomationAccount(schedule.primaryHostKey)).then(verdict => {
+          if (verdict === 'primary') return 'allowed';
+          return verdict;
+        });
+      },
     });
     residentSupervisor = supervisor;
+    setResidentSupervisorForIpc(supervisor);
     const scriptRunner = new ScriptScheduleRunner({
       residentSupervisor: supervisor,
       broker,
@@ -259,7 +271,6 @@ const desktop = createSchedulerHost<StartSchedulerDeps>({
   beforeAutomaticTimers: (active, deps) => warnMissingHookNode(active, deps.getMainWindow(), companionHomes.snapshot().demotedBotIds),
   onStarted(scheduler, deps, passive) {
     startRewoundSchedulerPromptCleanup({ logger: deps.logger });
-    // 被动实例不持有任何执行体，清扫只会误杀正式实例正在续写租约的健康执行体。
     if (!passive) {
       void residentSupervisor?.sweepOrphans().catch(error => deps.logger.warn?.('[scheduler-host] resident orphan sweep failed (non-fatal)', { error: String(error) }));
     }
@@ -282,7 +293,6 @@ export const getScheduleStorageIfInitialized = desktop.getScheduleStorageIfIniti
 export const getProjectAutomationLoader = desktop.getProjectAutomationLoader;
 export const resetScheduler = desktop.resetScheduler;
 
-/** 退出流程调用：停止接收新事件并在既有退出预算内收尾所有执行体。 */
 export async function shutdownResidentExecutors(budgetMs = QUIT_RESWEEP_BUDGET_MS): Promise<void> {
   await residentSupervisor?.shutdown(budgetMs);
 }

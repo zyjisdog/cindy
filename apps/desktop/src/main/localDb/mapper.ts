@@ -55,9 +55,7 @@ import type {
   ScheduleGroupDelivery,
 } from '@cindy/maker-scheduler';
 import type { ScheduleResidentConfig } from '@cindy/maker-scheduler';
-// 值导入走 /types 子路径：types.ts 不引引擎，mapper 不因阈值归一化把整个引擎拖进依赖图。
 import { normalizeScheduleResidentConfig } from '@cindy/maker-scheduler/types';
-// 子路径只加载这一份无依赖的格式校验，不引入引擎。
 import { normalizeScheduleWebhookSource, type ScheduleWebhookSource } from '@cindy/maker-scheduler/webhook-formats';
 import { normalizeSessionSource } from '../../shared/sessionSource.js';
 import type { SessionSource } from '../../shared/sessionSource.js';
@@ -638,11 +636,9 @@ function hasKey<T extends object>(obj: T, key: keyof T): boolean {
 function parseResidentConfig(raw: string | null): ScheduleResidentConfig | null {
   if (!raw) return null;
   try {
-    // 与 parseScriptConfig 同思路：只做结构归一，白名单/范围是引擎写入侧职责
     const normalized = normalizeScheduleResidentConfig(JSON.parse(raw));
     return normalized ?? null;
   } catch {
-    // 损坏的配置按「全部默认」处理，不让一行脏数据拖死整张列表
     return null;
   }
 }

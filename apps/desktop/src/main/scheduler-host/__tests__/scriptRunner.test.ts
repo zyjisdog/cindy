@@ -189,8 +189,6 @@ describe('ScriptScheduleRunner', () => {
     expect(spawnMock).not.toHaveBeenCalled();
   });
 
-  // Resident deliveries go to the executor, so the same move fence must run before them: the
-  // events belong to wherever the task lands, not to the copy that stayed on this computer.
   it.each([
     ['moving', { deferred: true, deferReason: 'task-moving' }],
     ['moved', { skipped: true, resultText: expect.stringMatching(/^TASK_MOVED: /) }],
@@ -220,8 +218,6 @@ describe('ScriptScheduleRunner', () => {
     expect(spawnMock).not.toHaveBeenCalled();
   });
 
-  // Same lifecycle boundary as the Agent runner: archived managed owners retain
-  // their previous pause behavior, including remote workers without orcaRole., including remote workers without orcaRole.
   it.each([
     { source: 'bot' },
     { orcaRole: 'worker' },

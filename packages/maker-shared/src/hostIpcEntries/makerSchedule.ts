@@ -28,6 +28,18 @@ const NOTIFY: HostIpcSchema = {
 };
 const OPAQUE_OBJECT: HostIpcSchema = { type: 'json' };
 const OPTIONAL_OPAQUE: HostIpcSchema = { type: 'json', optional: true, nullable: true };
+const RESIDENT_EXECUTOR: HostIpcSchema = {
+  type: 'object',
+  optional: true,
+  properties: {
+    state: {
+      type: 'string',
+      enum: ['starting', 'running', 'restarting', 'unresponsive', 'circuit_open', 'ended', 'stopping', 'stopped', 'unknown'],
+    },
+    startedAt: { type: 'number', optional: true },
+    restartCount: { type: 'number', optional: true },
+  },
+};
 const FAST_MODE: HostIpcSchema = {
   type: 'oneOf',
   optional: true,
@@ -86,10 +98,9 @@ const SCHEDULE = {
     nextFireAt: { type: 'number', optional: true },
     expireAt: { type: 'number', optional: true, nullable: true },
     scheduleRevision: { type: 'number', optional: true },
-    // 运行方式与阈值的 wire 形状。lifecycle 缺省即 'oneshot'（老客户端忽略不认的
-    // 字段，行为不变）；residentConfig 是可选阈值补丁，引擎写入时已做范围校验。
     lifecycle: { type: 'string', enum: ['oneshot', 'resident'], optional: true },
     residentConfig: OPTIONAL_OPAQUE,
+    residentExecutor: RESIDENT_EXECUTOR,
   },
 } as const satisfies HostIpcSchema;
 
@@ -261,7 +272,6 @@ const CREATE_PROPERTIES = {
   preRunPlugin: OPTIONAL_OPAQUE,
   notify: NOTIFY,
   expireAt: { type: 'number', optional: true, nullable: true },
-  // 持续运行：创建/修改时都允许带上运行方式与阈值补丁；缺省即 'oneshot'。
   lifecycle: { type: 'string', enum: ['oneshot', 'resident'], optional: true },
   residentConfig: OPTIONAL_OPAQUE,
 } as const satisfies Readonly<Record<string, HostIpcSchema>>;

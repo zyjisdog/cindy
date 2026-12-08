@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import type { FireContext, Schedule, ScheduleRunner } from '@cindy/maker-scheduler';
 import type { PluginAutomationHostCheck, PreRunHookRunResult } from '@cindy/maker-scheduler/types';
 
-interface Account {
+export interface Account {
   readonly deviceId?: string;
   read?(signal?: AbortSignal): Promise<{ selected: boolean; isPrimary: boolean; deviceName: string | null }>;
   run(action: 'acquire' | 'renew' | 'release', runId: string, signal?: AbortSignal): Promise<{ granted?: boolean; validForMs?: number }>;
@@ -31,18 +31,32 @@ export async function skipPrimaryHostRun(ctx: FireContext, resultText: string, s
   return { skipped: true, sessionId, resultText };
 }
 
+export type AutomationHostVerdict = 'primary' | 'denied' | 'unverified';
+
+export async function automationHostVerdict(account: Account | undefined): Promise<AutomationHostVerdict> {
+  if (!account?.read) return 'unverified';
+  try {
+    const selection = await account.read();
+    return selection?.selected && selection.isPrimary ? 'primary' : 'denied';
+  } catch {
+    return 'unverified';
+  }
+}
+
 export function withPluginAutomationHost(runner: ScheduleRunner, accountFor?: (key: string) => Account): ScheduleRunner {
   const ensure = runner.ensureResidentExecutor;
   const release = runner.releaseResidentExecutor;
-  // 执行体也走同一道执行机判断：否则最外层钩子会在错误电脑上先把脚本拉起来；
-  // 已经拉起但归属不再成立的，顺手放掉。
   const guarded: ScheduleRunner = { async fire(schedule, ctx) {
     if (!schedule.primaryHostKey) return runner.fire(schedule, ctx);
     const modelDeviceId = schedule.modelAgentDeviceId ?? schedule.agentDeviceId;
     if (!accountFor || modelDeviceId || (schedule.targetSessionId && !schedule.persistentSession)) {
       return skipPrimaryHostRun(ctx, 'This automation needs its selected execution computer.');
     }
-    return runOnPrimary(runner, schedule, ctx, accountFor(schedule.primaryHostKey));
+    const result = await runOnPrimary(runner, schedule, ctx, accountFor(schedule.primaryHostKey));
+    if (result.skipped && schedule.lifecycle === 'resident') {
+      await release?.({ schedule, signal: ctx.signal }).catch(() => undefined);
+    }
+    return result;
   } };
   if (ensure) {
     guarded.ensureResidentExecutor = async input => {
@@ -51,6 +65,17 @@ export function withPluginAutomationHost(runner: ScheduleRunner, accountFor?: (k
       if (schedule.primaryHostKey && (!accountFor || modelDeviceId || (schedule.targetSessionId && !schedule.persistentSession))) {
         await release?.({ schedule, signal: input.signal });
         return;
+      }
+      if (schedule.primaryHostKey) {
+        if (!accountFor) {
+          await release?.({ schedule, signal: input.signal });
+          return;
+        }
+        const verdict = await automationHostVerdict(accountFor(schedule.primaryHostKey));
+        if (verdict === 'denied') {
+          await release?.({ schedule, signal: input.signal });
+          return;
+        }
       }
       return ensure(input);
     };

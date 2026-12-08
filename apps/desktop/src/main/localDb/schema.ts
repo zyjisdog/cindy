@@ -1097,20 +1097,8 @@ export const schedules = sqliteTable(
       .notNull()
       .default('agent'),
     scriptConfig: text('script_config'),
-    /**
-     * 运行方式（@cindy/maker-scheduler Schedule.lifecycle）。'oneshot'（缺省）＝
-     * 到点冷启动跑一轮，既有行为；'resident' ＝ 持续运行：触发变成「给常驻执行体
-     * 投递一个事件」，执行体由宿主监督器保活。第一期仅限脚本执行方式
-     * （spec「准入条件」）。
-     */
     lifecycle: text('lifecycle', { enum: ['oneshot', 'resident'] }).notNull().default('oneshot'),
-    /**
-     * 持续运行阈值配置 JSON（ScheduleResidentConfig）。NULL/缺省 = 全部用默认值
-     * （RESIDENT_CONFIG_DEFAULTS 是唯一事实来源，缺省值不落盘）。仅 lifecycle
-     * = 'resident' 时有意义。
-     */
     residentConfig: text('resident_config'),
-    /** JSON ScheduleWebhookTrigger；NULL = 未开启。签名密钥不进数据库。 */
     webhookTrigger: text('webhook_trigger'),
     source: text('source').default('user'),
     projectConfigId: text('project_config_id'),
@@ -1800,13 +1788,6 @@ export const githubObservations = sqliteTable('github_observations', {
   updatedAt: integer('updated_at').notNull(),
 });
 
-/**
- * 常驻执行体租约（automation-resident-supervisor）。
- *
- * 每个 resident 自动化一行，记录当前执行体代次与活性；监督器通过 generation
- * 做 CAS 抢占（库里的代次领先 → 旧执行体自我停止）。重启历史只保留滑动窗口
- * 内的毫秒时间戳 JSON（上限 32 条），用于「一小时内重启超过上限」熔断判定。
- */
 export const scheduleResidentLeases = sqliteTable('schedule_resident_leases', {
   scheduleId: text('schedule_id')
     .primaryKey()

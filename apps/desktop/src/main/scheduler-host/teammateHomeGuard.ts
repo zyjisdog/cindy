@@ -1,9 +1,3 @@
-/**
- * Only a teammate's main computer runs it (cloud-companions.md §2.1). Its project and that
- * project's automations stay on a computer it was handed away from: there they are skipped, not
- * run and not deleted, until the teammate comes back (its local copy is no longer demoted).
- * A paused or deleted teammate does not run its project's automations either.
- */
 import type { Schedule, ScheduleRunner } from '@cindy/maker-scheduler';
 import { teammateFolderName, teammateFolderOfProjectPath } from '@cindy/maker-shared/teammate-project';
 
@@ -56,8 +50,6 @@ export function withTeammateHomeGuard(runner: ScheduleRunner, demotedBotIds: () 
   const ensure = runner.ensureResidentExecutor;
   const release = runner.releaseResidentExecutor;
   if (ensure) {
-    // 伙伴项目只在主电脑续跑：这里先判断归属，避免在让位机/暂停态拉起执行体；
-    // 已经跑起来的执行体在归属失效时同样要放掉，否则让位机上会残留旧脚本。
     const eligible = async (schedule: Schedule): Promise<boolean> => {
       if (isTeammateProjectElsewhere(schedule.workingDir, demotedBotIds())) return false;
       const state = teammateFolderOfProjectPath(schedule.workingDir) ? await teammateState(schedule.workingDir) : null;
