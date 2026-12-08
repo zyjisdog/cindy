@@ -2,6 +2,16 @@ import { readFileSync } from 'node:fs';
 
 import { describe, expect, it } from 'vitest';
 
+import { QUIT_RESWEEP_BUDGET_MS } from '../quit-budget';
+
+/**
+ * Read a source file with line endings normalised.
+ *
+ * A Windows checkout has CRLF on disk, so any multi-line literal an assertion
+ * matches against ("onQuit(\n  'pi-subagent-runners'," and friends) silently
+ * misses there while passing everywhere else — three of these went red on the
+ * Windows runner alone.
+ */
 function readSourceNormalized(relativePath: string): string {
   return readFileSync(new URL(relativePath, import.meta.url), 'utf8').replace(/\r\n/g, '\n');
 }
@@ -94,7 +104,13 @@ describe('PI Subagent quit sweep', () => {
       const loop = hook.indexOf('if (!quitLaunchFenceRaised && !makerShutdownSettled) {');
       expect(loop).toBeGreaterThan(-1);
       expect(hook.slice(loop)).toContain('while (!makerShutdownSettled && Date.now() < deadline)');
-      expect(source).toContain('const FENCELESS_QUIT_RESWEEP_BUDGET_MS = 2_500;');
+      // Bounded, and tighter per round than the conclusive pass, so it fits the
+      // post-async budget rather than being cut off by it.
+      // 预算与常驻执行体的收尾共用 quit-budget.ts 的一份定义，数值不变。
+      expect(source).toContain(
+        'const FENCELESS_QUIT_RESWEEP_BUDGET_MS = QUIT_RESWEEP_BUDGET_MS;',
+      );
+      expect(QUIT_RESWEEP_BUDGET_MS).toBe(2_500);
       expect(hook.slice(loop)).toContain('stopAllPiSubagentRunsForExit(agentHome, 300,');
     });
 

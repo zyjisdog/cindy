@@ -11,7 +11,8 @@ export type ProcessUsageKind =
   | 'agent-claude'
   | 'agent-codex'
   | 'agent-pi'
-  | 'agent-acp';
+  | 'agent-acp'
+  | 'agent-script';
 
 export type AgentProcessRole = 'task-host' | 'control-plane-service';
 
@@ -40,5 +41,5 @@ export interface TerminateAgentProcessRequest {
 
 export interface TerminateAgentProcessResult {
   pid: number;
-  kind: 'claude' | 'codex' | 'pi' | 'acp';
+  kind: 'claude' | 'codex' | 'pi' | 'acp' | 'script';
 }

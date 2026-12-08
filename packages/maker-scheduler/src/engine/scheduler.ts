@@ -25,12 +25,14 @@ import type {
 } from '../types.js';
 import {
   normalizePreRunPlugin,
+  normalizeScheduleGroupDelivery,
   normalizeScheduleLifecycle,
   normalizeScheduleResidentConfig,
   resolveResidentConfig,
   residentConfigEquals,
   normalizeScheduleGroupDelivery,
   SCRIPT_CAPABILITIES,
+  SCHEDULER_SUSPEND_GAP_MS,
 } from '../types.js';
 import {
   isTransientPrecheckHookFailure,
@@ -831,6 +833,7 @@ export class Scheduler extends EventEmitter {
       // 却无人认领的执行体——持有登记只发生在 race 胜出路径（review r6 Codex P2）。
       // 迟到的成功此刻若既无持有、也无在飞拉起即将认领（它胜出后会登记持有），
       // 就地放掉，不留孤儿；有在飞拉起时放行，避免跟新持有打架。
+      // 钩子自身 reject 时监督器已进入退避/熔断，不能再 release 清掉它的恢复状态。
       if (hookPromise) {
         // 结算覆盖「迟到的成功 + 它引出的放掉」：停机等这份结算，才能保证
         // 返回时钩子创建的执行体已经被放掉（review r21 Codex P2）。
@@ -3450,6 +3453,15 @@ export class Scheduler extends EventEmitter {
       this.abortResidentEnsure(id);
     }
     try {
+      const updated = await this.persistPaused(id);
+      // Durable from here: settling the cancelled runs must not depend on whether
+      // this caller is still connected.
+      this.noteMutationCommitted?.();
+      // 先中断这条 schedule 名下所有 in-flight run。pause 语义 = 立刻停 + 不再触发,
+      // in-flight 跑完才算停就跟用户预期不符(且老行为还会更新 lastFinishedAt 把 schedule
+      // 数据弄脏)。abort 触发后 fireOne 的 wasAborted 分支会自己把 run 标 'aborted'。
+      // exemptRunId(s):调用方自己所在的 run(agent 或插件代调在任务内 pause 自己的 schedule)不 abort,
+      // 让它自然跑完 —— 语义与豁免理由见 abortInflightAndWait。
       await this.abortInflightAndWait(id, collectExemptRunIds(opts));
       // 停用放掉执行体（spec「停用与恢复」）；放不掉的由监督器兜底。
       if (fenced) await this.releaseResidentExecutorQuiet(updated);
@@ -3634,12 +3646,12 @@ export class Scheduler extends EventEmitter {
       this.replanLatestIssue.delete(id);
       this.replanWriteReceipts.delete(id);
       this.activeSchedules.delete(id);
-      if (fenced) this.exitResidentTeardownFence(id); // 成功出口
       if (deferralCleared) this.emitRuntimeState();
       this.emitScheduleChanged(id, schedule);
       return previousFailure;
     } finally {
-      // 写库失败等一切抛出路径统一兜底退栅栏（review r4）。
+      // 一切抛出路径统一退栅栏：persistPaused 失败（行未改）与末步删除失败
+      // （行停在 paused）都不该把栅栏留在表里，否则后续 ensure 一律自撤。
       if (fenced) this.exitResidentTeardownFence(id);
     }
     const ownSession = matchedRunId ? this.runIdToSessionId.get(matchedRunId) : undefined;

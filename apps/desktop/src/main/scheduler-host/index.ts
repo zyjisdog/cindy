@@ -56,6 +56,9 @@ export interface SchedulerHostRuntime<Deps extends SchedulerHostStartDeps> {
   dialogueWorkspaceRoots(): string[];
   onStarted(scheduler: Scheduler, deps: Deps, passive: boolean): void;
   wrapRunner?(runner: ScheduleRunner): ScheduleRunner;
+  /** Resident lifecycle hooks (implemented by the resident supervisor on the host). */
+  ensureResidentExecutor?: ScheduleRunner['ensureResidentExecutor'];
+  releaseResidentExecutor?: ScheduleRunner['releaseResidentExecutor'];
   wrapInterruptedRunner?(runner: ScheduleRunner): ScheduleRunner;
   automationAccount?: Parameters<typeof withPluginAutomationHost>[1];
   captureFireContext?: () => () => void;
@@ -175,7 +178,14 @@ export function createSchedulerHost<Deps extends SchedulerHostStartDeps>(runtime
             : promptRunner.fire(schedule, ctx);
         }),
     };
-    const primaryGuard = withPluginAutomationHost(baseRunner, runtime.automationAccount);
+    // 执行体钩子必须先挂到 runner 再交给包装器：包装器负责按
+    // 插件执行机/伙伴主电脑规则决定能否在本机启动，不能绕过它们直接挂在最外层。
+    const hookedBase: ScheduleRunner = {
+      ...baseRunner,
+      ...(runtime.ensureResidentExecutor ? { ensureResidentExecutor: runtime.ensureResidentExecutor } : {}),
+      ...(runtime.releaseResidentExecutor ? { releaseResidentExecutor: runtime.releaseResidentExecutor } : {}),
+    };
+    const primaryGuard = withPluginAutomationHost(hookedBase, runtime.automationAccount);
     const runner = runtime.wrapRunner ? runtime.wrapRunner(primaryGuard) : primaryGuard;
 
     const passive = runtime.isPassive();
