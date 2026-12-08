@@ -3572,9 +3572,11 @@ export class PiAgent extends BaseAgent {
         ...(managedSkillRoot ? ['--skill', managedSkillRoot] : []),
         ...(appendSystemPromptPath ? ['--append-system-prompt', appendSystemPromptPath] : []),
         ...(guestContextExtensionPath ? ['--extension', guestContextExtensionPath] : []),
+        // plan 扩展必须排在 bridge 之前：bridge 的 before_agent_start 负责把任务静态片段
+        // 追加到系统提示末尾，排在它后面的扩展会把这个终点挤到片段之前。
+        ...(planExtensionSupported ? ['--extension', planExtensionPath] : []),
         '--extension',
         bridgeExtensionPath,
-        ...(planExtensionSupported ? ['--extension', planExtensionPath] : []),
         ...(localSubagentSupported ? ['--extension', subagentExtensionPath] : []),
         ...(!reviewMode && !opts[LOCAL_AGENT_CLIENT]?.hostToolsOnly && planModeExtAvailable ? ['--extension', planModeExtPath] : []),
         ...(loadProjectResourcesInPlace ? projectResourceArgs : []),
