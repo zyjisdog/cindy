@@ -85,7 +85,13 @@ import {
   CINDY_PI_REQUEST_DIAGNOSTICS_PREFIX,
   CINDY_PI_RESPONSES_COMPLETION_PREFIX,
   projectPiRequestDiagnostics,
-  CINDY_BRIDGE_EXTENSION_SOURCE } from './cindy-bridge-source.js';
+  CINDY_BRIDGE_EXTENSION_SOURCE,
+  CINDY_PI_PLAN_EXTENSION_PATH_ENV } from './cindy-bridge-source.js';
+import {
+  CINDY_PLAN_EXTENSION_FILENAME,
+  CINDY_PLAN_EXTENSION_SOURCE,
+  isCindyTodoWriteEnabled,
+} from './cindy-plan-source.js';
 import { nativeProviderAdapterAliases } from './native-provider-adapter-source.js';
 import { parsePiNativeRuntimeSettings, resolvePiNativeReserve, type PiNativeRuntimeSettings } from './native-runtime-settings.js';
 import {
@@ -2969,6 +2975,10 @@ export class PiAgent extends BaseAgent {
     await mkdirp(extensionsDir);
     const bridgeExtensionPath = joinRemotePosixPath(extensionsDir, CINDY_BRIDGE_EXTENSION_FILENAME);
     await writeFile(bridgeExtensionPath, CINDY_BRIDGE_EXTENSION_SOURCE);
+    const planExtensionSupported =
+      isCindyTodoWriteEnabled() && !reviewMode && !opts[LOCAL_AGENT_CLIENT]?.hostToolsOnly;
+    const planExtensionPath = joinRemotePosixPath(extensionsDir, CINDY_PLAN_EXTENSION_FILENAME);
+    if (planExtensionSupported) await writeFile(planExtensionPath, CINDY_PLAN_EXTENSION_SOURCE);
     const subagentExtensionPath = joinRemotePosixPath(extensionsDir, CINDY_SUBAGENT_EXTENSION_FILENAME);
     const subagentRunnerPath = joinRemotePosixPath(configHome, CINDY_SUBAGENT_RUNNER_FILENAME);
     const localSubagentSupported = Boolean(
@@ -3564,6 +3574,7 @@ export class PiAgent extends BaseAgent {
         ...(guestContextExtensionPath ? ['--extension', guestContextExtensionPath] : []),
         '--extension',
         bridgeExtensionPath,
+        ...(planExtensionSupported ? ['--extension', planExtensionPath] : []),
         ...(localSubagentSupported ? ['--extension', subagentExtensionPath] : []),
         ...(!reviewMode && !opts[LOCAL_AGENT_CLIENT]?.hostToolsOnly && planModeExtAvailable ? ['--extension', planModeExtPath] : []),
         ...(loadProjectResourcesInPlace ? projectResourceArgs : []),
@@ -4986,6 +4997,7 @@ export class PiAgent extends BaseAgent {
         PI_OFFLINE: '1',
         PI_CACHE_RETENTION: 'long',
         ...(mcpBridge && mcpBridge.servers.length > 0 ? { [PI_MCP_BRIDGE_ENV]: JSON.stringify(mcpBridge) } : {}),
+        [CINDY_PI_PLAN_EXTENSION_PATH_ENV]: planExtensionSupported ? planExtensionPath : '',
         CINDY_LOCAL_HOST_TOOLS_ONLY: opts[LOCAL_AGENT_CLIENT]?.hostToolsOnly ? '1' : '',
       };
       for (const key of Object.keys(spawnEnv)) {
@@ -5006,6 +5018,8 @@ export class PiAgent extends BaseAgent {
         spawnEnv[PI_PERMISSION_HASH_ENV] = permissionSnapshotHash;
         spawnEnv[PI_EXTENSION_BUNDLE_HASH_ENV] = createHash('sha256')
           .update(CINDY_BRIDGE_EXTENSION_SOURCE)
+          .update('\n')
+          .update(planExtensionSupported ? CINDY_PLAN_EXTENSION_SOURCE : '')
           .update('\n')
           .update(CINDY_SUBAGENT_EXTENSION_SOURCE)
           .digest('hex')
@@ -7185,6 +7199,7 @@ export class PiAgent extends BaseAgent {
                     type: 'done',
                     data: {
                       type: 'pi/managed_package_receipt',
+                      status: 'completed',
                       result: '',
                       usage: {
                         inputTokens: 0,
@@ -7244,6 +7259,7 @@ export class PiAgent extends BaseAgent {
                       type: 'done',
                       data: {
                         type: 'pi/extension_command',
+                        status: 'completed',
                         result,
                         usage: {
                           inputTokens: 0,
