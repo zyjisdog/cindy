@@ -53,6 +53,7 @@ import { withSkillhubCatalogScope, type SkillhubCatalogScope } from '../../share
 import type { DownloadProgress } from '../../shared/downloadProgress';
 
 import { createLogger } from '../logger';
+import { paletteSkillListReuse } from '../maker-ipc/paletteSkillListCache';
 
 const log = createLogger('skillhub:installService');
 const MAX_SKILL_ZIP = 200 * 1024 * 1024;
@@ -960,6 +961,9 @@ export async function install(
     }
 
     onProgress({ phase: 'done', name: p.name, version: versionStr, absolutePath: logicalFinalDir });
+    // The palette reads a shared roster snapshot; the install has to drop it here so
+    // background auto-sync installs invalidate it too, not only the IPC caller.
+    paletteSkillListReuse.clear();
     return {
       success: true,
       name: p.name,

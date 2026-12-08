@@ -68,7 +68,8 @@ export interface SharedGlobalSkillsPreparationPorts {
 }
 
 export function createSharedGlobalSkillsPreparation(ports: SharedGlobalSkillsPreparationPorts): {
-  ensureSharedGlobalSkills(): Promise<void>;
+  /** Resolves with whether the projection is clean; warnings mean some links may be missing. */
+  ensureSharedGlobalSkills(): Promise<boolean>;
 } {
   const sharedSkillsPreparation = new PreparationCache(SHARED_SKILLS_PREPARATION_TTL_MS);
   let reportedPersistentSkillWarnings = '[]';
@@ -79,11 +80,11 @@ export function createSharedGlobalSkillsPreparation(ports: SharedGlobalSkillsPre
     return JSON.stringify([linksFingerprint, manifestStamp]);
   }
 
-  async function ensureSharedGlobalSkills(): Promise<void> {
+  async function ensureSharedGlobalSkills(): Promise<boolean> {
     const scope = ports.preparationScope();
     const fingerprint = await readFingerprint();
     const keyFor = (value: string) => JSON.stringify([scope.key, value]);
-    await sharedSkillsPreparation.ensure(keyFor(fingerprint), async () => {
+    return sharedSkillsPreparation.ensure(keyFor(fingerprint), async () => {
       const verified = await runEnsureSharedGlobalSkills(scope, fingerprint);
       return verified !== null && scope.current() ? keyFor(verified) : false;
     });

@@ -339,8 +339,10 @@ export class DesktopClaudeAuthAdapter implements AuthAdapter {
     await presentation;
   }
 
-  async ensureSharedGlobalSkills(): Promise<void> {
-    await this.sharedGlobalSkills.ensureSharedGlobalSkills();
+  /** Resolves with whether the projection is clean; warnings mean some links may be missing. */
+  async ensureSharedGlobalSkills(): Promise<boolean> {
+    // `await ...();` 形态是 authPassiveSharedInstance guard 的源码文本契约，勿改写。
+    return await this.sharedGlobalSkills.ensureSharedGlobalSkills();
   }
 
   async getState(options?: AuthAdapterOptions): Promise<AuthState> {
@@ -908,20 +910,29 @@ export class DesktopCodexAuthAdapter implements AuthAdapter {
     }
   }
 
-  async ensureGlobalCodexAssets(): Promise<void> {
+  async ensureGlobalCodexAssets(): Promise<boolean> {
     const scope = preparationScope();
-    await this.pendingAssetsPrep.ensure(scope.key, async () => {
+    return this.pendingAssetsPrep.ensure(scope.key, async () => {
+      // Skills/rules and plugins touch disjoint paths under codexHome; run them concurrently
+      // while preserving error priority (verified skill catalog failure before plugin gate).
       const [skillsResult, pluginsResult] = await Promise.allSettled([
         this.runEnsureGlobalCodexSkills(scope.ownerId),
         this.runEnsureGlobalCodexPlugins(),
       ]);
       if (skillsResult.status === 'rejected') throw skillsResult.reason;
       if (pluginsResult.status === 'rejected') throw pluginsResult.reason;
-      return true;
+      return skillsResult.value;
     });
   }
 
-  async ensureGlobalCodexSkillsForListing(): Promise<void> {
+  /**
+   * Lightweight skill-only preparation for `maker:list-agent-skills` palette reads.
+   * Skips repeated Codex link/rules walks when global roots and verified managed skills
+   * are unchanged, and never runs the plugin launch gate: a bridge or routing failure
+   * must fail a Codex launch, not blank the `/` skill roster. Returns whether the
+   * projection ran clean; actual Codex app-server launches still run `ensureGlobalCodexAssets`.
+   */
+  async ensureGlobalCodexSkillsForListing(): Promise<boolean> {
     const scope = preparationScope();
     await desktopClaudeAuthAdapter.ensureSharedGlobalSkills();
     const paths = codexGlobalSkillsPaths(this.codexHome);
@@ -948,7 +959,7 @@ export class DesktopCodexAuthAdapter implements AuthAdapter {
       dirStamps,
       managedSkills.map((skill) => [skill.claudeCommandName, skill.path ?? null]),
     ]);
-    await this.listingSkillsPrep.ensure(key, async () => {
+    return await this.listingSkillsPrep.ensure(key, async () => {
       const outcome = await withSharedGlobalSkillProjectionMutation(scope.ownerId, async () =>
         prepareCodexGlobalSkillsLinks(this.codexHome, {
           managedRoots: await cindyManagedSkillRoots(),
@@ -963,7 +974,12 @@ export class DesktopCodexAuthAdapter implements AuthAdapter {
   }
 
   private async runEnsureGlobalCodexSkills(ownerId: string | null): Promise<boolean> {
-    await desktopClaudeAuthAdapter.ensureSharedGlobalSkills();
+    // Load-bearing order: prepare the private built-in roots and the ~/.agents/skills
+    // projection before Codex snapshots discovery. That shared pass (same call, same
+    // owner guard) runs inside ensureSharedGlobalSkills and reports its own warnings, so
+    // Codex does not repeat it; per-launch freshness of the approved catalog comes from
+    // prepareCodexGlobalSkillsLinks below.
+    const sharedClean = await desktopClaudeAuthAdapter.ensureSharedGlobalSkills();
 
     const [skillsOutcome, rulesOutcome] = await Promise.all([
       withSharedGlobalSkillProjectionMutation(ownerId, async () =>
@@ -992,7 +1008,7 @@ export class DesktopCodexAuthAdapter implements AuthAdapter {
         assetPrepLog.warn('Codex global asset warning', { asset: outcome.label, warning });
       }
     }
-    return outcomes.every((outcome) => outcome.ok && outcome.warnings.length === 0);
+    return sharedClean && outcomes.every((outcome) => outcome.ok && outcome.warnings.length === 0);
   }
 
   private async runEnsureGlobalCodexPlugins(): Promise<void> {
