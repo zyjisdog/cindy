@@ -215,6 +215,7 @@ async function startCodexHttpBridge(
   const liveDescendantInstanceByThread = new Map<string, string>();
   const toolCancellation = new AppToolCancellation();
   const discoveryContexts = new Map<string, LiziMcpSessionContext>();
+  const retiredInstances = new Set<string>();
   const instanceHandshakes = new Map<string, { generation: number; pending: number }>();
   const sessionCtxById = new Map<string, LiziMcpSessionContext[]>();
   const sessionTokenBySessionId = new Map<string, Array<{ token: string; generation: number }>>();
@@ -422,6 +423,11 @@ async function startCodexHttpBridge(
       }
 
       const instanceQuery = url.searchParams.get('instance');
+      if (sessionQuery === null && instanceQuery && retiredInstances.has(instanceQuery)) {
+        res.statusCode = 410;
+        res.end();
+        return;
+      }
       let sessionTokenCtx: LiziMcpSessionContext | undefined;
       if (sessionQuery !== null) {
         const registeredCtx = activeSessionCtx(sessionQuery);
@@ -652,6 +658,8 @@ async function startCodexHttpBridge(
     for (const [threadId, instanceId] of liveDescendantInstanceByThread) {
       if (instanceId === sessionInstanceId) liveDescendantInstanceByThread.delete(threadId);
     }
+    retiredInstances.add(sessionInstanceId);
+    if (retiredInstances.size > 4096) retiredInstances.delete(retiredInstances.values().next().value!);
     const handshake = instanceHandshakes.get(sessionInstanceId);
     if (handshake) handshake.generation++;
     let closed = 0;
@@ -724,6 +732,7 @@ async function startCodexHttpBridge(
     withDiscoveryContext: async (ctx, run) => {
       const instance = ctx.sessionInstanceId;
       if (!instance) return run();
+      retiredInstances.delete(instance);
       const lease = { ...ctx };
       discoveryContexts.set(instance, lease);
       try { return await run(); }
@@ -737,6 +746,7 @@ async function startCodexHttpBridge(
         admitted.sessionId === identity.sessionId && admitted.sessionInstanceId === identity.sessionInstanceId);
     },
     registerThreadContext: (threadId, ctx) => {
+      if (ctx.sessionInstanceId) retiredInstances.delete(ctx.sessionInstanceId);
       threadContextStore.registerThreadContext(threadId, ctx);
       if (ctx.agentKind === 'codex' && ctx.mcpCallerKind === 'root' &&
           ctx.mcpCallerAttested === true && ctx.sessionInstanceId) {
