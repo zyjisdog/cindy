@@ -513,6 +513,7 @@ export interface RemoteVoiceCallDispatchTarget {
     controllerDeviceId: string,
     rawRequest: unknown,
     sendPush: (channel: typeof DL_VOICE_CALL_EVENT_CHANNEL, payload: unknown) => void,
+    isVerifiedController?: () => boolean,
   ): Promise<unknown>;
   controllerGone(controllerDeviceId: string): void;
   endAll(): void;
@@ -6967,6 +6968,8 @@ async function executeRemoteInvoke(src: string, payload: InvokePayload | undefin
         error: { code: 'IPC_ERROR', message: 'VOICE_CALL_UNAVAILABLE: Voice call service is not ready' },
       };
     }
+    const linkIsCurrent = captureInboundController(src);
+    const owner = broadcastTap.captureDataOwnerBroadcastScope();
     try {
       const result = await bridge.handleInvoke(
         src,
@@ -6974,6 +6977,8 @@ async function executeRemoteInvoke(src: string, payload: InvokePayload | undefin
         (channel, eventPayload) => {
           sendPushBestEffort(src, channel, eventPayload);
         },
+        () => linkIsCurrent() && broadcastTap.isDataOwnerBroadcastScopeCurrent(owner) &&
+          readDeviceLinkSettings().remoteControlEnabled && !isControllerRevoked(src),
       );
       return { ok: true, result };
     } catch (err) {
