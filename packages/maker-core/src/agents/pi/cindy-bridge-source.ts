@@ -5273,12 +5273,16 @@ export default async function cindyBridge(piApi: any) {
     return true;
   };
   const rememberRejectedToolCall = (id: unknown): void => {
-    if (typeof id !== 'string' || rejectedToolCallIds.has(id)) return;
+    if (typeof id !== 'string' || !id) return;
     // 不设上限(codex review P2)：淘汰任何一条证据，它对应的调用对就会重新上线，
     // pi#12150 的 400 锁死原样复发——bridge 只改出站 payload、历史原样在盘，
     // 证据必须覆盖分支里每一个被拒调用对。内存上界=分支内畸形调用数（异常
     // 路径，每条只是 ID 短字符串），resume 重放路径本来也无上限，无界是安全的。
     rejectedToolCallIds.add(id);
+    // openai-responses 的原生调用 ID 是 call_id|item_id（pi-ai 解析
+    // function_call/custom_tool_call 时拼合），出站却拆成 call_id 与 id
+    // 两个字段。记账同时保留各段别名，过滤才能命中线上形态(codex P1)。
+    for (const part of id.split('|')) if (part) rejectedToolCallIds.add(part);
   };
   // 记账挂在 tool_execution_end：无效参数的调用被 pi 跳过 tool_call 与 tool_result
   // （extensions.md：invalid arguments skip tool_call；blocked or aborted call skips
@@ -5297,8 +5301,10 @@ export default async function cindyBridge(piApi: any) {
   });
   // A restarted Pi process loads a fresh bridge: replay the rejection evidence
   // persisted in the native branch so the first request after resume is clean too.
-  // getBranch is best-effort; a missing/older session manager must not break start.
-  pi.on('session_start', (_event: any, ctx: any) => {
+  // Branch navigation reuses the process, so the branch switch command replays
+  // again after ctx.navigateTree (codex P2). getBranch is best-effort; a
+  // missing/older session manager must not break start or navigation.
+  const replayRejectedToolCalls = (ctx: any): void => {
     let entries: any;
     try { entries = ctx?.sessionManager?.getBranch?.(); } catch { return; }
     if (!Array.isArray(entries)) return;
@@ -5309,7 +5315,8 @@ export default async function cindyBridge(piApi: any) {
         rememberRejectedToolCall(message.toolCallId);
       }
     }
-  });
+  };
+  pi.on('session_start', (_event: any, ctx: any) => replayRejectedToolCalls(ctx));
 
   function dropRejectedToolCalls(
     payload: any,
@@ -5370,14 +5377,23 @@ export default async function cindyBridge(piApi: any) {
       if (!set) removals.set(array, set = new Set());
       set.add(index);
     };
+    const matchesRejectedId = (id: string): boolean => {
+      if (rejectedIds.has(id)) return true;
+      const parts = id.split('|');
+      if (parts.length > 1 && parts.some((part) => part && rejectedIds.has(part))) return true;
+      for (const recorded of rejectedIds) {
+        if (recorded.includes('|') && recorded.split('|').includes(id)) return true;
+      }
+      return false;
+    };
     const pushCall = (id: string, array: any[], index: number, name?: unknown): void => {
-      if (!rejectedIds.has(id)) return;
+      if (!matchesRejectedId(id)) return;
       let queue = pendingCalls.get(id);
       if (!queue) pendingCalls.set(id, queue = []);
       queue.push({ array, index, drop: false, name });
     };
     const consumeResult = (id: string, entry: any): boolean => {
-      if (!rejectedIds.has(id)) return false;
+      if (!matchesRejectedId(id)) return false;
       const queue = pendingCalls.get(id);
       const front = queue && queue.length ? queue.shift() : undefined;
       if (!front) return true; // 孤立结果：沿用旧行为按拒收 ID 删除。
@@ -5413,13 +5429,15 @@ export default async function cindyBridge(piApi: any) {
         markRemoval(payload[key], j);
         continue;
       }
-      if (message.type === 'function_call_output' && typeof message.call_id === 'string'
-        && consumeResult(message.call_id, message)) {
+      if ((message.type === 'function_call_output' || message.type === 'custom_tool_call_output')
+        && typeof message.call_id === 'string' && consumeResult(message.call_id, message)) {
         markRemoval(payload[key], j);
         continue;
       }
-      // Responses 的调用是 input 里的顶层 function_call，不删它等于只删了结果。
-      if (message.type === 'function_call' && typeof message.call_id === 'string') {
+      // Responses 的调用是 input 里的顶层 function_call/custom_tool_call，
+      // 不删它等于只删了结果。
+      if ((message.type === 'function_call' || message.type === 'custom_tool_call')
+        && typeof message.call_id === 'string') {
         pushCall(message.call_id, payload[key], j, message.name);
         continue;
       }
@@ -5455,6 +5473,7 @@ export default async function cindyBridge(piApi: any) {
     };
     const topLevel = removals.get(payload[key]);
     const messages: any[] = [];
+    const droppedToolTurns = new Set<number>();
     for (let j = 0; j < payload[key].length; j++) {
       if (topLevel?.has(j)) continue;
       let message: any = payload[key][j];
@@ -5475,23 +5494,43 @@ export default async function cindyBridge(piApi: any) {
           message = { ...message, tool_calls: keptCalls };
         }
       }
+      let lostToolCallTurn = false;
       for (const field of ['parts', 'content'] as const) {
         const array = message?.[field];
         if (Array.isArray(array) && removals.get(array)) {
+          const hadToolCall = field === 'content' && message.role === 'assistant'
+            && array.some((block: any) =>
+              block && (block.type === 'tool_use' || block.type === 'function_call'));
           const kept = rebuild(array);
           if (!kept.length) { message = null; break; }
           message = { ...message, [field]: kept };
+          if (hadToolCall && !kept.some((block: any) =>
+            block && (block.type === 'tool_use' || block.type === 'function_call'))) {
+            lostToolCallTurn = true;
+          }
         }
       }
       if (!message) continue;
+      if (lostToolCallTurn) droppedToolTurns.add(messages.length);
       messages.push(message);
     }
+    // Anthropic 消息必须 user/assistant 交替且以 user 结尾。被拒调用的结果轮被
+    // 整条剔除后，保留同一 assistant 轮里的 thinking/text 会让下一跳以 assistant
+    // 结尾（开启 extended thinking 时是禁止的 prefill），或与后续 assistant 轮
+    // 相邻。该轮已没有线下可执行的调用，整轮丢弃，等同于让模型重试这一步。
+    const keptMessages = droppedToolTurns.size
+      ? messages.filter((entry, index) => {
+        if (!droppedToolTurns.has(index)) return true;
+        const next = messages[index + 1];
+        return Boolean(next) && next.role !== 'assistant';
+      })
+      : messages;
     if (key === 'contents') {
       // Gemini 多轮要求 user/model 严格交替；整轮剔除后可能留下连续同角色轮
       // （如携带被拒 functionResponse 的 user 轮被删，前后两个 model 轮相邻）。
       // 沿用 google-shared 转换器自己的手法：合并相邻同角色轮，parts 顺序拼接。
       const merged: any[] = [];
-      for (const entry of messages) {
+      for (const entry of keptMessages) {
         const last = merged[merged.length - 1];
         if (last && last?.role === entry?.role && Array.isArray(last.parts) && Array.isArray(entry.parts)) {
           merged[merged.length - 1] = { ...last, parts: [...last.parts, ...entry.parts] };
@@ -5499,7 +5538,7 @@ export default async function cindyBridge(piApi: any) {
       }
       return { ...payload, [key]: merged };
     }
-    return { ...payload, [key]: messages };
+    return { ...payload, [key]: keptMessages };
   }
   pi.on('before_provider_request', async (event, ctx) => {
     const preparationStarted = performance.now();
@@ -5892,6 +5931,7 @@ export default async function cindyBridge(piApi: any) {
         ...(customInstructions ? { customInstructions } : {}),
         ...(label ? { label } : {}),
       });
+      replayRejectedToolCalls(ctx);
     },
   });
 

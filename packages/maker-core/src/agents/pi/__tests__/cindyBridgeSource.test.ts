@@ -520,8 +520,10 @@ function compiledBridgeModule(): string {
 async function loadRejectedRequestHooks(): Promise<{
   hooks: Map<string, Array<(event: any, ctx: any) => unknown>>;
   fire: (name: string, event: any, ctx: any) => Promise<any>;
+  commands: Map<string, (args: string, ctx: any) => unknown>;
 }> {
   const hooks = new Map<string, Array<(event: any, ctx: any) => unknown>>();
+  const commands = new Map<string, (args: string, ctx: any) => unknown>();
   const module = { exports: {} as { default?: (pi: unknown) => Promise<unknown> } };
   const nodeRequire = createRequire(import.meta.url);
   runInNewContext(compiledBridgeModule(), {
@@ -551,7 +553,9 @@ async function loadRejectedRequestHooks(): Promise<{
       list.push(handler);
       hooks.set(name, list);
     },
-    registerCommand: () => undefined,
+    registerCommand: (name: string, definition: { handler: (args: string, ctx: any) => unknown }) => {
+      commands.set(name, definition.handler);
+    },
     registerTool: () => undefined,
     appendEntry: () => undefined,
     getSettings: () => undefined,
@@ -562,7 +566,7 @@ async function loadRejectedRequestHooks(): Promise<{
     for (const handler of hooks.get(name) ?? []) result = (await handler(event, ctx)) ?? result;
     return result;
   };
-  return { hooks, fire };
+  return { hooks, fire, commands };
 }
 
 it.each([
@@ -1864,7 +1868,7 @@ describe('cindy-bridge extension source', () => {
     };
     const out = filter(anthropic, rejected);
     expect(out.messages.map((message: any) => message.role)).toEqual([
-      'user', 'assistant', 'assistant', 'user',
+      'user', 'assistant', 'user',
     ]);
     expect(JSON.stringify(out)).not.toContain('call_bad');
     expect(JSON.stringify(out)).toContain('call_ok');
@@ -1882,6 +1886,28 @@ describe('cindy-bridge extension source', () => {
     ]);
 
     expect(filter(anthropic, new Set())).toBe(anthropic);
+  });
+
+  it('drops a mixed-content assistant turn when every tool call in it is rejected (codex P1)', () => {
+    const filter = loadRejectedToolCallFilter();
+    const payload = {
+      model: 'x',
+      messages: [
+        { role: 'user', content: [{ type: 'text', text: 'go' }] },
+        { role: 'assistant', content: [
+          { type: 'thinking', thinking: 'plan', signature: 'sig' },
+          { type: 'text', text: 'trying' },
+          { type: 'tool_use', id: 'call_bad', name: 'codemode', input: {} },
+        ] },
+        { role: 'user', content: [{
+          type: 'tool_result', tool_use_id: 'call_bad',
+          content: 'Validation failed for tool "codemode": bad\n\nReceived arguments:\n{}',
+        }] },
+      ],
+    };
+    const out = filter(payload, new Set(['call_bad']));
+    expect(out.messages.map((message: any) => message.role)).toEqual(['user']);
+    expect(JSON.stringify(out)).not.toContain('call_bad');
   });
 
   it('also drops the top-level Responses function_call and keeps non-empty string content', () => {
@@ -2169,6 +2195,35 @@ describe('cindy-bridge extension source', () => {
     expect((await request(restarted)).messages).toEqual(expectedMessages);
   });
 
+  it('replays rejection evidence after the active branch changes (codex P2)', async () => {
+    const rejectionText = 'Validation failed for tool "codemode":\n  - bad\n\nReceived arguments:\n{}';
+    let branch: any[] = [];
+    const ctx = {
+      model: { api: 'openai-completions' },
+      ui: { notify: vi.fn() },
+      sessionManager: { getBranch: () => branch },
+      waitForIdle: async () => {},
+      navigateTree: async () => {
+        branch = [{ type: 'message', message: { role: 'toolResult', toolCallId: 'call_bad',
+          toolName: 'codemode', isError: true, content: [{ type: 'text', text: rejectionText }] } }];
+      },
+    };
+    const live = await loadRejectedRequestHooks();
+    const payload = { messages: [
+      { role: 'user', content: 'go' },
+      { role: 'assistant', content: null, tool_calls: [
+        { id: 'call_bad', type: 'function', function: { name: 'codemode' } } ] },
+      { role: 'tool', tool_call_id: 'call_bad', content: rejectionText },
+    ] };
+    const before = await live.fire('before_provider_request', { payload }, ctx);
+    expect(JSON.stringify(before)).toContain('call_bad');
+    const switchBranch = live.commands.get('cindy-branch-switch');
+    expect(switchBranch).toBeDefined();
+    await switchBranch!(encodeURIComponent(JSON.stringify({ entryId: 'entry_after_switch' })), ctx);
+    const after = await live.fire('before_provider_request', { payload }, ctx);
+    expect(JSON.stringify(after)).not.toContain('call_bad');
+  });
+
   it('retains evidence for every rejected call in the branch — no cap, no eviction (codex P2)', async () => {
     const rejectionText = 'Validation failed for tool "codemode":\n  - bad\n\nReceived arguments:\n{}';
     const model = { api: 'openai-completions', compat: { maxToolCallIdLength: 64 } };
@@ -2198,6 +2253,58 @@ describe('cindy-bridge extension source', () => {
     expect(wire).not.toContain('call_65');
     expect(wire).not.toContain('call_1');
     expect(wire).toContain('"ok"');
+  });
+
+  it('matches Responses call and item ids recorded as one composite id (codex P1)', async () => {
+    const rejectionText = 'Validation failed for tool "codemode":\n  - bad\n\nReceived arguments:\n{}';
+    const ctx = { model: { api: 'openai-responses' }, ui: { notify: vi.fn() } };
+    const live = await loadRejectedRequestHooks();
+    await live.fire('tool_execution_end', { isError: true, toolCallId: 'call_bad|fc_bad', toolName: 'codemode',
+      result: { content: [{ type: 'text', text: rejectionText }] } }, ctx);
+    await live.fire('tool_execution_end', { isError: true, toolCallId: 'call_custom|fc_custom',
+      toolName: 'codemode', result: { content: [{ type: 'text', text: rejectionText }] } }, ctx);
+    const payload = { input: [
+      { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'go' }] },
+      { type: 'function_call', id: 'fc_bad', call_id: 'call_bad', name: 'codemode', arguments: '{}' },
+      { type: 'function_call_output', call_id: 'call_bad', output: rejectionText },
+      { type: 'custom_tool_call', id: 'fc_custom', call_id: 'call_custom', name: 'codemode', input: '{}' },
+      { type: 'custom_tool_call_output', call_id: 'call_custom', output: rejectionText },
+      { type: 'function_call', id: 'fc_ok', call_id: 'call_ok', name: 'bash', arguments: '{"command":"ls"}' },
+      { type: 'function_call_output', call_id: 'call_ok', output: 'a.txt' },
+    ] };
+    const out = await live.fire('before_provider_request', { payload }, ctx);
+    const wire = JSON.stringify(out);
+    expect(wire).not.toContain('call_bad');
+    expect(wire).not.toContain('fc_bad');
+    expect(wire).not.toContain('call_custom');
+    expect(wire).not.toContain('fc_custom');
+    expect(wire).toContain('call_ok');
+  });
+
+  it('replays a persisted Responses composite rejection at session start (codex P1)', async () => {
+    const rejectionText = 'Validation failed for tool "codemode":\n  - bad\n\nReceived arguments:\n{}';
+    const live = await loadRejectedRequestHooks();
+    await live.fire('session_start', {}, {
+      sessionManager: { getBranch: () => [
+        { type: 'message', message: { role: 'toolResult', toolCallId: 'call_bad|fc_bad',
+          toolName: 'codemode', isError: true, content: [{ type: 'text', text: rejectionText }] } },
+      ] },
+      ui: { notify: vi.fn() },
+      modelRegistry: { getAll: () => [] },
+    });
+    const payload = { input: [
+      { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'go' }] },
+      { type: 'function_call', id: 'fc_bad', call_id: 'call_bad', name: 'codemode', arguments: '{}' },
+      { type: 'function_call_output', call_id: 'call_bad', output: rejectionText },
+      { type: 'function_call', id: 'fc_ok', call_id: 'call_ok', name: 'bash', arguments: '{"command":"ls"}' },
+      { type: 'function_call_output', call_id: 'call_ok', output: 'a.txt' },
+    ] };
+    const out = await live.fire('before_provider_request', { payload },
+      { model: { api: 'openai-responses' }, ui: { notify: vi.fn() } });
+    const wire = JSON.stringify(out);
+    expect(wire).not.toContain('call_bad');
+    expect(wire).not.toContain('fc_bad');
+    expect(wire).toContain('call_ok');
   });
 
   it('does not record a tool-originated error that merely quotes the validation prefix (codex P2)', async () => {

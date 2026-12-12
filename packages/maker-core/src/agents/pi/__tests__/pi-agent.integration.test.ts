@@ -252,6 +252,110 @@ function responsesStreamBody(text: string, model: string, usage = {
   ]);
 }
 
+function responsesToolUseBody(
+  toolName: string,
+  input: Record<string, unknown>,
+  model: string,
+  ids: { callId: string; itemId: string },
+): string {
+  const responseId = 'resp_tool_12150';
+  const item = {
+    id: ids.itemId,
+    type: 'function_call',
+    status: 'completed',
+    call_id: ids.callId,
+    name: toolName,
+    arguments: JSON.stringify(input),
+  };
+  const usage = {
+    input_tokens: 42,
+    input_tokens_details: { cached_tokens: 0, cache_write_tokens: 0 },
+    output_tokens: 9,
+    output_tokens_details: { reasoning_tokens: 0 },
+    total_tokens: 51,
+  };
+  const completed = {
+    id: responseId,
+    object: 'response',
+    created_at: 1,
+    status: 'completed',
+    error: null,
+    incomplete_details: null,
+    instructions: null,
+    max_output_tokens: null,
+    model,
+    output: [item],
+    parallel_tool_calls: true,
+    previous_response_id: null,
+    reasoning: { effort: 'xhigh', summary: null },
+    store: false,
+    temperature: 1,
+    text: { format: { type: 'text' } },
+    tool_choice: 'auto',
+    tools: [],
+    top_p: 1,
+    truncation: 'disabled',
+    usage,
+    metadata: {},
+  };
+  return sse([
+    {
+      event: 'response.created',
+      data: {
+        type: 'response.created',
+        sequence_number: 0,
+        response: { ...completed, status: 'in_progress', output: [], usage: null },
+      },
+    },
+    {
+      event: 'response.output_item.added',
+      data: {
+        type: 'response.output_item.added',
+        sequence_number: 1,
+        response_id: responseId,
+        output_index: 0,
+        item: { ...item, status: 'in_progress', arguments: '' },
+      },
+    },
+    {
+      event: 'response.function_call_arguments.delta',
+      data: {
+        type: 'response.function_call_arguments.delta',
+        sequence_number: 2,
+        response_id: responseId,
+        item_id: item.id,
+        output_index: 0,
+        delta: item.arguments,
+      },
+    },
+    {
+      event: 'response.function_call_arguments.done',
+      data: {
+        type: 'response.function_call_arguments.done',
+        sequence_number: 3,
+        response_id: responseId,
+        item_id: item.id,
+        output_index: 0,
+        arguments: item.arguments,
+      },
+    },
+    {
+      event: 'response.output_item.done',
+      data: {
+        type: 'response.output_item.done',
+        sequence_number: 4,
+        response_id: responseId,
+        output_index: 0,
+        item,
+      },
+    },
+    {
+      event: 'response.completed',
+      data: { type: 'response.completed', sequence_number: 5, response: completed },
+    },
+  ]);
+}
+
 function chatCompletionsStreamBody(text: string, model: string): string {
   return [
     `data: ${JSON.stringify({
@@ -320,6 +424,71 @@ function anthropicToolUseBody(
     },
     { event: 'message_stop', data: { type: 'message_stop' } },
   ]);
+}
+
+function anthropicMixedToolUseBody(
+  toolName: string,
+  input: Record<string, unknown>,
+  toolCallId: string,
+): string {
+  return sse([
+    {
+      event: 'message_start',
+      data: {
+        type: 'message_start',
+        message: {
+          id: 'msg_mixed_tool_1',
+          type: 'message',
+          role: 'assistant',
+          model: 'pi-test-model',
+          content: [],
+          stop_reason: null,
+          usage: { input_tokens: 42, output_tokens: 0 },
+        },
+      },
+    },
+    {
+      event: 'content_block_start',
+      data: { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } },
+    },
+    {
+      event: 'content_block_delta',
+      data: { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'trying the tool' } },
+    },
+    { event: 'content_block_stop', data: { type: 'content_block_stop', index: 0 } },
+    {
+      event: 'content_block_start',
+      data: {
+        type: 'content_block_start',
+        index: 1,
+        content_block: { type: 'tool_use', id: toolCallId, name: toolName, input: {} },
+      },
+    },
+    {
+      event: 'content_block_delta',
+      data: { type: 'content_block_delta', index: 1, delta: { type: 'input_json_delta', partial_json: JSON.stringify(input) } },
+    },
+    { event: 'content_block_stop', data: { type: 'content_block_stop', index: 1 } },
+    {
+      event: 'message_delta',
+      data: { type: 'message_delta', delta: { stop_reason: 'tool_use', stop_sequence: null }, usage: { output_tokens: 9 } },
+    },
+    { event: 'message_stop', data: { type: 'message_stop' } },
+  ]);
+}
+
+function syntheticCodemodePackage(root: string): string {
+  const pkg = path.join(root, 'package');
+  mkdirSync(pkg);
+  writeFileSync(path.join(pkg, 'package.json'), JSON.stringify({
+    name: 'synthetic-codemode', version: '1.0.0', pi: { extensions: ['./index.ts'] },
+  }));
+  writeFileSync(path.join(pkg, 'index.ts'), `export default function(pi) {
+    pi.registerTool({name:'codemode',label:'Synthetic codemode',description:'SYNTHETIC_CODEMODE_12150',
+      parameters:{type:'object',properties:{code:{type:'string'}},required:['code']},
+      async execute(){return {content:[{type:'text',text:'CODEMODE_OK_12150'}]};}});
+  }`);
+  return pkg;
 }
 
 describe.skipIf(!piAvailable)('PiAgent integration (real pi binary + fake gateway)', () => {
@@ -514,16 +683,7 @@ describe.skipIf(!piAvailable)('PiAgent integration (real pi binary + fake gatewa
 
   it('rebuilds a validator-rejected codemode call on retry and after resume (pi#12150)', { timeout: 120_000 }, async () => {
     const root = mkdtempSync(path.join(tmpdir(), 'pi-reject-12150-'));
-    const pkg = path.join(root, 'package');
-    mkdirSync(pkg);
-    writeFileSync(path.join(pkg, 'package.json'), JSON.stringify({
-      name: 'synthetic-codemode', version: '1.0.0', pi: { extensions: ['./index.ts'] },
-    }));
-    writeFileSync(path.join(pkg, 'index.ts'), `export default function(pi) {
-      pi.registerTool({name:'codemode',label:'Synthetic codemode',description:'SYNTHETIC_CODEMODE_12150',
-        parameters:{type:'object',properties:{code:{type:'string'}},required:['code']},
-        async execute(){return {content:[{type:'text',text:'CODEMODE_OK_12150'}]};}});
-    }`);
+    const pkg = syntheticCodemodePackage(root);
     const deps = buildDeps();
     deps.resolvePiAgentHome = () => path.join(root, 'agent');
     deps.resolvePiNativePackagePaths = async () => [pkg];
@@ -612,6 +772,123 @@ describe.skipIf(!piAvailable)('PiAgent integration (real pi binary + fake gatewa
         })]),
       }));
       expect(readFileSync(nativeId, 'utf8').startsWith(original)).toBe(true);
+    } finally {
+      await handle?.close();
+      validateRequest = undefined;
+      scriptedResponses.length = 0;
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('drops a Responses rejection recorded with the composite call|item id (pi#12150)', { timeout: 120_000 }, async () => {
+    const root = mkdtempSync(path.join(tmpdir(), 'pi-reject-responses-12150-'));
+    const pkg = syntheticCodemodePackage(root);
+    const deps = buildDeps();
+    deps.resolvePiAgentHome = () => path.join(root, 'agent');
+    deps.resolvePiNativePackagePaths = async () => [pkg];
+    deps.preparePiExtraSpawnConfig = async () => ({ mcpEnv: { HOME: root, USERPROFILE: root, PI_OFFLINE: '1' } });
+    deps.capabilityAdditions = {
+      availableModels: [
+        ...(deps.capabilityAdditions?.availableModels ?? []),
+        { id: 'pi-responses-model', displayName: 'Pi Responses Model', contextWindow: 200_000,
+          efforts: [], defaultEffort: null },
+      ],
+    };
+    deps.resolvePiGatewayModelApi = (_providerId, modelId) =>
+      modelId === 'pi-responses-model' ? 'openai-responses' : 'anthropic-messages';
+    const badCallId = 'call_reject12150';
+    const badItemId = 'fc_reject12150';
+    const REJECTION_MARK = 'Validation failed for tool "codemode"';
+    validateRequest = request => {
+      const wire = JSON.stringify(request);
+      if (wire.includes(badCallId) || wire.includes(badItemId) || wire.includes(REJECTION_MARK)) {
+        return 'fixture: rejected Responses call still on the wire (pi#12150 lockout)';
+      }
+      return undefined;
+    };
+    let handle: AgentSessionHandle | undefined;
+    const offset = seenRequests.length;
+    try {
+      handle = await new PiAgent(deps).startSession({ sessionId: 'reject-responses-12150',
+        workingDir: root, model: 'pi-responses-model', permissionMode: 'bypassPermissions' });
+      scriptedResponses.push(
+        responsesToolUseBody('codemode', {}, 'pi-responses-model', { callId: badCallId, itemId: badItemId }),
+        responsesStreamBody('REJECT_RESPONSES_12150_DONE', 'pi-responses-model'),
+      );
+      const events: AgentEvent[] = [];
+      const done = (async () => { for await (const event of handle!.events()) {
+        events.push(event);
+        if (event.type === 'done') return;
+      } })();
+      await handle.send({ type: 'user', content: 'Run codemode once.' });
+      await done;
+      expect(events.filter(event => event.type === 'error')).toEqual([]);
+      expect(JSON.stringify(events)).toContain('REJECT_RESPONSES_12150_DONE');
+      const requests = seenRequests.slice(offset).map(request => JSON.parse(request.body));
+      expect(requests).toHaveLength(2);
+      expect(JSON.stringify(requests[1])).not.toContain(badCallId);
+      expect(JSON.stringify(requests[1])).not.toContain(badItemId);
+      expect(JSON.stringify(requests[1])).not.toContain(REJECTION_MARK);
+      const nativeMessages = readFileSync(handle.id, 'utf8').trim().split('\n').map(line => JSON.parse(line))
+        .filter(entry => entry.type === 'message').map(entry => entry.message);
+      expect(nativeMessages).toContainEqual(expect.objectContaining({
+        role: 'toolResult', toolCallId: `${badCallId}|${badItemId}`, isError: true,
+        content: expect.arrayContaining([expect.objectContaining({
+          type: 'text', text: expect.stringContaining(REJECTION_MARK),
+        })]),
+      }));
+    } finally {
+      await handle?.close();
+      validateRequest = undefined;
+      scriptedResponses.length = 0;
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('drops a mixed-content rejected assistant turn so the retry still ends with user (pi#12150)', { timeout: 120_000 }, async () => {
+    const root = mkdtempSync(path.join(tmpdir(), 'pi-reject-mixed-12150-'));
+    const pkg = syntheticCodemodePackage(root);
+    const deps = buildDeps();
+    deps.resolvePiAgentHome = () => path.join(root, 'agent');
+    deps.resolvePiNativePackagePaths = async () => [pkg];
+    deps.preparePiExtraSpawnConfig = async () => ({ mcpEnv: { HOME: root, USERPROFILE: root, PI_OFFLINE: '1' } });
+    const badId = 'toolu_mixed12150';
+    const REJECTION_MARK = 'Validation failed for tool "codemode"';
+    validateRequest = request => {
+      const wire = JSON.stringify(request);
+      if (wire.includes(badId) || wire.includes(REJECTION_MARK)) {
+        return 'fixture: rejected mixed-content call still on the wire (pi#12150 lockout)';
+      }
+      const messages = Array.isArray(request.messages) ? request.messages : [];
+      if (messages[messages.length - 1]?.role === 'assistant') {
+        return 'fixture: assistant-prefill retry (anthropic 400)';
+      }
+      return undefined;
+    };
+    let handle: AgentSessionHandle | undefined;
+    const offset = seenRequests.length;
+    try {
+      handle = await new PiAgent(deps).startSession({ sessionId: 'reject-mixed-12150',
+        workingDir: root, model: 'pi-test-model', permissionMode: 'bypassPermissions' });
+      scriptedResponses.push(
+        anthropicMixedToolUseBody('codemode', {}, badId),
+        anthropicStreamBody('MIXED_REJECT_12150_DONE'),
+      );
+      const events: AgentEvent[] = [];
+      const done = (async () => { for await (const event of handle!.events()) {
+        events.push(event);
+        if (event.type === 'done') return;
+      } })();
+      await handle.send({ type: 'user', content: 'Run codemode once.' });
+      await done;
+      expect(events.filter(event => event.type === 'error')).toEqual([]);
+      expect(JSON.stringify(events)).toContain('MIXED_REJECT_12150_DONE');
+      const requests = seenRequests.slice(offset).map(request => JSON.parse(request.body));
+      expect(requests).toHaveLength(2);
+      expect(JSON.stringify(requests[1])).not.toContain(badId);
+      expect(JSON.stringify(requests[1])).not.toContain(REJECTION_MARK);
+      expect(requests[1].messages.at(-1).role).toBe('user');
+      expect(JSON.stringify(requests[1])).toContain('Run codemode once.');
     } finally {
       await handle?.close();
       validateRequest = undefined;
