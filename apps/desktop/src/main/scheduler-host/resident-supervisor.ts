@@ -34,6 +34,12 @@ import {
   type ResidentExecutorOptions,
   type ResidentStartEvent,
 } from './resident-script-runner.js';
+import {
+  acquireWorktreeRuntimeLease,
+  recordWorktreeRuntimeLeaseChild,
+  releaseWorktreeRuntimeLease,
+  type WorktreeRuntimeLease,
+} from '../worktree/runtimeLeases.js';
 
 const BACKOFF_BASE_MS = 1_000;
 const BACKOFF_MAX_MS = 5 * 60_000;
@@ -50,6 +56,12 @@ export interface ResidentSupervisorNotify {
   schedule: Schedule;
   kind: 'circuit_open';
   reason: string;
+}
+
+export interface ResidentWorktreeLeasePort {
+  acquire(scheduleId: string, workingDir: string): Promise<WorktreeRuntimeLease | null>;
+  recordChild(lease: WorktreeRuntimeLease, pid: number): void;
+  release(lease: WorktreeRuntimeLease): Promise<void>;
 }
 
 export interface ResidentSupervisorDeps {
@@ -77,6 +89,7 @@ export interface ResidentSupervisorDeps {
   isPassive?: () => boolean;
   admitGeneration?: (schedule: Schedule, signal: AbortSignal) => Promise<FireResult | null>;
   nativeScope?: { executable: string; receiptDirectory: string };
+  worktreeLease?: ResidentWorktreeLeasePort;
 }
 
 interface PendingEvent {
@@ -157,6 +170,7 @@ export class ResidentSupervisor {
   private readonly random: () => number;
   private readonly suspendGapMs: number;
   private readonly createExecutor: (options: ResidentExecutorOptions) => ResidentScriptExecutor;
+  private readonly worktreeLease: ResidentWorktreeLeasePort;
   private watchdog: ReturnType<typeof setInterval> | null = null;
   private lastTickAt = 0;
   private shuttingDown = false;
@@ -168,6 +182,11 @@ export class ResidentSupervisor {
     this.random = deps.random ?? Math.random;
     this.suspendGapMs = deps.suspendGapMs ?? SCHEDULER_SUSPEND_GAP_MS;
     this.createExecutor = deps.createExecutor ?? (options => new ResidentScriptExecutor(options));
+    this.worktreeLease = deps.worktreeLease ?? {
+      acquire: (scheduleId, workingDir) => acquireWorktreeRuntimeLease(scheduleId, workingDir),
+      recordChild: (lease, pid) => recordWorktreeRuntimeLeaseChild(lease, pid),
+      release: lease => releaseWorktreeRuntimeLease(lease),
+    };
   }
 
   async ensure(input: EnsureInput): Promise<void> {
@@ -800,6 +819,27 @@ export class ResidentSupervisor {
       inst.pid = null;
       let executor: ResidentScriptExecutor | null = null;
       const stillCurrent = () => executor !== null && inst.executor === executor;
+      let worktreeLease: WorktreeRuntimeLease | null = null;
+      let worktreeLeaseReleasing = false;
+      const recordedRuntimePids = new Set<number>();
+      const releaseWorktreeLease = (): void => {
+        const lease = worktreeLease;
+        worktreeLease = null;
+        if (!lease || worktreeLeaseReleasing) return;
+        worktreeLeaseReleasing = true;
+        void this.worktreeLease.release(lease).catch(error => {
+          this.deps.logger?.warn?.('[resident-supervisor] worktree runtime lease release failed', {
+            scheduleId: inst.schedule.id,
+            error: error instanceof Error ? error.message : String(error),
+          });
+        });
+      };
+      const recordRuntimeChild = (pid: number | null | undefined): void => {
+        if (!worktreeLease || pid === null || pid === undefined || !Number.isSafeInteger(pid) || pid <= 0
+          || recordedRuntimePids.has(pid)) return;
+        recordedRuntimePids.add(pid);
+        this.worktreeLease.recordChild(worktreeLease, pid);
+      };
       let terminalDelivered = false;
       let leaseConfirmed = false;
       let readyBeforeLease = false;
@@ -821,7 +861,11 @@ export class ResidentSupervisor {
         this.handleExecutorTerminated(inst, error);
       };
       const previousStderr = inst.executor?.stderrTail ?? '';
+      const workingDir = inst.schedule.workingDir?.trim() ?? '';
       try {
+        worktreeLease = await this.worktreeLease.acquire(`resident:${inst.schedule.id}:${lease.generation}`, workingDir);
+        if (invalidStart()) throw abortError();
+        if (nativeOwner) recordRuntimeChild(nativeOwner.child.pid);
         executor = this.createExecutor({
         initialStderrLines: previousStderr ? previousStderr.split('\n') : undefined,
         ...((nativeOwner || process.platform !== 'win32') ? { processFactory: nativeOwner ? nativeResidentProcessFactory(nativeOwner, () => ({
@@ -839,7 +883,7 @@ export class ResidentSupervisor {
           scriptConfig: inst.schedule.scriptConfig
             ? { command: inst.schedule.scriptConfig.command, timeoutSec: inst.schedule.scriptConfig.timeoutMs }
             : null,
-          workingDir: inst.schedule.workingDir,
+          workingDir,
           targetSessionId: inst.schedule.targetSessionId,
         },
         runId: residentRunId(inst),
@@ -866,6 +910,7 @@ export class ResidentSupervisor {
         },
         onReady: () => {
           if (!stillCurrent()) return;
+          recordRuntimeChild(executor?.pid);
           if (!leaseConfirmed) readyBeforeLease = true;
           else publishReady();
         },
@@ -880,12 +925,14 @@ export class ResidentSupervisor {
         },
         onTerminated: reportTermination,
         onExit: info => {
+          releaseWorktreeLease();
           if (!stillCurrent()) return;
           reportTermination(new Error(`执行体已退出（${info.error?.message ?? (info.signal ? `signal=${info.signal}` : `code=${info.code ?? 'null'}`)}）`));
           this.handleExecutorExit(inst, info);
         },
         });
       } catch (error) {
+        releaseWorktreeLease();
         if (nativeOwner) await nativeOwner.release();
         await this.recordStopped(inst);
         throw error;
@@ -901,10 +948,12 @@ export class ResidentSupervisor {
         inst.desired = false;
         inst.stopping = true;
         this.killExecutor(inst, 'synchronous-start-failed');
+        if (!executor.pid) releaseWorktreeLease();
         throw error;
       }
       inst.pid = executor.pid;
       inst.startedAt = executor.startedAt;
+      recordRuntimeChild(inst.pid);
       this.armStartDeadline(inst);
       try {
         await this.flushLease(inst, {

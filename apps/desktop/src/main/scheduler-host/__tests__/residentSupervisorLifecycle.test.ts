@@ -2,8 +2,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { Schedule, ScheduleResidentConfig } from '@cindy/maker-scheduler';
 
+import type { WorktreeRuntimeLease } from '../../worktree/runtimeLeases';
 import { canTakeoverLease, type ResidentLease, type ResidentLeaseStore } from '../resident-lease-store';
-import { ResidentSupervisor, sumProcessTreeKb } from '../resident-supervisor';
+import { ResidentSupervisor, sumProcessTreeKb, type ResidentWorktreeLeasePort } from '../resident-supervisor';
 import { SchedulerScriptCapabilityBroker } from '../script-capability-broker';
 import { SCRIPT_RESULT_CAP } from '../script-protocol';
 import { QUIT_RESWEEP_BUDGET_MS } from '../resident-supervisor';
@@ -177,15 +178,37 @@ function makeFake(events: FakeOptions = {}) {
   };
 }
 
+function worktreeLeasePort() {
+  const acquired: Array<{ scheduleId: string; workingDir: string; lease: WorktreeRuntimeLease }> = [];
+  const children: Array<{ lease: WorktreeRuntimeLease; pid: number }> = [];
+  const released: WorktreeRuntimeLease[] = [];
+  return {
+    acquired,
+    children,
+    released,
+    port: {
+      acquire: async (scheduleId: string, workingDir: string) => {
+        const lease: WorktreeRuntimeLease = { file: `${scheduleId}.lease`, physicalPath: workingDir };
+        acquired.push({ scheduleId, workingDir, lease });
+        return lease;
+      },
+      recordChild: (lease: WorktreeRuntimeLease, pid: number) => { children.push({ lease, pid }); },
+      release: async (lease: WorktreeRuntimeLease) => { released.push(lease); },
+    } satisfies ResidentWorktreeLeasePort,
+  };
+}
+
 function harness(options: {
   fake?: FakeOptions | ((generation: number) => FakeOptions);
   supervisor?: Partial<ConstructorParameters<typeof ResidentSupervisor>[0]>;
 } = {}) {
   const leaseStore = new MemoryLeaseStore();
   const fakes: ReturnType<typeof makeFake>[] = [];
+  const worktreeLeases = worktreeLeasePort();
   const supervisor = new ResidentSupervisor({
     leaseStore,
     callCapability: async () => null,
+    worktreeLease: worktreeLeases.port,
     createExecutor: executorOptions => {
       const fake = makeFake(
         typeof options.fake === 'function' ? options.fake(fakes.length) : options.fake,
@@ -196,7 +219,7 @@ function harness(options: {
     },
     ...options.supervisor,
   });
-  return { supervisor, leaseStore, fakes };
+  return { supervisor, leaseStore, fakes, worktreeLeases };
 }
 
 const signal = () => new AbortController().signal;
@@ -297,7 +320,7 @@ describe('ResidentSupervisor lifecycle', () => {
     await Promise.all([failure, secondFailure]);
     expect(fakes[0]!.state.killCalls).toBe(1);
     expect(canTakeoverLease((await leaseStore.read(input.id))!)).toBe(false);
-    const restarted = new ResidentSupervisor({ leaseStore, callCapability: async () => null });
+    const restarted = new ResidentSupervisor({ leaseStore, callCapability: async () => null, worktreeLease: worktreeLeasePort().port });
     await expect(restarted.ensure(request)).rejects.toMatchObject({ code: 'RESIDENT_STOP_UNCONFIRMED' });
     restarted.dispose();
     supervisor.dispose();
@@ -470,15 +493,74 @@ describe('ResidentSupervisor lifecycle', () => {
 
   it('releases the lease when executor construction fails before startup', async () => {
     const leaseStore = new MemoryLeaseStore();
+    const worktreeLeases = worktreeLeasePort();
     const supervisor = new ResidentSupervisor({
       leaseStore,
       callCapability: async () => null,
+      worktreeLease: worktreeLeases.port,
       createExecutor: () => { throw new Error('construction failed'); },
     });
     const input = schedule();
     await expect(supervisor.ensure({ schedule: input, config: input.residentConfig as Required<ScheduleResidentConfig>, signal: signal() }))
       .rejects.toThrow('construction failed');
     expect(canTakeoverLease((await leaseStore.read(input.id))!)).toBe(true);
+    expect(worktreeLeases.released).toEqual([worktreeLeases.acquired[0]!.lease]);
+    supervisor.dispose();
+  });
+
+  it('holds a worktree runtime lease for the resident process until it exits', async () => {
+    const { supervisor, fakes, worktreeLeases } = harness();
+    const input = schedule();
+    const request = { schedule: input, config: input.residentConfig as Required<ScheduleResidentConfig>, signal: signal() };
+    await supervisor.ensure(request);
+    expect(worktreeLeases.acquired).toEqual([{
+      scheduleId: `resident:${input.id}:1`,
+      workingDir: input.workingDir,
+      lease: expect.objectContaining({ physicalPath: input.workingDir }),
+    }]);
+    expect(worktreeLeases.children).toEqual([{ lease: worktreeLeases.acquired[0]!.lease, pid: fakes[0]!.executor.pid }]);
+    expect(worktreeLeases.released).toEqual([]);
+    const released = supervisor.release({ schedule: input, signal: signal() });
+    await vi.advanceTimersByTimeAsync(10);
+    await released;
+    expect(worktreeLeases.released).toEqual([worktreeLeases.acquired[0]!.lease]);
+    supervisor.dispose();
+  });
+
+  it('keeps the worktree runtime lease while the resident process exit is unconfirmed', async () => {
+    const { supervisor, fakes, worktreeLeases } = harness({ fake: { ready: false, exitOnKill: false } });
+    const input = schedule();
+    const request = { schedule: input, config: input.residentConfig as Required<ScheduleResidentConfig>, signal: signal() };
+    const starting = supervisor.ensure(request);
+    const failed = expect(starting).rejects.toThrow('启动超时');
+    await vi.advanceTimersByTimeAsync(1_100);
+    await failed;
+    expect(fakes[0]!.state.killCalls).toBe(1);
+    expect(worktreeLeases.released).toEqual([]);
+    fakes[0]!.confirmExit();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(worktreeLeases.released).toEqual([worktreeLeases.acquired[0]!.lease]);
+    supervisor.dispose();
+  });
+
+  it('does not spawn a resident process when its worktree runtime lease is unavailable', async () => {
+    const leaseStore = new MemoryLeaseStore();
+    const leased = worktreeLeasePort();
+    let created = 0;
+    const supervisor = new ResidentSupervisor({
+      leaseStore,
+      callCapability: async () => null,
+      worktreeLease: {
+        ...leased.port,
+        acquire: async () => { throw new Error('worktree resource is busy'); },
+      },
+      createExecutor: () => { created += 1; throw new Error('must not construct'); },
+    });
+    const input = schedule();
+    await expect(supervisor.ensure({ schedule: input, config: input.residentConfig as Required<ScheduleResidentConfig>, signal: signal() }))
+      .rejects.toThrow('worktree resource is busy');
+    expect(created).toBe(0);
+    expect(await leaseStore.read(input.id)).toMatchObject({ state: 'stopped', pid: null });
     supervisor.dispose();
   });
 
@@ -1425,6 +1507,7 @@ describe('ResidentSupervisor lifecycle', () => {
     const second = new ResidentSupervisor({
       leaseStore,
       callCapability: async () => null,
+      worktreeLease: worktreeLeasePort().port,
       isPidAlive: () => true,
       readProcessStartTime: async () => fakes[0]!.executor.startedAt,
       killProcessTree,
@@ -1444,6 +1527,7 @@ describe('ResidentSupervisor lifecycle', () => {
       new ResidentSupervisor({
         leaseStore,
         callCapability: async () => null,
+        worktreeLease: worktreeLeasePort().port,
         createExecutor: options => {
           const fake = makeFake({ ready: true });
           fake.setOptions(options);
