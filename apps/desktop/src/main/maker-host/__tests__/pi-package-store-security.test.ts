@@ -832,7 +832,7 @@ describe('Pi package executable-code boundary', () => {
     const listSpawns = () => runtime.spawns.filter(({ args }) => args.includes('list')).length;
     runtime.holdListCommand = true;
     const passive = store.resolveManagedPiPackageResources({ palettePreview: true });
-    let closeFirst: (() => void) | undefined;
+    let closeFirst: ((code: number) => void) | undefined;
     try {
       await vi.waitFor(() => expect(listSpawns()).toBe(1));
       closeFirst = runtime.pendingClose ?? undefined;
@@ -841,7 +841,7 @@ describe('Pi package executable-code boundary', () => {
       expect(listSpawns()).toBe(2);
     } finally {
       runtime.holdListCommand = false;
-      closeFirst?.();
+      closeFirst?.(0);
       await Promise.allSettled([passive]);
     }
   });
