@@ -206,13 +206,17 @@ async function main() {
     }
     line('PASS');
   } finally {
+    let removed = !installed;
     if (installed && !options.keep) {
       line('removing the development service; approve the Windows prompt');
       const remove = run(artifacts.host, ['--elevate-uninstall'], { timeout: 150_000 });
-      if (remove.status !== 0) line(`uninstall failed: ${remove.stdout}${remove.stderr}`);
+      removed = remove.status === 0;
+      if (!removed) line(`uninstall failed: ${remove.stdout}${remove.stderr}`);
       else line(`status after uninstall: ${status(artifacts.host)}`);
     }
-    if (!options.keep) await fs.rm(artifacts.root, { recursive: true, force: true }).catch(() => {});
+    if (!options.keep && removed)
+      await fs.rm(artifacts.root, { recursive: true, force: true }).catch(() => {});
+    else if (!options.keep) line(`helpers kept at ${artifacts.root}`);
   }
 }
 
