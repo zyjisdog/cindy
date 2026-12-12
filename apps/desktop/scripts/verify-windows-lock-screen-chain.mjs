@@ -100,9 +100,14 @@ async function defaultSource() {
 async function stage(source) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'cindy-lock-screen-chain-'));
   const helper = path.join(root, 'resources', 'tools', 'remote-desktop');
-  await fs.mkdir(helper, { recursive: true });
-  for (const name of [hostName, inputName])
-    await fs.copyFile(path.join(source, name), path.join(helper, name));
+  try {
+    await fs.mkdir(helper, { recursive: true });
+    for (const name of [hostName, inputName])
+      await fs.copyFile(path.join(source, name), path.join(helper, name));
+  } catch (error) {
+    await fs.rm(root, { recursive: true, force: true }).catch(() => {});
+    throw error;
+  }
   return {
     root,
     host: path.join(helper, hostName),
