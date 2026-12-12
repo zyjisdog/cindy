@@ -2924,6 +2924,21 @@ describe('PiAgent.startSession failure cleanup (mocked pi process)', () => {
     expect(knobs.closeCount).toBe(2);
   });
 
+  it('does not mount plan extensions into hard read-only sessions', async () => {
+    const handle = await new PiAgent(buildDeps()).startSession({
+      ...opts(),
+      sessionId: 'read-only-plan',
+      readOnlyTools: true,
+    });
+    const args = knobs.spawnedArgs[0]!;
+    const configHome = knobs.spawnedEnvs[0]!.PI_CODING_AGENT_DIR!;
+    expect(knobs.spawnedEnvs[0]!.CINDY_PI_REVIEW_ONLY).toBe('1');
+    const planExtensions = repeatedArgValues(args, '--extension')
+      .filter((value) => value.includes('cindy-plan'));
+    expect(planExtensions).toEqual([]);
+    await handle.close();
+  });
+
   it('always disables project trust and implicit extensions while explicitly restoring only Cindy extensions', async () => {
     const handle = await new PiAgent(buildDeps()).startSession(opts());
     const args = knobs.spawnedArgs[0]!;

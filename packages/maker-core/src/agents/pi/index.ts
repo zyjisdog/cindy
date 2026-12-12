@@ -2960,8 +2960,8 @@ export class PiAgent extends BaseAgent {
     await mkdirp(extensionsDir);
     const bridgeExtensionPath = joinRemotePosixPath(extensionsDir, CINDY_BRIDGE_EXTENSION_FILENAME);
     await writeFile(bridgeExtensionPath, CINDY_BRIDGE_EXTENSION_SOURCE);
-    const planExtensionSupported =
-      isCindyTodoWriteEnabled() && !reviewMode && !opts[LOCAL_AGENT_CLIENT]?.hostToolsOnly;
+    const planExtensionsAvailable = !hardReadOnly && !opts[LOCAL_AGENT_CLIENT]?.hostToolsOnly;
+    const planExtensionSupported = isCindyTodoWriteEnabled() && planExtensionsAvailable;
     const planExtensionPath = joinRemotePosixPath(extensionsDir, CINDY_PLAN_EXTENSION_FILENAME);
     if (planExtensionSupported) await writeFile(planExtensionPath, CINDY_PLAN_EXTENSION_SOURCE);
     const subagentExtensionPath = joinRemotePosixPath(extensionsDir, CINDY_SUBAGENT_EXTENSION_FILENAME);
@@ -3535,9 +3535,11 @@ export class PiAgent extends BaseAgent {
       ? joinRemotePosixPath(path.posix.dirname(effectivePiBinaryPath), 'examples', 'extensions', 'plan-mode', 'index.ts')
       : path.join(path.dirname(effectivePiBinaryPath), 'examples', 'extensions', 'plan-mode', 'index.ts');
     let planModeExtAvailable = false;
-    try {
-      planModeExtAvailable = (await statFile(planModeExtPath))?.isFile === true;
-    } catch {
+    if (planExtensionsAvailable) {
+      try {
+        planModeExtAvailable = (await statFile(planModeExtPath))?.isFile === true;
+      } catch {
+      }
     }
 
     const disabledSkillPaths = opts.remoteHostId || isolatedBotProfile(opts.botRuntimeProfile) || reviewMode || hostedGuest
@@ -3721,7 +3723,7 @@ export class PiAgent extends BaseAgent {
         bridgeExtensionPath,
         ...(planExtensionSupported ? ['--extension', planExtensionPath] : []),
         ...(localSubagentSupported ? ['--extension', subagentExtensionPath] : []),
-        ...(!reviewMode && !opts[LOCAL_AGENT_CLIENT]?.hostToolsOnly && planModeExtAvailable ? ['--extension', planModeExtPath] : []),
+        ...(planModeExtAvailable ? ['--extension', planModeExtPath] : []),
         ...(loadProjectResourcesInPlace ? projectResourceArgs : []),
       ];
       args = buildArgs(loadProjectResourcesInPlace ? piProjectResourceCliArgs(projectResourceCli) : []);
@@ -5377,7 +5379,7 @@ export class PiAgent extends BaseAgent {
               return;
             }
             if (event.method === 'setWidget' && event.widgetKey === 'plan-todos') {
-              if (!closed && !accountBoundaryTeardown && !hardReadOnly && !opts[LOCAL_AGENT_CLIENT]?.hostToolsOnly && planModeExtAvailable) {
+              if (!closed && !accountBoundaryTeardown && planModeExtAvailable) {
                 translatePiEvent(event, queue, ctx);
               }
               return;
