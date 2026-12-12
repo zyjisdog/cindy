@@ -110,6 +110,13 @@ export function BotContextWindowBudgetSetting({
   return (
     <SettingsRow
       title={title ?? t('settings.providers.models.advanced.contextLimit')}
+      hint={
+        modelLimitView.error ? (
+          <span role="alert" className="text-[var(--text-danger)]">
+            {t('settings.providers.models.advanced.contextWriteFailed')}
+          </span>
+        ) : undefined
+      }
       wrap
       trailing={
         <Select

@@ -129,6 +129,14 @@ describe('BotContextWindowBudgetSetting', () => {
     expect(limitState.reset).toHaveBeenCalledOnce();
   });
 
+  it('保存失败时在行内提示', () => {
+    limitState.view = { limit: 300_000, isCustomized: true, loading: false, error: true };
+    render(<BotContextWindowBudgetSetting title="Buddy" route={route} />);
+    expect(screen.getByRole('alert').textContent).toContain(
+      'settings.providers.models.advanced.contextWriteFailed',
+    );
+  });
+
   it('解不出当前路由窗口时整行隐藏', () => {
     routeState.bounds = null;
     try {
