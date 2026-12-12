@@ -1,4 +1,5 @@
 import { isPiPlan, PiPlan } from './plan.js';
+import { CINDY_TODO_WRITE_TOOL_NAME } from './cindy-plan-source.js';
 import { markPiResponsesCompletion, type PiResponsesCompletion } from './responses-completion.js';
 import { piToolMarkupProjection } from './tool-markup-projection.js';
 import { parseOutputLimitDetails, type OutputLimitDetails } from '@cindy/maker-shared';
@@ -176,6 +177,7 @@ export interface PiTranslateContext {
   toolNamesByCallId: Map<string, string>;
   plan: PiPlan;
   pendingPlans: Map<string, unknown>;
+  suppressedTodoWrites: Set<string>;
   pendingWorkerDispatches: Set<string>;
   workerDispatched: boolean;
   activeCompaction: { generation: number; background: boolean; model?: string } | null;
@@ -271,6 +273,7 @@ export function createPiTranslateContext(
     toolNamesByCallId: new Map(),
     plan: new PiPlan(),
     pendingPlans: new Map(),
+    suppressedTodoWrites: new Set(),
     pendingWorkerDispatches: new Set(),
     workerDispatched: false,
     pendingAssistantError: null,
@@ -357,6 +360,7 @@ export function pushPiTerminal(queue: AsyncQueue<AgentEvent>, ctx: PiTranslateCo
 
 function settlePiRun(ctx: PiTranslateContext): void {
   ctx.pendingPlans.clear();
+  ctx.suppressedTodoWrites.clear();
   ctx.turnSettled = true;
   ctx.isStreaming = false;
   ctx.pendingPriceVariants = [];
@@ -375,6 +379,7 @@ export function disposePiTranslateContext(ctx: PiTranslateContext): void {
   ctx.subagentToolCalls.clear();
   ctx.toolNamesByCallId.clear();
   ctx.pendingPlans.clear();
+  ctx.suppressedTodoWrites.clear();
   ctx.pendingWorkerDispatches.clear();
   ctx.workerDispatched = false;
 }
@@ -831,6 +836,7 @@ function translatePiEventInternal(
       ctx.turnGeneration += 1;
       ctx.plan = new PiPlan();
       ctx.pendingPlans.clear();
+  ctx.suppressedTodoWrites.clear();
       ctx.cacheRecoveryHasOutput = false;
       ctx.cacheRecoveryHandled = false;
       ctx.pendingHostTurnStartToken = null;
@@ -1015,6 +1021,10 @@ function translatePiEventInternal(
       const toolName = String(event.toolName ?? 'tool');
       const toolArgs = (event.args as Record<string, unknown>) ?? {};
       if (toolUseId) ctx.toolNamesByCallId.set(toolUseId, toolName);
+      if (toolName === CINDY_TODO_WRITE_TOOL_NAME && toolUseId && ctx.plan.ownsNative()) {
+        ctx.suppressedTodoWrites.add(toolUseId);
+        return;
+      }
       if (toolName === 'update_plan' && event.cindyPlanCall === true && !event.parentToolCallId && toolUseId) {
         ctx.pendingPlans.set(toolUseId, toolArgs);
         return;
@@ -1131,6 +1141,7 @@ function translatePiEventInternal(
         }
         queue.push({ type: 'tool_use', source: 'pi', data: { toolName: 'pi:update_plan', toolUseId, input } });
       }
+      if (ctx.suppressedTodoWrites.delete(toolUseId)) return;
       if (ctx.pendingWorkerDispatches.delete(toolUseId) && toolName === 'cindy_mcp_call_tool'
           && !isError && confirmsWorkerDispatch(rawText)) {
         ctx.workerDispatched = true;

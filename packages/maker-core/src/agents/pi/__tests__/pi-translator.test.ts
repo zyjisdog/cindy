@@ -87,6 +87,33 @@ describe('pi translator', () => {
     disposePiTranslateContext(ctx);
   });
 
+  it('keeps the native plan authoritative while the TodoWrite surface is active', () => {
+    const ctx = createPiTranslateContext(noopLogger);
+    const { queue, events } = makeQueue();
+    const send = (type: string, data = {}) => translatePiEvent(ev({ type, ...data }), queue, ctx);
+    send('agent_start');
+    send('extension_ui_request', {
+      method: 'setWidget', widgetKey: 'plan-todos', widgetLines: ['☐ First'],
+    });
+    const tool = {
+      toolName: 'TodoWrite',
+      toolCallId: 'todo-1',
+      args: { todos: [{ content: 'Second', status: 'pending' }] },
+    };
+    send('tool_execution_start', tool);
+    send('tool_execution_end', { ...tool, result: { content: [{ type: 'text', text: '1 item' }] } });
+    expect(events.filter(event => event.type === 'tool_use').map(event => event.data))
+      .toMatchObject([{ toolName: 'update_plan', input: { plan: [{ step: 'First', status: 'in_progress' }] } }]);
+    expect(events.some(event => event.type === 'tool_result_full'
+      && (event.data as { toolUseId?: string }).toolUseId === 'todo-1')).toBe(false);
+    send('extension_ui_request', { method: 'setWidget', widgetKey: 'plan-todos', widgetLines: [] });
+    send('tool_execution_start', { ...tool, toolCallId: 'todo-2' });
+    send('tool_execution_end', { ...tool, toolCallId: 'todo-2', result: {} });
+    expect(events.filter(event => event.type === 'tool_use'
+      && (event.data as { toolName?: string }).toolName === 'TodoWrite')).toHaveLength(1);
+    disposePiTranslateContext(ctx);
+  });
+
   it.each(['agent_settled', 'auto_retry_end'])('clears cancelled progress on %s without changing history on resume', terminal => {
     const ctx = createPiTranslateContext(noopLogger);
     const { queue, events } = makeQueue();

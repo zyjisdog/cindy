@@ -42,6 +42,10 @@ export class PiPlan {
     return plan.length ? this.publish(plan, false) : this.clear();
   }
 
+  ownsNative(): boolean {
+    return this.current?.native === true;
+  }
+
   clear(): AgentEvent | undefined {
     if (!this.current) return;
     const completed = this.current.plan.every(item => item.status === 'completed');
