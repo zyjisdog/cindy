@@ -22,8 +22,14 @@ function parse(argv) {
     if (value === '--lock') result.lock = true;
     else if (value === '--keep') result.keep = true;
     else if (value === '--check') result.check = true;
-    else if (value === '--source') result.source = argv[++index];
-    else if (value === '--timeout') result.timeout = Number(argv[++index]);
+    else if (value === '--source') {
+      result.source = argv[++index];
+      if (!result.source) throw new Error('--source requires a directory');
+    } else if (value === '--timeout') {
+      result.timeout = Number(argv[++index]);
+      if (!Number.isFinite(result.timeout) || result.timeout <= 0)
+        throw new Error('--timeout requires a positive number of seconds');
+    }
     else if (value === '--help' || value === '-h') result.help = true;
     else throw new Error(`Unknown argument: ${value}`);
   }
@@ -216,9 +222,13 @@ async function main() {
       if (!removed) line(`uninstall failed: ${remove.stdout}${remove.stderr}`);
       else line(`status after uninstall: ${status(artifacts.host)}`);
     }
-    if (!options.keep && removed)
-      await fs.rm(artifacts.root, { recursive: true, force: true }).catch(() => {});
-    else if (!options.keep) line(`helpers kept at ${artifacts.root}`);
+    if (!options.keep && removed) {
+      try {
+        await fs.rm(artifacts.root, { recursive: true, force: true });
+      } catch {
+        line(`could not remove ${artifacts.root}`);
+      }
+    } else if (!options.keep) line(`helpers kept at ${artifacts.root}`);
   }
 }
 
