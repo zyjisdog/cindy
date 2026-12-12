@@ -174,11 +174,17 @@ async function main() {
     }
     assert.notEqual(before, 'ready', 'Stop the existing service before running this verification');
     line(`installing the development service for pid ${process.pid}; approve the Windows prompt`);
-    const install = run(
-      artifacts.host,
-      ['--elevate-install', String(process.pid), '--development'],
-      { timeout: 150_000 },
-    );
+    let install;
+    try {
+      install = run(
+        artifacts.host,
+        ['--elevate-install', String(process.pid), '--development'],
+        { timeout: 150_000 },
+      );
+    } catch (error) {
+      installed = true;
+      throw error;
+    }
     const cancelled = /error elevate-launch 1223\b/.test(install.stdout + install.stderr);
     if (install.status !== 0 && !cancelled) installed = true;
     assert.equal(install.status, 0, install.stdout + install.stderr);
