@@ -383,4 +383,26 @@ describe('Goal restore fresh startup prompt', () => {
     expect(deps.wireSession).toHaveBeenCalledWith(healthy);
     expect(session).toBe(healthy);
   });
+
+  it('用同一退役判定重建只带软退役意图的冷启动实例', async () => {
+    const pending = {
+      ...fakeSession(),
+      hasStartedClosing: vi.fn().mockReturnValue(false),
+      hasPendingSoftRetirement: vi.fn().mockReturnValue(true),
+      closeAfterCurrentTurn: vi.fn().mockResolvedValue('closed' as const),
+    } as unknown as Session;
+    const healthy = fakeSession();
+    const createSession = vi.fn().mockResolvedValueOnce(pending).mockResolvedValueOnce(healthy);
+    const maker = {
+      getSession: vi.fn(),
+      getSessionMeta: vi.fn().mockResolvedValue(META),
+      createSession,
+      readLatestStartupUserPrompt: vi.fn().mockResolvedValue({ userPrompt: '保存后的新值', generation: 7 }),
+    };
+    const deps = baseDeps({ maker });
+    const session = await restoreSessionForGoal('session-1', deps);
+    expect(pending.closeAfterCurrentTurn).toHaveBeenCalledWith({ soft: true });
+    expect(createSession).toHaveBeenCalledTimes(2);
+    expect(session).toBe(healthy);
+  });
 });

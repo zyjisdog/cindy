@@ -440,6 +440,7 @@ export class Maker {
   protected readonly lifecycleHooks: SessionLifecycleHooks;
   protected readonly activeSessions = new Map<string, Session>();
   private readonly isolatedBotSessionIds = new Set<string>();
+  private readonly voidedCodexHistoryMarkers = new Set<string>();
   protected readonly listeners = new Set<MakerEventListener>();
   private readonly inFlightSessionCreations = new Map<
     string,
@@ -450,7 +451,7 @@ export class Maker {
   private shutdownStarted = false;
   private localPiPackageRuntimeGeneration = 0;
   private localUserPromptRuntimeGeneration = 0;
-  onStaleStartupPromptRetired?: (session: Session) => void;
+  onStaleStartupPromptRetired?: (session: Session) => void | Promise<void>;
   private mcpHotMountGeneration = 0;
   private readonly failedHandleCleanups = new Map<string, FailedHandleCleanup>();
   private readonly activeCodexThreadClaims = new Map<string, CodexThreadClaimOwner>();
@@ -739,6 +740,9 @@ export class Maker {
           error: String(err),
         });
       }
+    }
+    if (opts.agentKind === 'codex' && this.voidedCodexHistoryMarkers.delete(id)) {
+      startOpts.codexHistoryHasProductPrompt = false;
     }
     if (
       opts.agentKind === 'codex' &&
@@ -1217,9 +1221,14 @@ export class Maker {
       && localUserPromptGeneration !== this.localUserPromptRuntimeGeneration
       && !isolatedBotProfile(startOpts.botRuntimeProfile)
     ) {
+      if (opts.agentKind === 'codex') this.voidedCodexHistoryMarkers.add(meta.id);
       try {
-        this.onStaleStartupPromptRetired?.(session);
-      } catch {
+        await this.onStaleStartupPromptRetired?.(session);
+      } catch (error) {
+        this.logger.warn('failed to clear the stale codex history marker', {
+          sessionId: meta.id,
+          error: String(error),
+        });
       }
       void this.closeSessionIfCurrent(session, 'runtime-refresh', {
         afterCurrentTurn: true,

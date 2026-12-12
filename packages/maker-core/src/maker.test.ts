@@ -839,6 +839,38 @@ describe('Maker user prompt generation fence', () => {
     await vi.waitFor(() => expect(handle.close).toHaveBeenCalled());
   });
 
+  it('voids the codex history marker for the runtime rebuilt after a stale startup', async () => {
+    const staleHandle = createHandle({ id: 'cx-stale-void', agentKind: 'codex' });
+    staleHandle.close = vi.fn(async () => undefined);
+    const rebuiltHandle = createHandle({ id: 'cx-stale-void', agentKind: 'codex' });
+    const startSession = vi.fn()
+      .mockResolvedValueOnce(staleHandle)
+      .mockResolvedValueOnce(rebuiltHandle);
+    const maker = new Maker({
+      agents: { codex: createAgent(startSession, 'codex') },
+      storage: createStorage(),
+      logger: createLogger(),
+    });
+    maker.advanceLocalUserPromptRuntimeGeneration();
+    await maker.createSession({
+      id: 'local-cx-void',
+      agentKind: 'codex',
+      workingDir: '/repo',
+      model: 'cx-model',
+      startupUserPromptGeneration: 0,
+    });
+    await vi.waitFor(() => expect(staleHandle.close).toHaveBeenCalled());
+    await vi.waitFor(() => expect(maker.getSession('local-cx-void')).toBeUndefined());
+    await maker.createSession({
+      id: 'local-cx-void',
+      agentKind: 'codex',
+      workingDir: '/repo',
+      model: 'cx-model',
+      codexHistoryHasProductPrompt: true,
+    });
+    expect(startSession.mock.calls[1][0]).toMatchObject({ codexHistoryHasProductPrompt: false });
+  });
+
   it('keeps prompt-independent bot starts out of the user-prompt fence', async () => {
     const handle = createHandle({ id: 'bot-thread', agentKind: 'codex' });
     handle.close = vi.fn(async () => undefined);

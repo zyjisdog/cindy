@@ -51,15 +51,15 @@ export async function restoreSessionForGoal(
   sessionId: string,
   deps: RestoreGoalSessionDeps,
 ): Promise<SessionLike | undefined> {
+  const retireIfStale = async (candidate: SessionLike): Promise<boolean> => {
+    if (candidate.hasStartedClosing?.()) return true;
+    if (!candidate.hasPendingSoftRetirement?.()) return false;
+    return (await candidate.closeAfterCurrentTurn?.({ soft: true })) === 'closed';
+  };
   const live = deps.maker.getSession(sessionId);
   if (live && live.getStatus?.() !== 'error') {
     await (deps.waitUserPromptInvalidationSettled ?? whenUserPromptInvalidationSettled)();
-    const closingNow = live.hasStartedClosing?.()
-      ? true
-      : live.hasPendingSoftRetirement?.()
-        ? (await live.closeAfterCurrentTurn?.({ soft: true })) === 'closed'
-        : false;
-    if (!closingNow) return live;
+    if (!(await retireIfStale(live))) return live;
   }
 
   const meta = await deps.maker.getSessionMeta(sessionId).catch(() => null);
@@ -125,10 +125,10 @@ export async function restoreSessionForGoal(
     }
 
     let session = await deps.maker.createSession(opts);
-    if (localTask && session.hasStartedClosing()) {
+    for (let attempt = 0; localTask && attempt < 2; attempt += 1) {
+      if (!(await retireIfStale(session))) break;
       await applyFreshStartupPrompt();
-      const rebuilt = await deps.maker.createSession(opts);
-      if (!rebuilt.hasStartedClosing()) session = rebuilt;
+      session = await deps.maker.createSession(opts);
     }
     (deps.markOrcaHydrated ?? markOrcaMcpHydratedIfNeeded)(session.id, opts);
     (deps.wireSession ?? wireSessionToIpc)(session);
