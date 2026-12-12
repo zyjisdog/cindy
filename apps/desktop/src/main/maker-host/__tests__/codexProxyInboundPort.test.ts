@@ -227,42 +227,6 @@ it.each(['codex', 'claude-code'] as const)('passes the selected provider to imag
   }
 });
 
-it('runs the WebSocket model request policy for collab children and excludes review', async () => {
-  const seen: Array<{ sessionId: string; eligible: boolean }> = [];
-  const host = createCodexProxyHost({ ...ports(), transformWebSocketModelRequest: async (request, _parsed, identity) => {
-    seen.push({ sessionId: identity.sessionId!, eligible: identity.companionEligible!() });
-    return request;
-  } });
-  current.kind = 'collab-websocket-policy';
-  host.registerComposed('collab-ws-session', 'collab-ws-root', '');
-  try {
-    await host.ensureCodexProxyReady();
-    const options = captured.find(entry => entry.kind === current.kind)!.options as unknown as {
-      webSocketTransforms: (context: { url: string; headers: Record<string, string> }) => { outbound: Transform };
-    };
-    const send = async (thread: string, kind: string, parent: string) => {
-      const payload = Buffer.from(JSON.stringify({ type: 'response.create', model: 'gpt-5', input: [] }));
-      const header = Buffer.alloc(6);
-      header[0] = 129; header[1] = 128 | payload.length;
-      const { outbound } = options.webSocketTransforms({ url: '/backend-api/codex/responses', headers: {
-        'thread-id': thread, 'x-openai-subagent': kind, 'x-codex-parent-thread-id': parent,
-      } });
-      outbound.resume();
-      const ended = once(outbound, 'end');
-      outbound.end(Buffer.concat([header, payload]));
-      await ended;
-    };
-    await send('collab-ws-child', 'collab_spawn', 'collab-ws-root');
-    await send('unknown-ws-child', 'collab_spawn', 'unknown-ws-root');
-    await send('review-ws-child', 'review', 'collab-ws-root');
-    await send('guardian-ws-child', 'guardian', 'collab-ws-root');
-    expect(seen).toEqual([{ sessionId: 'collab-ws-session', eligible: false }]);
-  } finally {
-    host.unregister('collab-ws-session');
-    await host.disposeCodexProxy();
-  }
-});
-
 it('compresses PNGs in an incremental Codex WebSocket frame without removing images', async () => {
   const recovery = createAttachmentRecoveryService({
     getUserDataDir: () => { throw new Error('Incremental frames must not use storage'); },

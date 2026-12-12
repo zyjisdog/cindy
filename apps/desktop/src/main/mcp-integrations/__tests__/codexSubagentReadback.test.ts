@@ -1,3 +1,6 @@
+import { createRuntimePluginControl } from '../../cindy-brain/runtimeControl.js';
+import { createRuntimeModelRequestProxyPolicy } from '../../maker-ipc/runtimeModelRequestCore.js';
+import { withRuntimePluginDefaults } from '../../../shared/pluginRuntime.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { getLiziMcpSessionContext } from '@cindy/mcps';
@@ -93,7 +96,11 @@ describe('Codex subagent MCP readback', () => {
     expect(result).toMatchObject({ result: { isError: true } });
   });
 
-  it.skipIf(!process.env.CINDY_TEST_TOOL_FOLD_BUNDLE)('routes the local plugin readback through the same task context', async () => {
+  for (const [version, bundle] of [['legacy', process.env.CINDY_TEST_LEGACY_TOOL_FOLD_BUNDLE], ['current', process.env.CINDY_TEST_TOOL_FOLD_BUNDLE]] as const) {
+    it.skipIf(!bundle)(`routes ${version} plugin readback through the same task context`, () => verifyPlugin(bundle!, version === 'legacy'));
+  }
+
+  async function verifyPlugin(bundle: string, legacy: boolean) {
     const handlers: Array<(message: unknown) => Promise<void>> = [];
     const sent: any[] = [];
     const files = new Map<string, string>();
@@ -122,11 +129,27 @@ describe('Codex subagent MCP readback', () => {
     });
     const dispatch = async (message: unknown) => { for (const handler of handlers) await handler(message); };
     try {
-      new vm.Script(fs.readFileSync(process.env.CINDY_TEST_TOOL_FOLD_BUNDLE!, 'utf8')).runInContext(context);
+      new vm.Script(fs.readFileSync(bundle, 'utf8')).runInContext(context);
       const original = `start\n${'xy'.repeat(6000)}\nend`;
-      await dispatch({ type: 'event', name: 'will-model-request', hookId: 'fold', data: { phase: 'payload', sessionId: 'task-a', request: { previous_response_id: 'response-a', input: [{ type: 'function_call_output', call_id: 'call-a', output: original }] }, retained: [] } });
+      const request = { model: 'gpt-5.5', previous_response_id: 'response-a', input: [{ type: 'function_call_output', call_id: 'call-a', output: original }] };
+      await dispatch({ type: 'event', name: 'will-model-request', hookId: 'fold', data: { phase: 'payload', sessionId: 'task-a', request, retained: [] } });
       const verdict = sent.find(message => message.type === 'event-verdict');
-      expect(verdict).toMatchObject({ action: 'transform', readbackTool: 'cindy_toolfold_read' });
+      expect(verdict.action).toBe('transform');
+      expect(verdict.readbackTool).toBe(legacy ? undefined : 'cindy_toolfold_read');
+      const readSettings = () => withRuntimePluginDefaults(undefined, [{ pluginId: 'folder', points: ['will-model-request'] }]);
+      const control = createRuntimePluginControl({
+        readSettings, readTaskSettings: () => undefined, captureOwner: () => () => true,
+        screen: async () => ({ ...verdict, ghostId: 'folder', ghostName: 'Folder' }),
+      });
+      const policy = createRuntimeModelRequestProxyPolicy({ control: () => control, readSettings });
+      const raw = Buffer.from(JSON.stringify(request));
+      const identity = { sessionId: 'task-a', agentKind: 'codex' as const, independentTurnBudget: true };
+      const check = vi.fn(async (instance: string, tool: string) => instance === 'folder' && tool === 'cindy_toolfold_read');
+      const gated = await policy.transformWebSocketModelRequest(raw, request, { ...identity, isReadbackAvailable: check });
+      expect(check).toHaveBeenCalledTimes(legacy ? 0 : 1);
+      expect(JSON.parse(gated.toString())).toEqual(legacy ? request : verdict.request);
+      const ordinary = await policy.transformWebSocketModelRequest(raw, request, { ...identity, independentTurnBudget: false });
+      expect(JSON.parse(ordinary.toString())).toEqual(verdict.request);
       const ref = verdict.request.input[0].output.match(/"call_id":"(tf1-[a-f0-9]{64})"/)?.[1];
       expect(ref).toBeTruthy();
       bridge = await startCodexHttpBridge({ serverFactories: { cindy: () => {
@@ -169,5 +192,5 @@ describe('Codex subagent MCP readback', () => {
     } finally {
       for (const timer of timers) clearTimeout(timer);
     }
-  });
+  }
 });
