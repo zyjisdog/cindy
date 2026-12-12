@@ -1178,7 +1178,7 @@ describe('INPUT_ENQUEUE crash-restored remote Worker pause', () => {
     const sid = 'durable-acp-worker';
     const sqlite = new Database(':memory:');
     sqlite.exec([
-      'CREATE TABLE agent_input_queue_snapshots (session_id TEXT PRIMARY KEY, payload TEXT NOT NULL, updated_at INTEGER);',
+      'CREATE TABLE agent_input_queue_snapshots (session_id TEXT PRIMARY KEY, payload TEXT NOT NULL, updated_at INTEGER, source TEXT, message_id TEXT, authority TEXT, phase TEXT, target_session_id TEXT, target_client_id TEXT);',
       'CREATE TABLE messages (id TEXT, session_id TEXT, client_id TEXT, role TEXT, rewind_at INTEGER, created_at INTEGER);',
       'CREATE TABLE sessions (id TEXT PRIMARY KEY, cleared_at INTEGER);',
     ].join('\n'));
@@ -8196,7 +8196,7 @@ describe('AgentInputCoordinator send transaction', () => {
       const sid = 'remote-route-refusal';
       const reason = '[REMOTE_COMPAT_MODE_UNSUPPORTED]';
       const sqlite = new Database(':memory:');
-      sqlite.exec('CREATE TABLE agent_input_queue_snapshots (session_id TEXT PRIMARY KEY, payload TEXT NOT NULL, updated_at INTEGER)');
+      sqlite.exec('CREATE TABLE agent_input_queue_snapshots (session_id TEXT PRIMARY KEY, payload TEXT NOT NULL, updated_at INTEGER, source TEXT, message_id TEXT, authority TEXT, phase TEXT, target_session_id TEXT, target_client_id TEXT)');
       setCurrentDbClient({ drizzle: drizzle(sqlite) } as unknown as DbClient, 'queue-refusal-test');
       try {
         const live = createHarness();
@@ -19365,7 +19365,7 @@ describe('Orca report durable recovery', () => {
   it.each(['snapshot-failure', 'user-withdrawal', 'merged-replacement'] as const)('preserves report debt unless the user cancels: %s', async mode => {
     const sqlite = new Database(':memory:');
     sqlite.exec([
-      'CREATE TABLE agent_input_queue_snapshots (session_id TEXT PRIMARY KEY, payload TEXT NOT NULL, updated_at INTEGER);',
+      'CREATE TABLE agent_input_queue_snapshots (session_id TEXT PRIMARY KEY, payload TEXT NOT NULL, updated_at INTEGER, source TEXT, message_id TEXT, authority TEXT, phase TEXT, target_session_id TEXT, target_client_id TEXT);',
       'CREATE TABLE messages (id TEXT, session_id TEXT, client_id TEXT, role TEXT, content TEXT, tool_use_id TEXT, agent_meta TEXT, agent_kind TEXT, rewind_at INTEGER, created_at INTEGER, UNIQUE(session_id, client_id));',
       'CREATE TABLE sessions (id TEXT PRIMARY KEY, cleared_at INTEGER);',
     ].join('\n'));
