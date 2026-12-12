@@ -8255,9 +8255,7 @@ const registerIpcHandlers = () => {
       app.getPath('userData'),
       app.getPath('appData'),
     ),
-    prepareSharedSkills: async () => {
-      await desktopClaudeAuthAdapter.ensureSharedGlobalSkills();
-    },
+    prepareSharedSkills: () => desktopClaudeAuthAdapter.ensureSharedGlobalSkills(),
     getAllowedProjectRoots: listAllowedSkillhubProjectRoots,
   });
   registerSetupMigration({
@@ -8268,9 +8266,7 @@ const registerIpcHandlers = () => {
       app.getPath('userData'),
       app.getPath('appData'),
     ),
-    prepareSharedSkills: async () => {
-      await desktopClaudeAuthAdapter.ensureSharedGlobalSkills();
-    },
+    prepareSharedSkills: () => desktopClaudeAuthAdapter.ensureSharedGlobalSkills(),
     getMainWindow: () => mainWindowRef,
     getLegacyMigrated: () => didMigrateLegacyDataForUser(authManager.getCurrentUserId()),
   });

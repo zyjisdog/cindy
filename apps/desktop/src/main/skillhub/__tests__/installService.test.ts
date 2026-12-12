@@ -3447,4 +3447,3 @@ describe('skillhub/installService', () => {
     }
   });
 });
-
