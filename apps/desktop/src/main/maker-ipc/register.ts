@@ -1204,7 +1204,6 @@ import {
   type PiPackageMutationRequest,
 } from '../../shared/piPackages.js';
 import {
-  PALETTE_INSPECTION_REUSE_MS,
   listManagedPiPromptCommands,
   listPiPackages,
   mutatePiPackage,
@@ -1944,7 +1943,7 @@ import {
   createProjectSkillPreparation,
   toAgentSkillListFailure,
 } from './agentSkillListIpcBoundary.js';
-import { isPalettePreviewRead, paletteRosterReuseTtlMs, paletteSkillListReuse, paletteSkillListReuseKey, shouldCachePaletteSkillListing } from './paletteSkillListCache.js';
+import { isPalettePreviewRead } from './palettePreviewRead.js';
 
 import {
   captureDataOwnerBroadcastScope,
@@ -8614,7 +8613,6 @@ export function registerMakerIpc(maker: Maker, options: RegisterMakerIpcOptions)
         win.webContents.send(MAKER_PUSH.PI_PACKAGES_CHANGED);
       }
     }
-    paletteSkillListReuse.clear();
   });
   getAgentIslandService()?.setPermissionResolver(resolvePendingPermissionFromAgentIsland);
   sessionTurnActivityTracker.setTurnKeepaliveChangeListener(
@@ -9849,25 +9847,6 @@ export function registerMakerIpc(maker: Maker, options: RegisterMakerIpcOptions)
           if (existing) return await existing;
         }
         const runPromise = runWithManagedSkillsRequestScope(async () => {
-          const reuseKey = paletteSkillListReuseKey({
-            agentKind: kind,
-            workingDir: skillParams.workingDir,
-            sessionId: skillParams.sessionId,
-            remoteHostId: skillParams.remoteHostId,
-            runtimeGeneration: kind === 'pi' && skillParams.sessionId
-              ? `${maker.getSession(skillParams.sessionId)?.instanceId ?? ''}:${maker.getSessionRuntimeCapabilities(skillParams.sessionId)?.generation ?? ''}`
-              : undefined,
-          });
-          const ownerScope = activeOwnerScopeKey();
-          const readOnlyRemote = isDeviceLinkInvoke();
-          const boundaryPending = isAppSessionBoundaryPending();
-          if (skillParams.forceReload === true) {
-            paletteSkillListReuse.clear();
-          } else if (!boundaryPending && !readOnlyRemote) {
-            const reused = paletteSkillListReuse.read(reuseKey);
-            if (reused) return reused;
-          }
-          const scanStamp = paletteSkillListReuse.generation();
           const resolvedHomeDir = path.resolve(os.homedir());
           const resolvedWorkingDir =
             typeof skillParams.workingDir === 'string' && skillParams.workingDir.trim().length > 0
@@ -9883,25 +9862,24 @@ export function registerMakerIpc(maker: Maker, options: RegisterMakerIpcOptions)
               ? Promise.resolve({ changed: false, clean: true })
               : measureTraceOperation('maker:list-agent-skills:project-links',
                   () => preparePaletteProjectSkillLinks(skillParams.workingDir));
-          const prepareGlobalAssets = (): Promise<boolean> =>
+          const prepareGlobalAssets = (): Promise<void> =>
             measureTraceOperation('maker:list-agent-skills:global-assets', async () => {
               if (kind === 'codex' && !skillParams.remoteHostId) {
-                return await desktopCodexAuthAdapter.ensureGlobalCodexSkillsForListing();
+                await desktopCodexAuthAdapter.ensureGlobalCodexSkillsForListing();
+                return;
               }
-              return await desktopClaudeAuthAdapter.ensureSharedGlobalSkills();
+              await desktopClaudeAuthAdapter.ensureSharedGlobalSkills();
             });
           let projectLinks: ProjectSkillLinkPreparation;
-          let globalAssetsClean: boolean;
           if (isHomeWorkingDir) {
-            globalAssetsClean = await prepareGlobalAssets();
+            await prepareGlobalAssets();
             projectLinks = await prepareProjectLinks();
           } else {
-            [projectLinks, globalAssetsClean] = await Promise.all([
+            [projectLinks] = await Promise.all([
               prepareProjectLinks(),
               prepareGlobalAssets(),
             ]);
           }
-          const preparationClean = projectLinks.clean && globalAssetsClean;
           if (kind === 'codex' && projectLinks.changed) {
             skillParams.forceReload = true;
           }
@@ -9929,35 +9907,11 @@ export function registerMakerIpc(maker: Maker, options: RegisterMakerIpcOptions)
             descriptors!,
             (source) => disabled!.size === 0 || !disabled!.has(skillActivationKey(source)),
           );
-          const listing = {
+          return {
             success: true as const,
             ...result,
             skills: await markCindyOfficialSkills(activeSkills, skillParams.remoteHostId),
           };
-          if (
-            shouldCachePaletteSkillListing({
-              preparationClean,
-              scanClean: !result.errors?.length,
-              scanComplete: result.incomplete !== true,
-              ownerStable: activeOwnerScopeKey() === ownerScope,
-              boundaryPending: isAppSessionBoundaryPending(),
-              readOnlyRemote,
-            })
-          ) {
-            const reuseTtlMs = paletteRosterReuseTtlMs({
-              inspectedAt: result.managedInspectionComputedAt,
-              inspectionReuseMs: PALETTE_INSPECTION_REUSE_MS,
-            });
-            if (reuseTtlMs !== 0) {
-              paletteSkillListReuse.write(
-                reuseKey,
-                listing,
-                scanStamp,
-                reuseTtlMs !== undefined ? { ttlMs: reuseTtlMs } : undefined,
-              );
-            }
-          }
-          return listing;
         });
         const trackedPromise =
           coalesceKey === null

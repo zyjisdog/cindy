@@ -339,8 +339,8 @@ export class DesktopClaudeAuthAdapter implements AuthAdapter {
     await presentation;
   }
 
-  async ensureSharedGlobalSkills(): Promise<boolean> {
-    return await this.sharedGlobalSkills.ensureSharedGlobalSkills();
+  async ensureSharedGlobalSkills(): Promise<void> {
+    await this.sharedGlobalSkills.ensureSharedGlobalSkills();
   }
 
   async getState(options?: AuthAdapterOptions): Promise<AuthState> {
@@ -935,20 +935,20 @@ export class DesktopCodexAuthAdapter implements AuthAdapter {
     return false;
   }
 
-  async ensureGlobalCodexAssets(): Promise<boolean> {
+  async ensureGlobalCodexAssets(): Promise<void> {
     const scope = preparationScope();
-    return this.pendingAssetsPrep.ensure(scope.key, async () => {
+    await this.pendingAssetsPrep.ensure(scope.key, async () => {
       const [skillsResult, pluginsResult] = await Promise.allSettled([
         this.runEnsureGlobalCodexSkills(scope.ownerId),
         this.runEnsureGlobalCodexPlugins(),
       ]);
       if (skillsResult.status === 'rejected') throw skillsResult.reason;
       if (pluginsResult.status === 'rejected') throw pluginsResult.reason;
-      return skillsResult.value;
+      return true;
     });
   }
 
-  async ensureGlobalCodexSkillsForListing(): Promise<boolean> {
+  async ensureGlobalCodexSkillsForListing(): Promise<void> {
     const scope = preparationScope();
     await desktopClaudeAuthAdapter.ensureSharedGlobalSkills();
     const paths = codexGlobalSkillsPaths(this.codexHome);
@@ -975,7 +975,7 @@ export class DesktopCodexAuthAdapter implements AuthAdapter {
       dirStamps,
       managedSkills.map((skill) => [skill.claudeCommandName, skill.path ?? null]),
     ]);
-    return await this.listingSkillsPrep.ensure(key, async () => {
+    await this.listingSkillsPrep.ensure(key, async () => {
       const outcome = await withSharedGlobalSkillProjectionMutation(scope.ownerId, async () =>
         prepareCodexGlobalSkillsLinks(this.codexHome, {
           managedRoots: await cindyManagedSkillRoots(),
@@ -990,7 +990,7 @@ export class DesktopCodexAuthAdapter implements AuthAdapter {
   }
 
   private async runEnsureGlobalCodexSkills(ownerId: string | null): Promise<boolean> {
-    const sharedClean = await desktopClaudeAuthAdapter.ensureSharedGlobalSkills();
+    await desktopClaudeAuthAdapter.ensureSharedGlobalSkills();
 
     const [skillsOutcome, rulesOutcome] = await Promise.all([
       withSharedGlobalSkillProjectionMutation(ownerId, async () =>
@@ -1019,7 +1019,7 @@ export class DesktopCodexAuthAdapter implements AuthAdapter {
         assetPrepLog.warn('Codex global asset warning', { asset: outcome.label, warning });
       }
     }
-    return sharedClean && outcomes.every((outcome) => outcome.ok && outcome.warnings.length === 0);
+    return outcomes.every((outcome) => outcome.ok && outcome.warnings.length === 0);
   }
 
   private async runEnsureGlobalCodexPlugins(): Promise<void> {

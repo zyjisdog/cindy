@@ -104,7 +104,7 @@ vi.mock('../../mcp-integrations/piEnvironment.desktop.js', () => ({
 }));
 
 vi.mock('../auth-adapters.js', () => ({
-  desktopClaudeAuthAdapter: { ensureSharedGlobalSkills: async () => true },
+  desktopClaudeAuthAdapter: { ensureSharedGlobalSkills: async () => undefined },
   desktopCodexAuthAdapter: {},
   readClaudeApiKey: () => 'test-key',
 }));

@@ -714,7 +714,7 @@ describe('Pi package executable-code boundary', () => {
     lockRuntime.nextStatus = { held: false, reason };
     await expect(store.resolveManagedPiPackageResources({ startupTraceId: '0123456789abcdef' }))
       .resolves.toEqual({
-        extensions: [], skills: [], promptTemplates: [], packageRoots: [], incomplete: true,
+        extensions: [], skills: [], promptTemplates: [], packageRoots: [],
       });
     await store.listPiPackages();
     expect(lockRuntime.calls).toHaveLength(1);
@@ -805,15 +805,85 @@ describe('Pi package executable-code boundary', () => {
     }) as never);
     try {
       await expect(store.resolveManagedPiPackageResources())
-        .resolves.toMatchObject({ skills: [], incomplete: true });
+        .resolves.toMatchObject({ skills: [] });
       expect(listSpawns()).toBe(1);
       const retried = await store.resolveManagedPiPackageResources();
       expect(retried.skills).toHaveLength(1);
-      expect(retried.incomplete).toBeUndefined();
       expect(listSpawns()).toBe(2);
     } finally {
       readdirSpy.mockRestore();
       clock.mockRestore();
+    }
+  });
+
+  it('bypasses the coalesced package-list command when the caller forbids reuse', async () => {
+    const first = await createSkillOnlyPackage('npm:list-coalesce-first');
+    const second = await createSkillOnlyPackage('npm:list-coalesce-second');
+    const store = await import('../pi-package-store.js');
+    const firstRoot = await fs.realpath(first.root);
+    const secondRoot = await fs.realpath(second.root);
+    runtime.listOutcomes.push(
+      { stdout: `User packages:\n  ${first.source}\n    ${firstRoot}\n`, exitCode: 0 },
+      {
+        stdout: `User packages:\n  ${first.source}\n    ${firstRoot}\n  ${second.source}\n    ${secondRoot}\n`,
+        exitCode: 0,
+      },
+    );
+    const listSpawns = () => runtime.spawns.filter(({ args }) => args.includes('list')).length;
+    runtime.holdListCommand = true;
+    const passive = store.resolveManagedPiPackageResources({ palettePreview: true });
+    let closeFirst: (() => void) | undefined;
+    try {
+      await vi.waitFor(() => expect(listSpawns()).toBe(1));
+      closeFirst = runtime.pendingClose ?? undefined;
+      runtime.holdListCommand = false;
+      await expect(store.listManagedPiPromptCommands(true)).resolves.toEqual([]);
+      expect(listSpawns()).toBe(2);
+    } finally {
+      runtime.holdListCommand = false;
+      closeFirst?.();
+      await Promise.allSettled([passive]);
+    }
+  });
+
+  it('does not let an older walk overwrite a cache entry a newer walk already settled', async () => {
+    const olderPkg = await createSkillOnlyPackage('npm:superseded-walk-older');
+    const newerPkg = await createSkillOnlyPackage('npm:superseded-walk-newer');
+    const store = await import('../pi-package-store.js');
+    const olderRoot = await fs.realpath(olderPkg.root);
+    const newerRoot = await fs.realpath(newerPkg.root);
+    runtime.listOutcomes.push(
+      { stdout: `User packages:\n  ${olderPkg.source}\n    ${olderRoot}\n`, exitCode: 0 },
+      { stdout: `User packages:\n  ${newerPkg.source}\n    ${newerRoot}\n`, exitCode: 0 },
+    );
+    const manifest = path.join(olderRoot, 'package.json');
+    const listSpawns = () => runtime.spawns.filter(({ args }) => args.includes('list')).length;
+    const open = fs.open.bind(fs);
+    let entered = false;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const openSpy = vi.spyOn(fs, 'open').mockImplementation(async (...args) => {
+      if (!entered && path.resolve(String(args[0])) === manifest) {
+        entered = true;
+        await gate;
+      }
+      return open(...args);
+    });
+    const older = store.resolveManagedPiPackageResources({ palettePreview: true });
+    try {
+      await vi.waitFor(() => expect(entered).toBe(true));
+      expect(await store.listManagedPiPromptCommands(true)).toEqual([]);
+      expect(listSpawns()).toBe(2);
+      release();
+      await expect(older).resolves.toMatchObject({ packageRoots: [olderRoot] });
+      await expect(store.resolveManagedPiPackageResources({ palettePreview: true })).resolves.toMatchObject({
+        packageRoots: [newerRoot],
+      });
+      expect(listSpawns()).toBe(2);
+    } finally {
+      release();
+      await Promise.allSettled([older]);
+      openSpy.mockRestore();
     }
   });
 
@@ -2558,7 +2628,6 @@ describe('Pi package executable-code boundary', () => {
       skills: [],
       promptTemplates: [],
       packageRoots: [],
-      ...(mode === 'metadata' ? { incomplete: true } : {}),
     });
 
     await store.listPiPackages();
@@ -3812,7 +3881,7 @@ describe('Pi package executable-code boundary', () => {
       await expect(store.listPiPackages()).rejects.toThrow('state is unavailable');
       await expect(store.resolveManagedPiNativePackagePaths()).rejects.toThrow('state is unavailable');
       await expect(store.resolveManagedPiPackageResources()).resolves.toEqual({
-        extensions: [], skills: [], promptTemplates: [], packageRoots: [], incomplete: true,
+        extensions: [], skills: [], promptTemplates: [], packageRoots: [],
       });
       await expect(store.mutatePiPackage({
         action: 'set-enabled',
@@ -3843,7 +3912,7 @@ describe('Pi package executable-code boundary', () => {
     await expect(store.resolveManagedPiPackageResources({
       snapshotRoot: path.join(runtime.userData, 'corrupt-state-snapshot'),
     })).resolves.toEqual({
-      extensions: [], skills: [], promptTemplates: [], packageRoots: [], incomplete: true,
+      extensions: [], skills: [], promptTemplates: [], packageRoots: [],
     });
     await expect(store.mutatePiPackage({
       action: 'set-enabled',

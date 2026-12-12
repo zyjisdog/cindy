@@ -614,8 +614,6 @@ export interface AgentDeps {
     skills: Array<{ path: string; name: string; description?: string }>;
     promptTemplates: string[];
     packageRoots: string[];
-    incomplete?: boolean;
-    inspectionComputedAt?: number;
   }>;
 
   resolvePiNativePackagePaths?: () => Promise<PiNativePackageEntry[]>;

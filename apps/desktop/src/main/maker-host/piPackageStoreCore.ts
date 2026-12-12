@@ -60,8 +60,6 @@ export interface PiManagedPackageResources {
   skills: PiManagedPackageSkill[];
   promptTemplates: string[];
   packageRoots: string[];
-  incomplete?: boolean;
-  inspectionComputedAt?: number;
 }
 export interface PiPackageSnapshotLimits {
   maxEntries: number;
@@ -649,6 +647,8 @@ interface InspectionCacheEntry {
 }
 let inspectionCache: InspectionCacheEntry | undefined;
 let inspectionGeneration = 0;
+let inspectionWalkSeq = 0;
+let inspectionSettledSeq = 0;
 const snapshotUnavailablePackages = new Map<string, SnapshotUnavailablePackageProjection>();
 const pendingEnabledSources = new Set<string>();
 
@@ -2386,6 +2386,7 @@ interface ServedInspection {
   inspected: InspectedPackage[];
   computedAt: number;
   identityMismatch?: boolean;
+  superseded?: boolean;
 }
 
 async function inspectionTokenIdentity(tokenPath: string): Promise<string> {
@@ -2425,10 +2426,11 @@ async function inspectAllPackagesServed(
   options: { bypassListCoalesce?: boolean; reuseMs?: number } = {},
 ): Promise<ServedInspection> {
   const reuseMs = options.reuseMs ?? INSPECTION_CACHE_MS;
-  if (inspectionPromise && reuseMs > 0 && !options.bypassListCoalesce) {
+  const bypassListCoalesce = options.bypassListCoalesce === true || reuseMs === 0;
+  if (inspectionPromise && reuseMs > 0 && !bypassListCoalesce) {
     const pending = inspectionPromise;
     const joined = await measurePiPackageStartupStage(startupTiming, 'package-inspection', () => pending);
-    if (!joined.identityMismatch && Date.now() - joined.computedAt < reuseMs) return joined;
+    if (!joined.superseded && !joined.identityMismatch && Date.now() - joined.computedAt < reuseMs) return joined;
   }
   const identityAtStart = await inspectionIdentity();
   if (inspectionCache && inspectionCache.identity === identityAtStart
@@ -2438,22 +2440,29 @@ async function inspectAllPackagesServed(
   if (inspectionPromise && reuseMs > 0) {
     const pending = inspectionPromise;
     const joined = await measurePiPackageStartupStage(startupTiming, 'package-inspection', () => pending);
-    if (!joined.identityMismatch && Date.now() - joined.computedAt < reuseMs) return joined;
+    if (!joined.superseded && !joined.identityMismatch && Date.now() - joined.computedAt < reuseMs) return joined;
   }
+  const walkSeq = ++inspectionWalkSeq;
   const pending = inspectAllPackagesUncached({
     startupTiming,
     identityAtStart,
-    bypassListCoalesce: options.bypassListCoalesce,
+    bypassListCoalesce,
   }).then(async (value) => {
     const computedAt = Date.now();
     const incomplete = value.some((pkg) => isTransientInspectionWarning(pkg.view.warning));
-    let identityMismatch = false;
-    if (!incomplete && await inspectionIdentity() === identityAtStart) {
+    const identityUnchanged = await inspectionIdentity() === identityAtStart;
+    const settledSeqBefore = inspectionSettledSeq;
+    inspectionSettledSeq = Math.max(inspectionSettledSeq, walkSeq);
+    const superseded = walkSeq < settledSeqBefore;
+    if (!superseded && !incomplete && identityUnchanged) {
       inspectionCache = { identity: identityAtStart, computedAt, value };
-    } else {
-      identityMismatch = true;
+      return { inspected: value, computedAt };
     }
-    return identityMismatch ? { inspected: value, computedAt, identityMismatch } : { inspected: value, computedAt };
+    return {
+      inspected: value,
+      computedAt,
+      ...(superseded ? { superseded: true } : { identityMismatch: true }),
+    };
   }).finally(() => {
     if (inspectionPromise === pending) inspectionPromise = undefined;
   });
@@ -2726,10 +2735,6 @@ async function resolveManagedPiPackageResources(
         skills: inspected.flatMap((pkg) => pkg.launch.skills),
         promptTemplates: [...new Set(inspected.flatMap((pkg) => pkg.launch.promptTemplates))],
         packageRoots: [...new Set(inspected.flatMap((pkg) => pkg.launch.packageRoots))],
-        ...(options?.palettePreview ? { inspectionComputedAt: served.computedAt } : {}),
-        ...(inspected.some((pkg) => isTransientInspectionWarning(pkg.view.warning))
-          ? { incomplete: true }
-          : {}),
       };
       if (startupTiming) {
         startupTiming.packageCount = inspected.length;
@@ -2954,7 +2959,7 @@ async function resolveManagedPiPackageResources(
       failureCategory: piPackageMutationFailureCategory(error),
       diagnostic: piPackageCommandDiagnostic(error),
     });
-    return { extensions: [], skills: [], promptTemplates: [], packageRoots: [], incomplete: true };
+    return { extensions: [], skills: [], promptTemplates: [], packageRoots: [] };
   } finally {
     emitPiPackageStartupTiming(startupTiming);
   }

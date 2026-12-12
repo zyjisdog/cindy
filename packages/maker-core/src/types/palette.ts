@@ -62,8 +62,6 @@ export interface ListRuntimeSkillsOptions extends ListAgentSkillsOptions {
 export interface ListAgentSkillsResult {
   skills: AgentSkillCommand[];
   errors?: Array<{ path?: string; message: string }>;
-  incomplete?: boolean;
-  managedInspectionComputedAt?: number;
 }
 
 export type AtResourceType = 'file' | 'dir' | 'agent';

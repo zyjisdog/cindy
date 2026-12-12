@@ -1662,7 +1662,6 @@ interface ElectronAPI {
     onChanged: (
       callback: (payload: {
         ghosts: import('../shared/ghost').InstalledGhost[];
-        /** false on projection-only pushes (an OAuth badge), where the Skill roster did not move. */
         rosterChanged?: boolean;
       }) => void,
     ) => () => void;
