@@ -1,12 +1,13 @@
 import { spawn } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
-import { chmod, mkdtemp, mkdir, readFile, readdir, rename, rm, symlink, writeFile } from 'node:fs/promises';
+import { createHmac, randomUUID } from 'node:crypto';
+import { chmod, mkdtemp, mkdir, readFile, readdir, rename, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { CINDY_SUBAGENT_RUNNER_SOURCE } from '../cindy-subagent-runner-source.js';
+import { CONTROL_MARKER_KEY_FILENAME, createControlRequestMarker, isControlMarkerKey } from '../control-request-marker.js';
 
 vi.setConfig({ testTimeout: 60_000, hookTimeout: 60_000 });
 const CONTROL_BACKLOG_WAIT_MS = 90_000;
@@ -57,7 +58,7 @@ function sharedRunnerFile(): Promise<string> {
 }
 
 function withoutControlMarker(text: string | undefined): string {
-  return String(text ?? '').replace(/\n<<CINDY_CONTROL_REQUEST_ID:[0-9a-f-]{36}>>$/, '');
+  return String(text ?? '').replace(/\n<<CINDY_CONTROL_REQUEST_ID:[0-9a-f-]{36}:[0-9a-f]{16}>>$/, '');
 }
 
 function countOccurrences(text: string, needle: string): number {
@@ -188,6 +189,7 @@ async function makeFixture(options: {
   keepEventLoopAlive?: boolean;
   echoSteer?: boolean;
   legacyBridge?: boolean;
+  bridgeFileMissing?: boolean;
 } = {}) {
   const root = await tempRoot();
   const runId = randomUUID();
@@ -275,9 +277,11 @@ setTimeout(() => process.exit(0), 60000).unref();
 `, { mode: 0o700 });
     await chmod(runnerFile, 0o700);
   }
-  await writeFile(bridgeFile, options.legacyBridge
-    ? 'export default function () {}\n'
-    : 'export default function () {}\nconst controlRequestMarker = { token: "CINDY_CONTROL_REQUEST_ID" };\n');
+  if (!options.bridgeFileMissing) {
+    await writeFile(bridgeFile, options.legacyBridge
+      ? 'export default function () {}\n'
+      : 'export default function () {}\nconst controlRequestMarker = { token: "CINDY_CONTROL_REQUEST_ID" };\n');
+  }
   await writeFile(permissionFile, '{"mode":"ask"}\n');
   const fixtureOutput = JSON.stringify(options.outputText ?? 'fixture result');
   const approvalMethod = options.approvalMethod ?? 'confirm';
@@ -306,6 +310,21 @@ setTimeout(() => process.exit(0), 60000).unref();
 'use strict';
 const fs = require('node:fs');
 const path = require('node:path');
+const { createHmac } = require('node:crypto');
+const createControlRequestMarker = ${createControlRequestMarker.toString()};
+const isControlMarkerKey = ${isControlMarkerKey.toString()};
+let controlMarkerKey;
+const controlRequestMarker = createControlRequestMarker({
+  key: () => {
+    if (!controlMarkerKey) {
+      try {
+        controlMarkerKey = isControlMarkerKey(fs.readFileSync(path.join(process.env.CINDY_PI_SUBAGENT_RUN_DIR, ${JSON.stringify(CONTROL_MARKER_KEY_FILENAME)}), 'utf8').trim());
+      } catch (_) {}
+    }
+    return controlMarkerKey;
+  },
+  sign: (key, requestId) => createHmac('sha256', key).update(requestId).digest('hex').slice(0, 16),
+});
 if (!process.env.PI_CODING_AGENT_DIR || !fs.existsSync(path.join(process.env.PI_CODING_AGENT_DIR, 'models.json'))) {
   process.exit(9);
 }
@@ -387,12 +406,9 @@ process.stdin.on('data', (chunk) => {
     const command = JSON.parse(line);
     fs.appendFileSync(process.env.CINDY_TEST_PI_COMMANDS, JSON.stringify(command) + '\\n');
     ${options.echoSteer ? `if (command.type === 'steer' || command.type === 'follow_up') {
-      const markerPattern = /\\n<<CINDY_CONTROL_REQUEST_ID:([0-9a-f-]{36})>>$/;
       const messageWithMarker = { role: 'user', content: [{ type: 'text', text: command.message }], timestamp: 123 };
       process.stdout.write(JSON.stringify({ type: 'message_start', message: messageWithMarker }) + '\\n');
-      const marker = markerPattern.exec(command.message);
-      const finalizedEchoMessage = { role: 'user', content: [{ type: 'text', text: marker ? command.message.slice(0, marker.index) : command.message }], timestamp: 123 };
-      if (marker) finalizedEchoMessage.cindyControlRequestId = marker[1];
+      const finalizedEchoMessage = controlRequestMarker.finalizeEchoMessage(messageWithMarker) || messageWithMarker;
       process.stdout.write(JSON.stringify({ type: 'message_end', message: finalizedEchoMessage }) + '\\n');
       const eventAfterEcho = { type: 'tool_execution_start', toolName: 'read', toolCallId: 'echo-signal' };
       process.stdout.write(JSON.stringify(eventAfterEcho) + '\\n');
@@ -2139,6 +2155,9 @@ describe('Cindy durable PI Subagent runner', () => {
       const shown = await projectedContents(fixture.root, running.runId);
       expect(shown.filter((content) => content === 'check the billing totals')).toHaveLength(1);
       expect(transcript).not.toContain('CINDY_CONTROL_REQUEST_ID');
+      const commands = await readCommandsIfPresent(fixture.commandsFile);
+      expect(commands?.find((command) => command.type === 'steer')?.message)
+        .toMatch(/^check the billing totals\n<<CINDY_CONTROL_REQUEST_ID:[0-9a-f-]{36}:[0-9a-f]{16}>>$/);
     } finally {
       await controlPiSubagentRuns(fixture.root, fixture.runId, 'stop');
       await waitForClose(fixture.child, fixture.stderr);
@@ -2190,6 +2209,59 @@ describe('Cindy durable PI Subagent runner', () => {
       expect(transcript).not.toContain('CINDY_CONTROL_REQUEST_ID');
       const commands = await readCommandsIfPresent(fixture.commandsFile);
       expect(commands?.some((command) => command.type === 'steer' && command.message === 'check the billing totals')).toBe(true);
+    } finally {
+      await controlPiSubagentRuns(fixture.root, fixture.runId, 'stop');
+      await waitForClose(fixture.child, fixture.stderr);
+    }
+  });
+
+  it('sends plain text and keeps the child echo when the child bridge file cannot be read', async () => {
+    const fixture = await makeFixture({ hang: true, echoSteer: true, bridgeFileMissing: true });
+    const running = await waitFor(async () => {
+      const [run] = await listPiSubagentRuns(fixture.root);
+      return run?.state === 'running' ? run : null;
+    });
+    try {
+      await expect(controlPiSubagentRuns(fixture.root, running.runId, 'steer', {
+        message: 'check the billing totals',
+      })).resolves.toBe(1);
+      const transcript = await waitFor(async () => {
+        const text = await readFile(path.join(fixture.runDir, 'transcript.jsonl'), 'utf8');
+        return text.includes('echo-signal') ? text : null;
+      });
+      const shown = await projectedContents(fixture.root, running.runId);
+      expect(shown.filter((content) => content === 'check the billing totals')).toHaveLength(2);
+      expect(transcript).not.toContain('CINDY_CONTROL_REQUEST_ID');
+      const commands = await readCommandsIfPresent(fixture.commandsFile);
+      expect(commands?.some((command) => command.type === 'steer' && command.message === 'check the billing totals')).toBe(true);
+    } finally {
+      await controlPiSubagentRuns(fixture.root, fixture.runId, 'stop');
+      await waitForClose(fixture.child, fixture.stderr);
+    }
+  });
+
+  it('keeps steered text that merely looks like a control marker', async () => {
+    const fixture = await makeFixture({ hang: true, echoSteer: true });
+    const running = await waitFor(async () => {
+      const [run] = await listPiSubagentRuns(fixture.root);
+      return run?.state === 'running' ? run : null;
+    });
+    const steered = 'explain this marker <<CINDY_CONTROL_REQUEST_ID:3f1a2b4c-5d6e-4f70-8a9b-0c1d2e3f4a5b:0123456789abcdef>>';
+    try {
+      await expect(controlPiSubagentRuns(fixture.root, running.runId, 'steer', { message: steered })).resolves.toBe(1);
+      const transcript = await waitFor(async () => {
+        const text = await readFile(path.join(fixture.runDir, 'transcript.jsonl'), 'utf8');
+        return text.includes('echo-signal') ? text : null;
+      });
+      const shown = await projectedContents(fixture.root, running.runId);
+      expect(shown.filter((content) => content === steered)).toHaveLength(1);
+      expect(transcript).toContain(steered);
+      expect(transcript).not.toContain('\\n<<CINDY_CONTROL_REQUEST_ID:');
+      const keyFile = path.join(fixture.runDir, CONTROL_MARKER_KEY_FILENAME);
+      expect(await readFile(keyFile, 'utf8')).toMatch(/^[0-9a-f]{32}\n?$/);
+      if (process.platform !== 'win32') {
+        expect((await stat(keyFile)).mode & 0o777).toBe(0o600);
+      }
     } finally {
       await controlPiSubagentRuns(fixture.root, fixture.runId, 'stop');
       await waitForClose(fixture.child, fixture.stderr);

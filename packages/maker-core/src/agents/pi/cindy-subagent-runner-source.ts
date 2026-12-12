@@ -1,15 +1,19 @@
 import { PI_SUBAGENT_THINKING_LEVELS } from '@cindy/maker-shared/agent-task';
 import { createPiCacheInputTracker } from './cache-input.js';
-import { createControlRequestMarker } from './control-request-marker.js';
+import { CONTROL_MARKER_KEY_FILENAME, createControlRequestMarker, isControlMarkerKey } from './control-request-marker.js';
 
 export const CINDY_SUBAGENT_RUNNER_FILENAME = 'cindy-subagent-runner.cjs';
 
 export const CINDY_SUBAGENT_RUNNER_SOURCE = String.raw`'use strict';
 
 const { spawn, spawnSync } = require('node:child_process');
-const { createHash, createHmac, randomUUID } = require('node:crypto');
+const { createHash, createHmac, randomBytes, randomUUID } = require('node:crypto');
 const createPiCacheInputTracker = ${createPiCacheInputTracker.toString()};
-const controlRequestMarker = ${createControlRequestMarker.toString()}();
+let controlMarkerKey = '';
+const controlRequestMarker = ${createControlRequestMarker.toString()}({
+  key: () => controlMarkerKey || undefined,
+  sign: (key, requestId) => createHmac('sha256', key).update(requestId).digest('hex').slice(0, 16),
+});
 const fs = require('node:fs');
 const { createRequire } = require('node:module');
 const path = require('node:path');
@@ -277,6 +281,21 @@ function main() {
   const controlReceiptDir = path.join(config.runDir, 'control-receipts');
   fs.mkdirSync(controlDir, { recursive: true, mode: 0o700 });
   fs.mkdirSync(controlReceiptDir, { recursive: true, mode: 0o700 });
+  const controlMarkerKeyPath = path.join(config.runDir, ${JSON.stringify(CONTROL_MARKER_KEY_FILENAME)});
+  const readControlMarkerKey = () => {
+    try {
+      return ${isControlMarkerKey.toString()}(fs.readFileSync(controlMarkerKeyPath, 'utf8').trim());
+    } catch (_) {
+      return undefined;
+    }
+  };
+  controlMarkerKey = readControlMarkerKey() || '';
+  if (!controlMarkerKey) {
+    try {
+      fs.writeFileSync(controlMarkerKeyPath, randomBytes(16).toString('hex'), { mode: 0o600, flag: 'wx' });
+    } catch (_) {}
+    controlMarkerKey = readControlMarkerKey() || '';
+  }
   const startedAt = Date.now();
   const runnerInstanceId = randomUUID();
   const timeoutMs = Number.isFinite(config.timeoutMs) && config.timeoutMs > 0
@@ -382,7 +401,7 @@ function main() {
     try {
       return fs.readFileSync(config.bridgeExtension, 'utf8').includes(controlRequestMarker.token);
     } catch (_) {
-      return true;
+      return false;
     }
   })();
 

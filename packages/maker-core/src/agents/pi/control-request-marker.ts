@@ -1,7 +1,19 @@
-export function createControlRequestMarker() {
+export const CONTROL_MARKER_KEY_FILENAME = 'control-marker.key';
+
+export function isControlMarkerKey(value: unknown): string | undefined {
+  return typeof value === 'string' && /^[0-9a-f]{32}$/.test(value) ? value : undefined;
+}
+
+export type ControlRequestMarkerDependencies = {
+  key: () => string | undefined;
+  sign: (key: string, requestId: string) => string;
+};
+
+export function createControlRequestMarker(deps: ControlRequestMarkerDependencies) {
   const PREFIX = '\n<<CINDY_CONTROL_REQUEST_ID:';
   const BARE = '<<CINDY_CONTROL_REQUEST_ID:';
   const SUFFIX = '>>';
+  const SEPARATOR = ':';
   const ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
   const FIELD = 'cindyControlRequestId';
 
@@ -9,17 +21,32 @@ export function createControlRequestMarker() {
   type MarkerMessage = { role?: string; content?: unknown; [key: string]: unknown };
   type MarkerEvent = { message?: MarkerMessage };
 
+  function runKey(): string | undefined {
+    const key = deps.key();
+    return typeof key === 'string' && /^[0-9a-f]{32}$/.test(key) ? key : undefined;
+  }
+
+  function ownerOf(body: string): string | undefined {
+    const separator = body.indexOf(SEPARATOR);
+    if (separator < 0) return undefined;
+    const requestId = body.slice(0, separator);
+    const proof = body.slice(separator + SEPARATOR.length);
+    const key = runKey();
+    if (!key || !ID.test(requestId) || !/^[0-9a-f]{16}$/.test(proof)) return undefined;
+    return proof === deps.sign(key, requestId) ? requestId : undefined;
+  }
+
   function read(text: unknown): { requestId: string; text: string } | undefined {
     if (typeof text !== 'string' || !text.endsWith(SUFFIX)) return undefined;
-    const index = text.lastIndexOf(PREFIX);
-    if (index >= 0) {
-      const requestId = text.slice(index + PREFIX.length, -SUFFIX.length);
-      return ID.test(requestId) ? { requestId: requestId, text: text.slice(0, index) } : undefined;
+    const prefixed = text.lastIndexOf(PREFIX);
+    if (prefixed >= 0) {
+      const requestId = ownerOf(text.slice(prefixed + PREFIX.length, -SUFFIX.length));
+      return requestId ? { requestId: requestId, text: text.slice(0, prefixed) } : undefined;
     }
     const bare = text.lastIndexOf(BARE);
     if (bare < 0) return undefined;
-    const requestId = text.slice(bare + BARE.length, -SUFFIX.length);
-    return ID.test(requestId) ? { requestId: requestId, text: text.slice(0, bare) } : undefined;
+    const requestId = ownerOf(text.slice(bare + BARE.length, -SUFFIX.length));
+    return requestId ? { requestId: requestId, text: text.slice(0, bare) } : undefined;
   }
 
   function takeFromMessage(message: MarkerMessage | undefined): string | undefined {
@@ -47,7 +74,9 @@ export function createControlRequestMarker() {
   return {
     token: 'CINDY_CONTROL_REQUEST_ID',
     append(text: string, requestId: unknown): string {
-      return typeof text === 'string' && ID.test(String(requestId)) ? text + PREFIX + requestId + SUFFIX : text;
+      const key = runKey();
+      const id = typeof requestId === 'string' && ID.test(requestId) ? requestId : undefined;
+      return key && id ? text + PREFIX + id + SEPARATOR + deps.sign(key, id) + SUFFIX : text;
     },
     strip(text: unknown): unknown {
       const found = read(text);
