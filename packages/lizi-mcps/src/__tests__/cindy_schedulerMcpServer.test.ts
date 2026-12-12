@@ -388,10 +388,16 @@ describe('cindy_scheduler MCP server (in-process smoke)', () => {
       expect(ok.envelope).toMatchObject({ ok: true, data: { id, resident: { state: 'unknown' } } });
       expect(restart).toHaveBeenCalledWith(expect.objectContaining({ id }));
 
+      expect(h.hostTools.list?.()).toContainEqual({ name: 'schedule_restart', category: 'scheduler' });
+      expect(h.hostTools.describe('schedule_restart')).toEqual({ name: 'schedule_restart', category: 'scheduler' });
+      const hostResult = parseToolResult(await h.hostTools.call('schedule_restart', { id }));
+      expect(hostResult.envelope).toMatchObject({ ok: true, data: { id } });
+      expect(restart).toHaveBeenCalledTimes(2);
+
       const missing = await caller('schedule_restart', { id: 'sch_missing' });
       expect(missing.isError).toBe(true);
       expect(missing.envelope).toMatchObject({ ok: false, code: 'SCHEDULE_NOT_FOUND' });
-      expect(restart).toHaveBeenCalledTimes(1);
+      expect(restart).toHaveBeenCalledTimes(2);
     } finally { await h.cleanup(); }
   });
 

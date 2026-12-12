@@ -63,7 +63,7 @@ export const SCHEDULER_CATEGORY_DESCRIPTIONS: Record<(typeof CATEGORY_ENUM)[numb
 
 function registerListToolsEntry(
   server: McpServer,
-  registry: SchedulerToolRegistry,
+  getRegistry: () => SchedulerToolRegistry,
   access: AccountDataAccess | undefined,
   getSessionContext: () => LiziMcpSessionContext,
 ): void {
@@ -80,14 +80,14 @@ function registerListToolsEntry(
     { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     async ({ category, name }) => withAccountDataAccess(access, getSessionContext().sessionId, async () => {
       if (name) {
-        const tool = registry.get(name);
+        const tool = getRegistry().get(name);
         const value = tool ? { ok: true, tool: { name: tool.name, description: tool.description,
           inputSchema: z.toJSONSchema(z.strictObject(tool.inputShape), { io: 'input' }) } }
           : { ok: false, errorCode: 'UNKNOWN_TOOL' };
         return { content: [{ type: 'text' as const, text: JSON.stringify(value) }] };
       }
       if (category) {
-        const tools = registry.list(category);
+        const tools = getRegistry().list(category);
         return {
           content: [
             {
@@ -106,7 +106,7 @@ function registerListToolsEntry(
         };
       }
       const counts: Record<string, number> = {};
-      for (const t of registry.list()) {
+      for (const t of getRegistry().list()) {
         counts[t.category] = (counts[t.category] ?? 0) + 1;
       }
       return {
@@ -115,7 +115,7 @@ function registerListToolsEntry(
             type: 'text' as const,
             text: JSON.stringify({
               ok: true,
-              categories: registry.listCategories().map((c) => ({
+              categories: getRegistry().listCategories().map((c) => ({
                 name: c,
                 tool_count: counts[c] ?? 0,
                 description: SCHEDULER_CATEGORY_DESCRIPTIONS[c],
@@ -130,7 +130,7 @@ function registerListToolsEntry(
 }
 
 function createSchedulerCallHandler(
-  registry: SchedulerToolRegistry,
+  getRegistry: () => SchedulerToolRegistry,
   access: AccountDataAccess | undefined,
   getSessionContext: () => LiziMcpSessionContext,
   authorizeCall: ToolCallAuthorizer | undefined,
@@ -142,7 +142,7 @@ function createSchedulerCallHandler(
       authorizeCall,
       { sessionId, server: 'cindy_scheduler', tool: name, args,
         ...(context.hostCaller ? { caller: context.hostCaller } : {}) },
-      () => withAccountDataAccess(access, sessionId, () => registry.call(name, args)),
+      () => withAccountDataAccess(access, sessionId, () => getRegistry().call(name, args)),
     );
   };
 }
@@ -168,7 +168,7 @@ function createSchedulerCore(
   deps: SchedulerMcpDeps,
   sessionCtx?: SchedulerMcpSessionCtx,
 ): {
-  registry: SchedulerToolRegistry;
+  getRegistry: () => SchedulerToolRegistry;
   getSessionContext: () => LiziMcpSessionContext;
   call: HostToolRuntime['call'];
 } {
@@ -179,17 +179,23 @@ function createSchedulerCore(
   const getSessionContext = (): LiziMcpSessionContext =>
     resolveLiziMcpSessionContext(fallbackCtx);
 
-  const registry = new SchedulerToolRegistry(new InvalidArgsFeedback(sessionCtx ? getSessionContext : undefined));
+  let cached: SchedulerToolRegistry | undefined;
+  const getRegistry = () => {
+    if (cached) return cached;
+    const registry = new SchedulerToolRegistry(new InvalidArgsFeedback(sessionCtx ? getSessionContext : undefined));
 
-  registerSchedulerTools(registry, deps, getSessionContext);
+    registerSchedulerTools(registry, deps, getSessionContext);
+    cached = registry;
+    return registry;
+  };
 
   const call = createSchedulerCallHandler(
-    registry,
+    getRegistry,
     deps.withAccountDataAccess,
     getSessionContext,
     deps.authorizeCall,
   );
-  return { registry, getSessionContext, call };
+  return { getRegistry, getSessionContext, call };
 }
 
 export function registerSchedulerTools(
@@ -216,14 +222,14 @@ export function registerSchedulerTools(
 }
 
 function buildSchedulerHostTools(
-  registry: SchedulerToolRegistry,
+  getRegistry: () => SchedulerToolRegistry,
   call: HostToolRuntime['call'],
   close: () => Promise<void>,
 ): HostToolRuntime {
   return {
-    list: () => registry.list().map(({ name, category }) => ({ name, category })),
+    list: () => getRegistry().list().map(({ name, category }) => ({ name, category })),
     describe: (name: string) => {
-      const tool = registry.get(name);
+      const tool = getRegistry().get(name);
       return tool ? { name: tool.name, category: tool.category } : undefined;
     },
     call,
@@ -235,8 +241,8 @@ export function createSchedulerHostTools(
   deps: SchedulerMcpDeps,
   sessionCtx?: SchedulerMcpSessionCtx,
 ): HostToolRuntime {
-  const { registry, call } = createSchedulerCore(deps, sessionCtx);
-  return buildSchedulerHostTools(registry, call, async () => {});
+  const { getRegistry, call } = createSchedulerCore(deps, sessionCtx);
+  return buildSchedulerHostTools(getRegistry, call, async () => {});
 }
 
 export function createSchedulerMcpServer(
@@ -247,10 +253,10 @@ export function createSchedulerMcpServer(
     name: 'cindy_scheduler',
     version: '1.0.0',
   });
-  const { registry, getSessionContext, call } = createSchedulerCore(deps, sessionCtx);
+  const { getRegistry, getSessionContext, call } = createSchedulerCore(deps, sessionCtx);
 
-  registerListToolsEntry(server, registry, deps.withAccountDataAccess, getSessionContext);
+  registerListToolsEntry(server, getRegistry, deps.withAccountDataAccess, getSessionContext);
   registerCallToolEntry(server, call);
 
-  return Object.assign(server, { hostTools: buildSchedulerHostTools(registry, call, () => server.close()) });
+  return Object.assign(server, { hostTools: buildSchedulerHostTools(getRegistry, call, () => server.close()) });
 }
