@@ -9,27 +9,14 @@ import { contextWindowBudgetSettledElsewhere, type createSessionContextBudget } 
 import type { Logger } from '../logger.js';
 import { applyRuntimeSetModelChange } from './runtimeSetModel.js';
 import { withSendToSessionLock } from './sendToSessionLock.js';
-import {
-  appliedContextWindowBudgets,
-  clearPendingSessionContextWindowBudget,
-  pendingSessionContextWindowBudgetIntents,
-  pendingSessionContextWindowBudgetReconciles,
-  registerPendingSessionContextWindowBudget,
-} from './sessionContextWindowBudgetState.js';
+import { appliedContextWindowBudgets, pendingSessionContextWindowBudgetReconciles } from './sessionContextWindowBudgetState.js';
 
 type SessionContextBudget = ReturnType<typeof createSessionContextBudget>;
-export type SessionContextWindowBudgetChangeSource = 'session' | 'bot';
-export interface SessionContextWindowBudgetChange {
-  previous: number | null;
-  next: number | null;
-  source?: SessionContextWindowBudgetChangeSource;
-}
 type PendingCredentialSwitchTarget = { model: string; providerId: string | null; forceSessionRebuild?: boolean; selectionSource?: 'agent' };
 
 export interface SessionContextWindowBudgetReconcilePorts {
   getMakerIfReady: () => Pick<Maker, 'getSession'> | null;
   readStoredSessionContextWindowBudget: SessionContextBudget['readStoredSessionContextWindowBudget'];
-  readBotContextWindowBudget?: (sessionId: string) => number | null | Promise<number | null>;
   contextWindowBudgetChangesEffectiveWindow: SessionContextBudget['contextWindowBudgetChangesEffectiveWindow'];
   getPendingCredentialSwitchTarget: (sessionId: string) => PendingCredentialSwitchTarget | undefined;
   registerPendingCredentialSwitchForSession: (sessionId: string, target: PendingCredentialSwitchTarget) => Promise<void>;
@@ -39,29 +26,27 @@ export interface SessionContextWindowBudgetReconcilePorts {
 
 export function createSessionContextWindowBudgetReconcile(ports: SessionContextWindowBudgetReconcilePorts) {
   const {
-    getMakerIfReady, readStoredSessionContextWindowBudget, readBotContextWindowBudget,
-    contextWindowBudgetChangesEffectiveWindow,
+    getMakerIfReady, readStoredSessionContextWindowBudget, contextWindowBudgetChangesEffectiveWindow,
     getPendingCredentialSwitchTarget, registerPendingCredentialSwitchForSession, runtimeMutationDeps, log,
   } = ports;
   let sessionContextWindowBudgetApplier:
-    | ((sessionId: string, change: SessionContextWindowBudgetChange) => Promise<void>)
+    | ((sessionId: string, change: { previous: number | null; next: number | null }) => Promise<void>)
     | null = null;
 
   const reconcileSessionContextWindowBudgetUnderLock = async (
     sessionId: string,
     previous: number | null,
-    source: SessionContextWindowBudgetChangeSource = 'session',
   ): Promise<void> => {
     const live = getMakerIfReady()?.getSession(sessionId);
     if (!live) {
       appliedContextWindowBudgets.delete(sessionId);
-      clearPendingSessionContextWindowBudget(sessionId);
+      pendingSessionContextWindowBudgetReconciles.delete(sessionId);
       return;
     }
     const latestBudget = await readStoredSessionContextWindowBudget(sessionId);
     if (appliedContextWindowBudgets.has(sessionId)
       && appliedContextWindowBudgets.get(sessionId) === latestBudget) {
-      clearPendingSessionContextWindowBudget(sessionId);
+      pendingSessionContextWindowBudgetReconciles.delete(sessionId);
       log.debug('session context window budget already applied', {
         sessionId, budget: latestBudget,
       });
@@ -82,12 +67,9 @@ export function createSessionContextWindowBudgetReconcile(ports: SessionContextW
     const agent = dbToMakerAgentKind(row.agentKind);
     const providerId = getSessionProvider(sessionId) ?? row.providerId;
     const catalog = getActiveCatalog();
-    const previousWindow = source === 'bot'
-      ? previous
-      : previous ?? (readBotContextWindowBudget ? await readBotContextWindowBudget(sessionId) : null);
     if (!contextWindowBudgetChangesEffectiveWindow({
       catalog, agent, providerId, modelId: row.model,
-      previous: previousWindow, next: latestBudget,
+      previous, next: latestBudget,
       settledElsewhere: contextWindowBudgetSettledElsewhere(row),
     })) {
       log.debug('session context window budget does not change the effective window', {
@@ -101,7 +83,7 @@ export function createSessionContextWindowBudgetReconcile(ports: SessionContextW
         ...pendingTarget,
         forceSessionRebuild: true,
       });
-      registerPendingSessionContextWindowBudget(sessionId, { previous, source });
+      pendingSessionContextWindowBudgetReconciles.add(sessionId);
       log.info('session context window budget merged into the pending route switch', {
         sessionId, previous,
         next: latestBudget, targetModel: pendingTarget.model,
@@ -117,13 +99,13 @@ export function createSessionContextWindowBudgetReconcile(ports: SessionContextW
     });
     if (result.status === 'applied') {
       appliedContextWindowBudgets.set(sessionId, latestBudget);
-      clearPendingSessionContextWindowBudget(sessionId);
+      pendingSessionContextWindowBudgetReconciles.delete(sessionId);
       log.info('session context window budget applied via runtime rebuild', {
         sessionId, previous, next: latestBudget,
       });
       return;
     }
-    registerPendingSessionContextWindowBudget(sessionId, { previous, source });
+    pendingSessionContextWindowBudgetReconciles.add(sessionId);
     log.info('session context window budget rebuild deferred to the send boundary', {
       sessionId, previous, next: latestBudget,
     });
@@ -132,7 +114,7 @@ export function createSessionContextWindowBudgetReconcile(ports: SessionContextW
     const activeMaker = getMakerIfReady();
     if (!activeMaker || !activeMaker.getSession(sessionId)) return;
     await withSendToSessionLock(sessionId, () => (
-      reconcileSessionContextWindowBudgetUnderLock(sessionId, change.previous, change.source)
+      reconcileSessionContextWindowBudgetUnderLock(sessionId, change.previous)
     ));
   };
   const replayPendingSessionContextWindowBudgetUnderLock = async (
@@ -140,11 +122,9 @@ export function createSessionContextWindowBudgetReconcile(ports: SessionContextW
     before?: () => void,
   ): Promise<void> => {
     if (!pendingSessionContextWindowBudgetReconciles.has(sessionId)) return;
-    const pending = pendingSessionContextWindowBudgetIntents.get(sessionId)
-      ?? { previous: null, source: 'session' as const };
     before?.();
     await reconcileSessionContextWindowBudgetUnderLock(
-      sessionId, pending.previous, pending.source,
+      sessionId, appliedContextWindowBudgets.get(sessionId) ?? null,
     );
   };
 

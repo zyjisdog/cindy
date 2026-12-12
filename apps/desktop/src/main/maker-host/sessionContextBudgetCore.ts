@@ -26,7 +26,6 @@ export function contextWindowBudgetSettledElsewhere(opts: {
 export interface SessionContextBudgetPorts {
   resolveContextProviderId: ModelContextProviderResolver;
   readSessionContextWindowBudget(sessionId: string): number | null;
-  readBotContextWindowBudget?(sessionId: string): number | null | Promise<number | null>;
   logger: { warn(message: string, fields?: Record<string, unknown>): void };
 }
 
@@ -54,25 +53,6 @@ export function createSessionContextBudget(ports: SessionContextBudgetPorts) {
     }
   }
 
-  async function readStoredBotContextWindowBudget(sessionId: string): Promise<number | null> {
-    if (!ports.readBotContextWindowBudget) return null;
-    try {
-      return normalizeContextWindowBudget(await ports.readBotContextWindowBudget(sessionId));
-    } catch (error) {
-      ports.logger.warn('bot context window budget read failed', {
-        sessionId,
-        error: error instanceof Error ? error.message : String(error),
-      });
-      return null;
-    }
-  }
-
-  async function readEffectiveStoredContextWindowBudget(sessionId: string): Promise<number | null> {
-    const sessionBudget = await readStoredSessionContextWindowBudget(sessionId);
-    if (sessionBudget !== null) return sessionBudget;
-    return readStoredBotContextWindowBudget(sessionId);
-  }
-
   async function applySessionContextWindowBudgetToCreateOpts(
     sessionId: string,
     opts: SessionContextBudgetOpts,
@@ -83,11 +63,7 @@ export function createSessionContextBudget(ports: SessionContextBudgetPorts) {
       return;
     }
     const explicitBudget = normalizeContextWindowBudget(opts.contextWindowBudget);
-    const sessionBudget = explicitBudget === null
-      ? await readStoredSessionContextWindowBudget(sessionId)
-      : null;
-    const requestedBudget = explicitBudget ?? sessionBudget
-      ?? await readStoredBotContextWindowBudget(sessionId);
+    const requestedBudget = explicitBudget ?? await readStoredSessionContextWindowBudget(sessionId);
     if (requestedBudget === null) {
       delete opts.contextWindowBudget;
       return;
@@ -186,7 +162,6 @@ export function createSessionContextBudget(ports: SessionContextBudgetPorts) {
     };
   }
 
-  return { readStoredSessionContextWindowBudget, readEffectiveStoredContextWindowBudget,
-    applySessionContextWindowBudgetToCreateOpts, resolveConfiguredContextWindow,
+  return { readStoredSessionContextWindowBudget, applySessionContextWindowBudgetToCreateOpts, resolveConfiguredContextWindow,
     contextWindowBudgetChangesEffectiveWindow, resolveSessionContextWindowBounds };
 }

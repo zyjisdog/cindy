@@ -13741,12 +13741,7 @@
       "followsDefault": "用預設模型",
       "ownModel": "單設之模型",
       "managedInSettings": "同伴之模型統設於「模型供方 → 智慧路由」。",
-      "openSettings": "往設",
-      "contextWindow": {
-        "title": "上下文上限",
-        "followDefault": "從模型常例",
-        "hint": "此同伴諸差事皆常例用此視窗；單一差事中可另調之。"
-      }
+      "openSettings": "往設"
     },
     "modelChain": {
       "routeLabel": "模型候選 {{index}}"
@@ -27511,13 +27506,7 @@
       "deviceLoading": "方讀彼機之設…",
       "contextWindow": {
         "title": "上下文上限",
-        "description": "同伴皆以此窗為常，單設者從其己；單務之中仍可別調。",
-        "defaultLabel": "預設上下文上限",
-        "defaultHint": "同伴皆以此為常，新立與自他機接來者亦從之；單務之中仍可別調。",
-        "ownTitle": "單設之同伴",
-        "ownTitleWithRest_other": "單設之同伴 · 餘 {{count}} 位用預設",
-        "addOwn": "為一同伴單設",
-        "allFollow": "今同伴皆從預設上限。"
+        "description": "與「模型供應商 → 模型 → 進階設定」之上下文上限同為一設；所改者為此模型各處之預設值，單務仍可於圓環別調。"
       }
     },
     "turnSwitch": {

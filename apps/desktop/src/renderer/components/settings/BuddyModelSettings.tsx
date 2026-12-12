@@ -1,7 +1,6 @@
 import { useEffect, useMemo, useRef, useSyncExternalStore } from 'react';
 import { useNavigate } from 'react-router-dom';
 
-import { Select } from '@/components/ui/select';
 import { SettingsCard, SettingsRow, SettingsSection } from '@/components/ui/settings-rows';
 import {
   capabilitiesFollowingDefault,
@@ -25,13 +24,7 @@ import { toast } from '@/lib/toast';
 import {
   BotContextWindowBudgetSetting,
   botContextWindowBudgetRowVisible,
-  botContextWindowDefaultWindow,
 } from '@/features/bots/BotContextWindowBudgetSetting';
-import { splitBuddyContextWindowBudgets } from '@/features/bots/buddyContextWindowBudgetGroups';
-import {
-  setBuddyContextWindowDefault,
-  useBuddyContextWindowDefault,
-} from '@/features/bots/buddyContextWindowDefaultStore';
 import { useProviders } from '@/hooks/useProviders';
 import { BuddyModelPanel } from './BuddyModelPanel';
 import { modelGroupsSettings } from './ModelGroupsSection.settings-search';
@@ -58,37 +51,18 @@ export function BuddyModelSettings({ onOpenDevice }: { onOpenDevice?(deviceId: s
   const defaultCustomized = useSyncExternalStore(subscribeBotGlobalModel, isBotGlobalModelChainCustomized) !== false;
   const hiddenVendors = localBotSettingsTarget.useHiddenVendors();
   const { providers } = useProviders();
-  const budgetDefault = useBuddyContextWindowDefault();
-  const budgetGroups = useMemo(
+  const budgetRows = useMemo(
     () =>
-      splitBuddyContextWindowBudgets(
-        { providers },
-        roster.map((bot) => ({
+      roster
+        .map((bot) => ({
           id: bot.id,
           name: bot.name,
-          value: bot.capabilities.contextWindowBudget,
           route: displayedModelChain(bot.capabilities, defaultChain)[0] ?? null,
-        })),
-      ),
+        }))
+        .filter((row) => botContextWindowBudgetRowVisible({ providers }, row.route)),
     [roster, defaultChain, providers],
   );
-  const { own: budgetRows, following: budgetCandidates } = budgetGroups;
-  const defaultBudgetRoute = defaultChain[0] ?? null;
-  const defaultBudgetVisible = botContextWindowBudgetRowVisible(
-    { providers },
-    defaultBudgetRoute,
-    budgetDefault,
-  );
   const failed = () => toast.error(t('modelGroups.buddies.saveFailed'));
-  const seedBuddyBudget = (id: string) => {
-    const row = budgetCandidates.find((item) => item.id === id);
-    if (!row) return;
-    const seed = budgetDefault ?? botContextWindowDefaultWindow({ providers }, row.route);
-    if (seed === null) return;
-    void localBotSettingsTarget.profile
-      .update(row.id, { capabilities: { contextWindowBudget: seed } })
-      .catch(failed);
-  };
   const latestRef = useRef({ roster, defaultChain, failed });
   latestRef.current = { roster, defaultChain, failed };
   const saveQueueRef = useRef<ReturnType<typeof createBuddyModelSaveQueue> | null>(null);
@@ -123,65 +97,15 @@ export function BuddyModelSettings({ onOpenDevice }: { onOpenDevice?(deviceId: s
           hiddenVendors={hiddenVendors}
           onNavigateToProviders={() => navigate('/settings?tab=providers')}
         />
-        {budgetRows.length > 0 || defaultBudgetVisible ? (
+        {budgetRows.length > 0 ? (
           <div className="mt-3 flex min-w-0 flex-col gap-2">
             <div className={GROUP_LABEL}>{t('modelGroups.buddies.contextWindow.title')}</div>
             <div className={GROUP_LABEL}>{t('modelGroups.buddies.contextWindow.description')}</div>
-            {defaultBudgetVisible ? (
-              <SettingsCard>
-                <BotContextWindowBudgetSetting
-                  title={t('modelGroups.buddies.contextWindow.defaultLabel')}
-                  hint={t('modelGroups.buddies.contextWindow.defaultHint')}
-                  route={defaultBudgetRoute}
-                  value={budgetDefault}
-                  searchAction="Sets the default context window for every buddy without its own; indexed by the buddy models section entry"
-                  onChange={(next) => {
-                    void setBuddyContextWindowDefault(next).catch(failed);
-                  }}
-                />
-              </SettingsCard>
-            ) : null}
-            {budgetRows.length > 0 || budgetCandidates.length > 0 ? (
-              <div className="mt-1 flex min-w-0 flex-col gap-2">
-                <div className={GROUP_LABEL}>
-                  {budgetRows.length > 0 && budgetCandidates.length > 0
-                    ? t('modelGroups.buddies.contextWindow.ownTitleWithRest', { count: budgetCandidates.length })
-                    : t('modelGroups.buddies.contextWindow.ownTitle')}
-                </div>
-                <SettingsCard>
-                  {budgetRows.map(({ id, name, value, route }) => (
-                    <BotContextWindowBudgetSetting
-                      key={id}
-                      title={name}
-                      route={route}
-                      value={value}
-                      followedWindow={budgetDefault}
-                      onChange={(next) => {
-                        void localBotSettingsTarget.profile
-                          .update(id, { capabilities: { contextWindowBudget: next } })
-                          .catch(failed);
-                      }}
-                    />
-                  ))}
-                  {budgetCandidates.length > 0 ? (
-                    <SettingsRow
-                      title={t('modelGroups.buddies.contextWindow.addOwn')}
-                      hint={budgetRows.length === 0 ? t('modelGroups.buddies.contextWindow.allFollow') : undefined}
-                      trailing={
-                        <Select
-                          data-settings-search-action="Gives a buddy its own context window; indexed by the buddy models section entry"
-                          label={t('modelGroups.buddies.contextWindow.addOwn')}
-                          value=""
-                          options={budgetCandidates.map(({ id, name }) => ({ value: id, label: name }))}
-                          width="sm"
-                          onValueChange={(id) => seedBuddyBudget(id)}
-                        />
-                      }
-                    />
-                  ) : null}
-                </SettingsCard>
-              </div>
-            ) : null}
+            <SettingsCard>
+              {budgetRows.map(({ id, name, route }) => (
+                <BotContextWindowBudgetSetting key={id} title={name} route={route} />
+              ))}
+            </SettingsCard>
           </div>
         ) : null}
         {devices.length > 0 ? (

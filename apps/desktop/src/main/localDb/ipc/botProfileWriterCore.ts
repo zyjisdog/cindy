@@ -10,11 +10,9 @@ import { inferBotTemplatePresetId, isBotTemplatePresetId } from '../../../shared
 import { isManagedBotAvatarUrl, isSupportedBotAvatarValue, portableBotAvatarOrFallback } from '../../../shared/botAvatarValue.js';
 import { readBotProjectMode } from '../../../shared/botProjectMode.js';
 import { carryCompanionCloudSync } from '../../../shared/companionCloudSync.js';
-import { normalizeContextWindowBudget } from '../../../shared/sessionContextWindowBudget.js';
-
 import { companionHomes, inactiveCompanionCopyIds } from '../../companion-cloud/homes.js';
 import { botProfileDir, readBotProfileFolder, writeBotProfileFolder, migrateBotProfileFolder } from '../../maker-ipc/botProfileFolder.js';
-import { botContextWindowBudgetChanged, botProfileContentChanged, botProfileModelSelectionChanged, mergeBotProfileCapabilities, normalizeBotProfileModelChain } from './botProfileVersioning.js';
+import { botProfileContentChanged, botProfileModelSelectionChanged, mergeBotProfileCapabilities, normalizeBotProfileModelChain } from './botProfileVersioning.js';
 import { botSessionPermissionMode } from './botSessionCore.js';
 import { throwIpcError } from '../../utils/ipcValidate.js';
 import type { BotCapabilityUpdate } from '../../maker-ipc/botCapabilityService.js';
@@ -46,7 +44,6 @@ interface BotProfileWriterPorts<T> {
   withPermissionChange(id: string, sessionId: string | undefined, commit: () => Promise<void>): Promise<void>;
   coordinateBotModelSelection: typeof import('../../maker-ipc/botModelSelectionCoordinator.js').coordinateBotModelSelection;
   requestRuntimeRefresh(id: string, reason: 'model' | 'profile'): void;
-  onContextWindowBudgetChanged?(id: string, change: { previous: number | null; next: number | null }): Promise<void>;
   onChanged(id: string, change: 'created' | 'updated'): void;
   warn(message: string, fields: Record<string, unknown>): void;
 }
@@ -101,24 +98,13 @@ export function normalizeBotModelCapabilitiesOrThrow(
   config: Record<string, unknown>,
 ): Record<string, unknown> {
   try {
-    return normalizeBotContextWindowBudgetCapability(normalizeBotProfileModelChain(config));
+    return normalizeBotProfileModelChain(config);
   } catch (error) {
     throwIpcError(
       'INVALID_PARAMS',
       error instanceof Error ? error.message : 'Bot model chain is invalid',
     );
   }
-}
-
-export function normalizeBotContextWindowBudgetCapability(
-  config: Record<string, unknown>,
-): Record<string, unknown> {
-  if (!Object.prototype.hasOwnProperty.call(config, 'contextWindowBudget')) return config;
-  const next = { ...config };
-  const budget = normalizeContextWindowBudget(next.contextWindowBudget);
-  if (budget === null) delete next.contextWindowBudget;
-  else next.contextWindowBudget = budget;
-  return next;
 }
 
 export function botUserContextSource(config: Record<string, unknown>): string {
@@ -546,15 +532,6 @@ export function createBotProfileWriter<T>(ports: BotProfileWriterPorts<T>) {
       owner.assertCurrent();
       await ports.withPermissionChange(id, canonical?.sessionId, commitProfile);
     } else await commitProfile();
-    const budgetChange = botContextWindowBudgetChanged({
-      previousCapabilities: previous, nextCapabilities: normalizedNextConfig,
-    });
-    if (budgetChange && ports.onContextWindowBudgetChanged) {
-      await ports.onContextWindowBudgetChanged(id, budgetChange).catch(error => {
-        ports.warn('bot context window budget runtime notify failed', { botId: id, error: String(error) });
-      });
-    }
-
     const nextUserContextSource = botUserContextSource(normalizedNextConfig);
     const previousUserContextSource = botUserContextSource(previous);
     const folderPatch = {

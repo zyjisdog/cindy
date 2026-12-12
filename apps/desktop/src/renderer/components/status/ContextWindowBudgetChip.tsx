@@ -592,7 +592,7 @@ function TierRow({
   );
 }
 
-export function formatTokenCount(n: number): string {
+function formatTokenCount(n: number): string {
   if (!Number.isFinite(n) || n <= 0) return '0';
   const trim = (text: string): string =>
     text.includes('.') ? text.replace(/0+$/, '').replace(/\.$/, '') : text;

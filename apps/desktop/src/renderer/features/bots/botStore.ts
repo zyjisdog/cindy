@@ -40,7 +40,6 @@ export interface BotCapabilities {
   effort: string;
   fastMode: boolean | 'ultrafast';
   harness: BotHarness;
-  contextWindowBudget?: number | null;
   modelChain: BotModelRoute[];
   modelChainOverride?: BotModelRoute[] | null;
   skillMode: 'inherit' | 'allowlist';

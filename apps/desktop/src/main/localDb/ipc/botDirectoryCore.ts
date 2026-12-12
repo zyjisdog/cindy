@@ -7,7 +7,6 @@ import { botInvitationProgress } from '../../../shared/botInvitation.js';
 import { type BotModelRoute, normalizeBotModelChain } from '../../../shared/botModelChain.js';
 import { isManagedBotAvatarUrl } from '../../../shared/botAvatarValue.js';
 import { readBotProjectMode } from '../../../shared/botProjectMode.js';
-import { normalizeContextWindowBudget } from '../../../shared/sessionContextWindowBudget.js';
 import { normalizeBotToolCapabilities } from '../../../shared/botCapabilitySelection.js';
 import { inferBotTemplatePresetId } from '../../../shared/botTemplatePreset.js';
 import { botProfileDir } from '../../maker-ipc/botProfileFolder.js';
@@ -28,7 +27,6 @@ export interface BotDirectoryOwner {
 interface BotProfileProjectionPorts {
   isTurnRunning(id: string): boolean;
   readModelChain(config: Record<string, unknown>): Promise<BotModelRoute[]>;
-  includeContextWindowBudget?: boolean;
 }
 
 const CANONICAL_PREVIEW_SCAN = 100;
@@ -171,36 +169,7 @@ async function countCanonicalUnread(
   }
 }
 
-type BotProfileProjectionPayload = Awaited<ReturnType<typeof readBotProfileProjectionImpl>>;
-type BotProfileProjectionWithoutBudget = Omit<BotProfileProjectionPayload, 'capabilities' | 'contextWindowBudget'> & {
-  capabilities: Omit<BotProfileProjectionPayload['capabilities'], 'contextWindowBudget'>;
-};
-
-export function readBotProfileProjection(
-  owner: BotDirectoryOwner,
-  profile: typeof botProfiles.$inferSelect,
-  canonicalSessionId: string | null,
-  lastReadAt: number | null,
-  ports: BotProfileProjectionPorts & { includeContextWindowBudget?: false },
-): Promise<BotProfileProjectionWithoutBudget>;
-export function readBotProfileProjection(
-  owner: BotDirectoryOwner,
-  profile: typeof botProfiles.$inferSelect,
-  canonicalSessionId: string | null,
-  lastReadAt: number | null,
-  ports: BotProfileProjectionPorts & { includeContextWindowBudget: true },
-): Promise<BotProfileProjectionWithoutBudget & { contextWindowBudget: number | null }>;
-export function readBotProfileProjection(
-  owner: BotDirectoryOwner,
-  profile: typeof botProfiles.$inferSelect,
-  canonicalSessionId: string | null,
-  lastReadAt: number | null,
-  ports: BotProfileProjectionPorts,
-) {
-  return readBotProfileProjectionImpl(owner, profile, canonicalSessionId, lastReadAt, ports);
-}
-
-async function readBotProfileProjectionImpl(
+export async function readBotProfileProjection(
   owner: BotDirectoryOwner,
   profile: typeof botProfiles.$inferSelect,
   canonicalSessionId: string | null,
@@ -349,9 +318,6 @@ async function readBotProfileProjectionImpl(
       ...(config.inputHandoff === false ? { inputHandoff: false } : {}),
       ...(config.allowSchedulerFollow === true ? { allowSchedulerFollow: true } : {}),
       ...(readBotProjectMode(config) ? { projectMode: true } : {}),
-      ...(ports.includeContextWindowBudget === true
-        ? { contextWindowBudget: normalizeContextWindowBudget(config.contextWindowBudget) }
-        : {}),
     },
     sessions: links.flatMap((link) => {
       const row = byId.get(link.sessionId);
