@@ -77,23 +77,6 @@ describe('cindy-plan extension source', () => {
     expect(tool.label).toBe(CINDY_TODO_WRITE_TOOL_NAME);
   });
 
-  it('appends a resident discipline section to the system prompt exactly once', async () => {
-    const { handlers } = await loadExtension();
-    const handler = handlers.get('before_agent_start');
-    expect(handler).toBeTypeOf('function');
-
-    const first = handler!({ systemPrompt: 'Base prompt.' }) as { systemPrompt: string };
-    expect(first.systemPrompt.startsWith('Base prompt.')).toBe(true);
-    expect(first.systemPrompt).toContain('# TodoWrite discipline');
-    expect(first.systemPrompt).toContain('Do not batch updates');
-
-    const second = handler!(first) as unknown;
-    expect(second).toBeUndefined();
-
-    const bare = handler!({}) as { systemPrompt: string };
-    expect(bare.systemPrompt).toContain('# TodoWrite discipline');
-  });
-
   it('accepts the full list and returns only a compact summary to the model', async () => {
     const { tool } = await loadExtension();
     const result = await tool.execute('call-1', {
@@ -107,9 +90,7 @@ describe('cindy-plan extension source', () => {
     expect(result.content).toEqual([
       {
         type: 'text',
-        text:
-          '3 items · 1 in progress · 1 pending · 1 completed '
-          + 'Call TodoWrite again whenever an item finishes or the plan changes; keep exactly one in_progress.',
+        text: '3 items · 1 in progress · 1 pending · 1 completed',
       },
     ]);
     expect(result.content[0]?.text).not.toContain('inspect source');
@@ -121,7 +102,7 @@ describe('cindy-plan extension source', () => {
     expect(result.content).toEqual([{ type: 'text', text: 'Todo list cleared.' }]);
   });
 
-  it('reminds submissions with remaining work to keep the list current, but not clear or all-completed calls', async () => {
+  it('keeps receipts to a single stats line without nagging the model', async () => {
     const { tool } = await loadExtension();
     const update = await tool.execute('call-3', {
       todos: [
@@ -129,19 +110,18 @@ describe('cindy-plan extension source', () => {
         { content: 'write tests', status: 'pending' },
       ],
     });
-    expect(update.content[0]?.text).toContain('Call TodoWrite again');
+    expect(update.content[0]?.text).toBe('2 items · 1 pending · 1 completed');
+    expect(update.content[0]?.text).not.toContain('Call TodoWrite again');
     const finished = await tool.execute('call-3b', {
       todos: [
         { content: 'implement tool', status: 'completed' },
         { content: 'write tests', status: 'completed' },
       ],
     });
-    expect(finished.content[0]?.text).not.toContain('Call TodoWrite again');
-    expect(finished.content[0]?.text).toContain('2 items · 2 completed');
+    expect(finished.content[0]?.text).toBe('2 items · 2 completed');
     const cleared = await tool.execute('call-4', { todos: [] });
     expect(cleared.content[0]?.text).toBe('Todo list cleared.');
   });
-
   it('rejects malformed input instead of storing a partial list', async () => {
     const { tool } = await loadExtension();
     const invalid: unknown[] = [
