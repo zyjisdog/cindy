@@ -1947,6 +1947,37 @@ describe('cindy-bridge extension source', () => {
     expect(filter(chatWithBlank, rejected).messages).toEqual([]);
   });
 
+  it('drops a Responses reasoning item whose only following call is rejected (codex P1)', () => {
+    const filter = loadRejectedToolCallFilter();
+    const rejection = 'Validation failed for tool "codemode": bad\n\nReceived arguments:\n{}';
+    const payload = { input: [
+      { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'go' }] },
+      { type: 'reasoning', id: 'rs_bad', summary: [], encrypted_content: 'enc_bad' },
+      { type: 'function_call', id: 'fc_bad', call_id: 'call_bad', name: 'codemode', arguments: '{}' },
+      { type: 'function_call_output', call_id: 'call_bad', output: rejection },
+      { type: 'function_call', id: 'fc_ok', call_id: 'call_ok', name: 'bash', arguments: '{"command":"ls"}' },
+      { type: 'function_call_output', call_id: 'call_ok', output: 'a.txt' },
+    ] };
+    const out = filter(payload, new Set(['call_bad|fc_bad']));
+    const wire = JSON.stringify(out);
+    expect(wire).not.toContain('rs_bad');
+    expect(wire).not.toContain('enc_bad');
+    expect(wire).not.toContain('call_bad');
+    expect(wire).toContain('call_ok');
+
+    const sharedReasoning = { input: [
+      { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'go' }] },
+      { type: 'reasoning', id: 'rs_keep', summary: [] },
+      { type: 'function_call', id: 'fc_bad_2', call_id: 'call_bad_2', name: 'codemode', arguments: '{}' },
+      { type: 'function_call', id: 'fc_ok_2', call_id: 'call_ok_2', name: 'bash', arguments: '{}' },
+      { type: 'function_call_output', call_id: 'call_bad_2', output: rejection },
+      { type: 'function_call_output', call_id: 'call_ok_2', output: 'a.txt' },
+    ] };
+    const kept = filter(sharedReasoning, new Set(['call_bad_2|fc_bad_2']));
+    expect(JSON.stringify(kept)).toContain('rs_keep');
+    expect(JSON.stringify(kept)).not.toContain('call_bad_2');
+  });
+
   it('drops rejected calls from Google contents parts by their function call/response ids', () => {
     const filter = loadRejectedToolCallFilter();
     const rejected = new Set(['call_bad']);

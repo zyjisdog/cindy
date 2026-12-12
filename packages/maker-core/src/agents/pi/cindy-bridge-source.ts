@@ -5525,12 +5525,38 @@ export default async function cindyBridge(piApi: any) {
         return Boolean(next) && next.role !== 'assistant';
       })
       : messages;
+    // Responses 的 reasoning 项要求后面紧跟它产出的 assistant 输出项；剔除被拒调用
+    // 后若同一轮已无 message/function_call/custom_tool_call，孤立的 reasoning 会被
+    // OpenAI 以「provided without its required following item」回 400(codex P1)。
+    const dropOrphanedReasoning = (entries: any[], source: any[]): any[] => {
+      const orphaned = new Set<any>();
+      const isAssistantOutput = (entry: any): boolean => entry?.type === 'reasoning'
+        || entry?.type === 'function_call'
+        || entry?.type === 'custom_tool_call'
+        || (entry?.type === 'message' && entry.role === 'assistant');
+      const removed = removals.get(source);
+      for (let start = 0; start < source.length; ) {
+        if (!isAssistantOutput(source[start])) { start++; continue; }
+        let end = start;
+        while (end < source.length && isAssistantOutput(source[end])) end++;
+        const reasoning: any[] = [];
+        let hasSurvivingOutput = false;
+        for (let i = start; i < end; i++) {
+          if (source[i]?.type === 'reasoning') reasoning.push(source[i]);
+          else if (!removed?.has(i)) hasSurvivingOutput = true;
+        }
+        if (reasoning.length && !hasSurvivingOutput) for (const entry of reasoning) orphaned.add(entry);
+        start = end;
+      }
+      return orphaned.size ? entries.filter((entry) => !orphaned.has(entry)) : entries;
+    };
+    const finalMessages = key === 'input' ? dropOrphanedReasoning(keptMessages, payload[key]) : keptMessages;
     if (key === 'contents') {
       // Gemini 多轮要求 user/model 严格交替；整轮剔除后可能留下连续同角色轮
       // （如携带被拒 functionResponse 的 user 轮被删，前后两个 model 轮相邻）。
       // 沿用 google-shared 转换器自己的手法：合并相邻同角色轮，parts 顺序拼接。
       const merged: any[] = [];
-      for (const entry of keptMessages) {
+      for (const entry of finalMessages) {
         const last = merged[merged.length - 1];
         if (last && last?.role === entry?.role && Array.isArray(last.parts) && Array.isArray(entry.parts)) {
           merged[merged.length - 1] = { ...last, parts: [...last.parts, ...entry.parts] };
@@ -5538,7 +5564,7 @@ export default async function cindyBridge(piApi: any) {
       }
       return { ...payload, [key]: merged };
     }
-    return { ...payload, [key]: keptMessages };
+    return { ...payload, [key]: finalMessages };
   }
   pi.on('before_provider_request', async (event, ctx) => {
     const preparationStarted = performance.now();

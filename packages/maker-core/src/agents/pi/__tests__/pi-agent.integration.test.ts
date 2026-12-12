@@ -256,9 +256,15 @@ function responsesToolUseBody(
   toolName: string,
   input: Record<string, unknown>,
   model: string,
-  ids: { callId: string; itemId: string },
+  ids: { callId: string; itemId: string; reasoningId?: string },
 ): string {
   const responseId = 'resp_tool_12150';
+  const reasoning = {
+    id: ids.reasoningId ?? 'rs_pi_12150',
+    type: 'reasoning',
+    summary: [{ type: 'summary_text', text: 'planning the tool call' }],
+    encrypted_content: 'enc_pi_12150',
+  };
   const item = {
     id: ids.itemId,
     type: 'function_call',
@@ -271,7 +277,7 @@ function responsesToolUseBody(
     input_tokens: 42,
     input_tokens_details: { cached_tokens: 0, cache_write_tokens: 0 },
     output_tokens: 9,
-    output_tokens_details: { reasoning_tokens: 0 },
+    output_tokens_details: { reasoning_tokens: 4 },
     total_tokens: 51,
   };
   const completed = {
@@ -284,7 +290,7 @@ function responsesToolUseBody(
     instructions: null,
     max_output_tokens: null,
     model,
-    output: [item],
+    output: [reasoning, item],
     parallel_tool_calls: true,
     previous_response_id: null,
     reasoning: { effort: 'xhigh', summary: null },
@@ -314,6 +320,37 @@ function responsesToolUseBody(
         sequence_number: 1,
         response_id: responseId,
         output_index: 0,
+        item: { type: 'reasoning', id: reasoning.id, summary: [] },
+      },
+    },
+    {
+      event: 'response.reasoning_summary_text.delta',
+      data: {
+        type: 'response.reasoning_summary_text.delta',
+        sequence_number: 2,
+        response_id: responseId,
+        item_id: reasoning.id,
+        output_index: 0,
+        delta: reasoning.summary[0].text,
+      },
+    },
+    {
+      event: 'response.output_item.done',
+      data: {
+        type: 'response.output_item.done',
+        sequence_number: 3,
+        response_id: responseId,
+        output_index: 0,
+        item: reasoning,
+      },
+    },
+    {
+      event: 'response.output_item.added',
+      data: {
+        type: 'response.output_item.added',
+        sequence_number: 4,
+        response_id: responseId,
+        output_index: 1,
         item: { ...item, status: 'in_progress', arguments: '' },
       },
     },
@@ -321,10 +358,10 @@ function responsesToolUseBody(
       event: 'response.function_call_arguments.delta',
       data: {
         type: 'response.function_call_arguments.delta',
-        sequence_number: 2,
+        sequence_number: 5,
         response_id: responseId,
         item_id: item.id,
-        output_index: 0,
+        output_index: 1,
         delta: item.arguments,
       },
     },
@@ -332,10 +369,10 @@ function responsesToolUseBody(
       event: 'response.function_call_arguments.done',
       data: {
         type: 'response.function_call_arguments.done',
-        sequence_number: 3,
+        sequence_number: 6,
         response_id: responseId,
         item_id: item.id,
-        output_index: 0,
+        output_index: 1,
         arguments: item.arguments,
       },
     },
@@ -343,15 +380,15 @@ function responsesToolUseBody(
       event: 'response.output_item.done',
       data: {
         type: 'response.output_item.done',
-        sequence_number: 4,
+        sequence_number: 7,
         response_id: responseId,
-        output_index: 0,
+        output_index: 1,
         item,
       },
     },
     {
       event: 'response.completed',
-      data: { type: 'response.completed', sequence_number: 5, response: completed },
+      data: { type: 'response.completed', sequence_number: 8, response: completed },
     },
   ]);
 }
@@ -798,11 +835,13 @@ describe.skipIf(!piAvailable)('PiAgent integration (real pi binary + fake gatewa
       modelId === 'pi-responses-model' ? 'openai-responses' : 'anthropic-messages';
     const badCallId = 'call_reject12150';
     const badItemId = 'fc_reject12150';
+    const reasoningId = 'rs_reject12150';
     const REJECTION_MARK = 'Validation failed for tool "codemode"';
     validateRequest = request => {
       const wire = JSON.stringify(request);
-      if (wire.includes(badCallId) || wire.includes(badItemId) || wire.includes(REJECTION_MARK)) {
-        return 'fixture: rejected Responses call still on the wire (pi#12150 lockout)';
+      if (wire.includes(badCallId) || wire.includes(badItemId) || wire.includes(reasoningId)
+        || wire.includes(REJECTION_MARK)) {
+        return 'fixture: rejected Responses call or orphan reasoning still on the wire (pi#12150 lockout)';
       }
       return undefined;
     };
@@ -812,7 +851,8 @@ describe.skipIf(!piAvailable)('PiAgent integration (real pi binary + fake gatewa
       handle = await new PiAgent(deps).startSession({ sessionId: 'reject-responses-12150',
         workingDir: root, model: 'pi-responses-model', permissionMode: 'bypassPermissions' });
       scriptedResponses.push(
-        responsesToolUseBody('codemode', {}, 'pi-responses-model', { callId: badCallId, itemId: badItemId }),
+        responsesToolUseBody('codemode', {}, 'pi-responses-model',
+          { callId: badCallId, itemId: badItemId, reasoningId }),
         responsesStreamBody('REJECT_RESPONSES_12150_DONE', 'pi-responses-model'),
       );
       const events: AgentEvent[] = [];
@@ -828,9 +868,16 @@ describe.skipIf(!piAvailable)('PiAgent integration (real pi binary + fake gatewa
       expect(requests).toHaveLength(2);
       expect(JSON.stringify(requests[1])).not.toContain(badCallId);
       expect(JSON.stringify(requests[1])).not.toContain(badItemId);
+      expect(JSON.stringify(requests[1])).not.toContain(reasoningId);
       expect(JSON.stringify(requests[1])).not.toContain(REJECTION_MARK);
       const nativeMessages = readFileSync(handle.id, 'utf8').trim().split('\n').map(line => JSON.parse(line))
         .filter(entry => entry.type === 'message').map(entry => entry.message);
+      expect(nativeMessages).toContainEqual(expect.objectContaining({
+        role: 'assistant',
+        content: expect.arrayContaining([expect.objectContaining({
+          type: 'thinking', thinkingSignature: expect.stringContaining(reasoningId),
+        })]),
+      }));
       expect(nativeMessages).toContainEqual(expect.objectContaining({
         role: 'toolResult', toolCallId: `${badCallId}|${badItemId}`, isError: true,
         content: expect.arrayContaining([expect.objectContaining({
