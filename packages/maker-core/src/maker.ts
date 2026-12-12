@@ -1208,7 +1208,7 @@ export class Maker {
     });
 
     this.activeSessions.set(meta.id, session);
-    if (isolatedBotProfile(opts.botRuntimeProfile)) this.isolatedBotSessionIds.add(meta.id);
+    if (isolatedBotProfile(startOpts.botRuntimeProfile)) this.isolatedBotSessionIds.add(meta.id);
     else this.isolatedBotSessionIds.delete(meta.id);
     this.emit({ type: 'session:created', session });
     observer?.onCreated?.(session);

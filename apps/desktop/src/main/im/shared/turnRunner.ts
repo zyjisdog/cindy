@@ -1986,16 +1986,19 @@ export function createTurnRunner(
           userId,
           state.runtimeClosedDuringRetry ? { allowRebuildOnClosed: true } : undefined,
         );
-      } else {
-        await whenUserPromptInvalidationSettled();
-        const softPending = state.makerSession.hasPendingSoftRetirement?.() ?? false;
-        if (softPending && !state.makerSession.isTurnRunning()) {
-          await state.makerSession.closeAfterCurrentTurn({ soft: true }).catch(() => {});
-        }
+      }
+      await whenUserPromptInvalidationSettled();
+      const softPending = state.makerSession.hasPendingSoftRetirement?.() ?? false;
+      const softIdle = softPending && !state.makerSession.isTurnRunning();
+      if (softIdle) {
+        await state.makerSession.closeAfterCurrentTurn({ soft: true }).catch(() => {});
+      }
+      const rebuildNeeded = softIdle || (state.makerSession.hasStartedClosing?.() ?? false);
+      if (!deps.acquirePendingAgentSwitch || rebuildNeeded) {
         await refreshSessionAfterPendingAgentSwitch(
           state, rowId, userId,
           { ...(state.runtimeClosedDuringRetry ? { allowRebuildOnClosed: true } : {}),
-            ...(softPending && !state.makerSession.isTurnRunning() ? { forceRefresh: true } : {}) },
+            ...(rebuildNeeded ? { forceRefresh: true } : {}) },
         );
       }
       if (sessionStates.get(rowId) !== state) {

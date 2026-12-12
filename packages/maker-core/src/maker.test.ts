@@ -863,6 +863,31 @@ describe('Maker user prompt generation fence', () => {
     await vi.waitFor(() => expect(maker.isIsolatedBotSession('local-bot')).toBe(false));
   });
 
+  it('registers bot isolation from start options hydrated by the lifecycle hook', async () => {
+    const handle = createHandle({ id: 'bot-hydrated-thread', agentKind: 'codex' });
+    const close = vi.spyOn(handle, 'close');
+    const maker = new Maker({
+      agents: { codex: createAgent(vi.fn(async () => handle), 'codex') },
+      storage: createStorage(),
+      logger: createLogger(),
+      lifecycleHooks: {
+        prepareStartOptions: (_sessionId, options) => { options.botRuntimeProfile = {} as never; },
+      },
+    });
+    maker.advanceLocalUserPromptRuntimeGeneration();
+    const session = await maker.createSession({
+      id: 'local-bot-hydrated',
+      agentKind: 'codex',
+      workingDir: '/repo',
+      model: 'cx-model',
+    });
+    await vi.waitFor(() => expect(session.getStatus()).toBe('active'));
+    expect(maker.isIsolatedBotSession('local-bot-hydrated')).toBe(true);
+    expect(close).not.toHaveBeenCalled();
+    session.close();
+    await vi.waitFor(() => expect(maker.isIsolatedBotSession('local-bot-hydrated')).toBe(false));
+  });
+
   it('marks ordinary sessions as non-isolated-bot for the retirement sweep', async () => {
     const handle = createHandle({ id: 'cx-plain', agentKind: 'codex' });
     const maker = new Maker({

@@ -98,6 +98,7 @@ interface PersistedUserMessageSession {
   isTurnRunning?: () => boolean;
   getTurnGeneration?: () => number;
   hasPendingSoftRetirement?: () => boolean;
+  hasStartedClosing?: () => boolean;
   closeAfterCurrentTurn?: (opts?: { soft?: boolean }) => Promise<'closed' | 'deferred'>;
   capabilities?: { sameTurnSteer: { supported: boolean } };
   remoteHostId?: string | null;
@@ -738,6 +739,7 @@ export function createOrcaInterAgentDispatcher<TSessionMeta>(
           return null;
         }
         await whenUserPromptInvalidationSettled();
+        if (live.hasStartedClosing?.()) return null;
         if (
           live.hasPendingSoftRetirement?.()
           && (await live.closeAfterCurrentTurn?.({ soft: true })) === 'closed'

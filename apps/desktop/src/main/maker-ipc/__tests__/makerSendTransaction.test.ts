@@ -335,6 +335,17 @@ describe('startup prompt soft-retirement rebuild', () => {
     expect(live.send).toHaveBeenCalledOnce();
   });
 
+  it('rebuilds the runtime when it starts closing during the invalidation wait', async () => {
+    const { deps } = createDeps();
+    let closingChecks = 0;
+    const live = createSession({ hasStartedClosing: () => { closingChecks += 1; return closingChecks > 1; } });
+    deps.getSession = () => live;
+    await createMakerSendTransaction(deps).sendToAgentAccepted(
+      'session-1', 'hello', { id: 'session-1', agentKind: 'pi', workingDir: 'C:\\repo' });
+    expect(live.send).not.toHaveBeenCalled();
+    expect(deps.bootstrapSession).toHaveBeenCalledOnce();
+  });
+
   it('keeps the live-send path when no createOpts can rebuild the runtime', async () => {
     const { deps, live } = softDeps('closed');
     await createMakerSendTransaction(deps).sendToAgentAccepted('session-1', 'hello');

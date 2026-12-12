@@ -808,9 +808,10 @@ export class Session {
 
   manageAsyncUserQuestions(input: { action: 'list' } | { action: 'withdraw'; request_ids: string[]; reason: string }) {
     if (this.getStatus() !== 'active' || this.terminationStarted) throw new Error('No active question session');
-    return input.action === 'list'
-      ? { questions: this.asyncUserQuestions.list() }
-      : { results: this.asyncUserQuestions.withdraw(input.request_ids, input.reason) };
+    if (input.action === 'list') return { questions: this.asyncUserQuestions.list() };
+    const results = this.asyncUserQuestions.withdraw(input.request_ids, input.reason);
+    this.finishRetirementIfSettled();
+    return { results };
   }
 
   async send(message: UserMessage | string, opts?: SessionSendOptions): Promise<SessionSendResult> {
@@ -1565,7 +1566,12 @@ export class Session {
       && this.retirementContinuationGeneration !== this.turnGeneration
       && !this.hasPendingHostOperation()
       && this.listBackgroundTasks().length === 0
-      && this.countPendingWakeContinuations() === 0;
+      && this.countPendingWakeContinuations() === 0
+      && !this.hasPendingAsyncQuestions();
+  }
+
+  private hasPendingAsyncQuestions(): boolean {
+    return this.asyncUserQuestions.snapshot().size > 0;
   }
 
   private finishRetirementIfSettled(): void {

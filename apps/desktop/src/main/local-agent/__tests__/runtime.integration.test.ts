@@ -452,6 +452,7 @@ describe('local client runtime lifecycle', () => {
       title: 'TapTap',
       workspaceKind: 'dialogue',
       makerMemoryEnabled: false,
+      consumesStartupUserPrompt: false,
     });
     f.first.send.mockImplementation(async (...args: any[]) => {
       await args[1].onAccepted();

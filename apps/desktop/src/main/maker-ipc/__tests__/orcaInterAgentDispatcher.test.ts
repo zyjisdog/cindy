@@ -444,6 +444,16 @@ describe('sender-chosen steering into an active turn', () => {
     expect(closeAfterCurrentTurn).toHaveBeenCalledWith({ soft: true });
     expect(h.deps.sendToSessionInternal).toHaveBeenCalled();
   });
+  it('skips direct dispatch when the live runtime is already closing after the invalidation wait', async () => {
+    const session = createLiveSession(async () => ({ accepted: true }));
+    (session as unknown as { hasStartedClosing: () => boolean }).hasStartedClosing = () => true;
+    const h = createHarness({ getLiveSession: () => session });
+    await h.dispatcher.dispatchOrEnqueueOrcaInterAgentMessage({
+      ...report, reportClientId: 'durable-report', source: 'lead', senderLabel: 'Lead',
+    });
+    expect(session.send).not.toHaveBeenCalled();
+    expect(h.deps.sendToSessionInternal).toHaveBeenCalled();
+  });
   it.each(['cancelled', 'throw', 'accepted-then-error'] as const)('only stamps proven report rejection: %s', async mode => {
     const session = createLiveSession(async () => {
       if (mode === 'throw') throw new Error('send result unknown');

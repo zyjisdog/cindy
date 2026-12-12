@@ -15835,7 +15835,9 @@ export function registerMakerIpc(maker: Maker, options: RegisterMakerIpcOptions)
       if (live) {
         lockStage = 'live-send-gate';
         await whenUserPromptInvalidationSettled();
-        if (
+        if (live.hasStartedClosing?.()) {
+          live = undefined;
+        } else if (
           live.hasPendingSoftRetirement?.()
           && (await live.closeAfterCurrentTurn?.({ soft: true })) === 'closed'
         ) {

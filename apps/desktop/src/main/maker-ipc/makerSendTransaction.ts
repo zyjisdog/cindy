@@ -1423,8 +1423,8 @@ export function createMakerSendTransaction(deps: MakerSendTransactionDeps): Make
         sess = undefined;
       }
       await whenUserPromptInvalidationSettled();
-      if (createOpts && sess?.hasPendingSoftRetirement?.()) {
-        if (await sess.closeAfterCurrentTurn?.({ soft: true }) === 'closed') {
+      if (createOpts && (isClosingOrClosedSession(sess) || sess?.hasPendingSoftRetirement?.())) {
+        if (isClosingOrClosedSession(sess) || await sess?.closeAfterCurrentTurn?.({ soft: true }) === 'closed') {
           deps.log.info('send: startup prompt retired, rebuilding runtime before dispatch', { sessionId });
           sess = undefined;
         }
