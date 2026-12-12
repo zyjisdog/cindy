@@ -19476,6 +19476,50 @@ describe('Orca report durable recovery', () => {
     expect(h.coordinator.getProjection('task').pendingQueue).toHaveLength(1);
   });
 
+  it('does not replace a queue while a durable receipt is in flight', async () => {
+    const write = deferred<void>();
+    const h = createHarness({ awaitQueuePersistence: () => write.promise });
+    h.setLoadQueueSnapshot(async () => []);
+    await h.coordinator.ensureQueueRestored('lead');
+    h.coordinator.setExecutionPaused('lead', true);
+    const receipt = h.coordinator.enqueueDurably('lead', report());
+    await flush();
+    const adopt = vi.fn();
+    await expect(h.coordinator.reloadCommittedQueue('lead', () => {}, adopt))
+      .rejects.toThrow('Cannot replace an active queue');
+    expect(adopt).not.toHaveBeenCalled();
+    expect(h.coordinator.getProjection('lead').pendingQueue).toMatchObject([{ clientId: 'report-1' }]);
+    write.resolve();
+    await receipt;
+    expect(h.coordinator.getProjection('lead').queueInteractionLocks).not.toEqual(
+      expect.arrayContaining([expect.stringMatching(/^durable-input:/)]),
+    );
+  });
+
+  it('rechecks durable receipts that begin while a committed queue is loading', async () => {
+    const write = deferred<void>();
+    const load = deferred<AgentInputQueuedMessage[]>();
+    const h = createHarness({ awaitQueuePersistence: () => write.promise });
+    h.setLoadQueueSnapshot(async () => []);
+    await h.coordinator.ensureQueueRestored('lead');
+    h.coordinator.setExecutionPaused('lead', true);
+    h.setLoadQueueSnapshot(() => load.promise);
+    const adopt = vi.fn();
+    const reload = h.coordinator.reloadCommittedQueue('lead', () => {}, adopt);
+    const rejected = expect(reload).rejects.toThrow('Cannot replace an active queue');
+    const receipt = h.coordinator.enqueueDurably('lead', report());
+    await flush();
+    load.resolve([]);
+    await rejected;
+    expect(adopt).not.toHaveBeenCalled();
+    write.resolve();
+    await receipt;
+    expect(h.coordinator.getProjection('lead').pendingQueue).toMatchObject([{ clientId: 'report-1' }]);
+    expect(h.coordinator.getProjection('lead').queueInteractionLocks).not.toEqual(
+      expect.arrayContaining([expect.stringMatching(/^durable-input:/)]),
+    );
+  });
+
   it('keeps concurrent durable receipts for one client locked independently', async () => {
     const first = deferred<void>(), second = deferred<void>();
     const write = vi.fn().mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise).mockResolvedValue(undefined);

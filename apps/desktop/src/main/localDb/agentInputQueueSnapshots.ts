@@ -145,17 +145,24 @@ interface ExpiredInputReceipt {
 const pendingCancellations = new Map<string, Map<string, ExpiredInputReceipt | undefined>>();
 const cancelledDeliveryIds = new Map<string, Set<string>>();
 const queueKey = (owner: CurrentDbClientSnapshot, sid: string) => `${owner.clientEpoch}:${sid}`;
-async function flushCancellations(owner: CurrentDbClientSnapshot, sessionId: string) {
+function writeSnapshotQuery(owner: CurrentDbClientSnapshot,
+  query: PromiseLike<unknown> & { toSQL(): { sql: string; params: unknown[] } }, check?: () => void) {
+  if (!check) return query;
+  const { sql, params } = query.toSQL();
+  return owner.client.exec(sql, params, () => { assertQueueOwner(owner); check(); });
+}
+
+async function flushCancellations(owner: CurrentDbClientSnapshot, sessionId: string, check?: () => void) {
   const key = queueKey(owner, sessionId);
   const intents = pendingCancellations.get(key);
   if (!intents) return;
   for (const [clientId, expiry] of intents) {
     assertQueueOwner(owner);
     const now = Date.now();
-    await owner.client.drizzle.insert(messages).values({
+    await writeSnapshotQuery(owner, owner.client.drizzle.insert(messages).values({
       id: randomUUID(), sessionId, clientId, role: 'message_tombstone',
       content: expiry ? JSON.stringify({ state: 'expired', ...expiry }) : 'null', createdAt: now, rewindAt: now,
-    }).onConflictDoNothing();
+    }).onConflictDoNothing(), check);
     intents.delete(clientId);
   }
   if (!intents.size) pendingCancellations.delete(key);
@@ -163,14 +170,15 @@ async function flushCancellations(owner: CurrentDbClientSnapshot, sessionId: str
 export function hasInputDeliveryCancellation(sessionId: string, clientId: string): boolean {
   return cancelledDeliveryIds.get(queueKey(queueOwner(), sessionId))?.has(clientId) === true;
 }
-async function chainWrite(sessionId: string, kind: 'snapshot' | 'cancellation', op: (owner: CurrentDbClientSnapshot) => Promise<void>): Promise<void> {
+async function chainWrite(sessionId: string, kind: 'snapshot' | 'cancellation', op: (owner: CurrentDbClientSnapshot) => Promise<void>, check?: () => void): Promise<void> {
   const owner = queueOwner();
   const sid = sessionId;
   sessionId = queueKey(owner, sid);
   const prev = _writeChains.get(sessionId) ?? Promise.resolve();
   const opResult = prev.then(async () => {
     assertQueueOwner(owner);
-    if (pendingCancellations.has(queueKey(owner, sid))) await flushCancellations(owner, sid);
+    check?.();
+    if (pendingCancellations.has(queueKey(owner, sid))) await flushCancellations(owner, sid, check);
     await op(owner);
     assertQueueOwner(owner);
   });
@@ -388,7 +396,7 @@ export function saveAgentInputQueueSnapshot(
   items: AgentInputQueueSnapshotItem[],
   orcaReportsStopped = false,
   queuePausedByUser = false,
-  _verifyEditCommit?: () => Promise<boolean>,
+  beforeCommit?: () => void,
   residentFence?: { scheduleId: string; generation: number },
 ): Promise<void> {
   return chainWrite(sessionId, 'snapshot', async (owner) => {
@@ -401,9 +409,9 @@ export function saveAgentInputQueueSnapshot(
         throw new Error('Unsupported resident queue snapshot');
       }
       if (items.length === 0 && !orcaReportsStopped) {
-        await db
+        await writeSnapshotQuery(owner, db
           .delete(agentInputQueueSnapshots)
-          .where(eq(agentInputQueueSnapshots.sessionId, sessionId));
+          .where(eq(agentInputQueueSnapshots.sessionId, sessionId)), beforeCommit);
         return;
       }
       const persistableItems = items.map(item => sanitizeQueuedMessageForPersistence(item) as AgentInputQueueSnapshotItem);
@@ -454,32 +462,33 @@ export function saveAgentInputQueueSnapshot(
       }
       const now = Date.now();
       if (residentFence) {
-        const rows = await owner.client.query<{ sessionId: string }>(
-          `INSERT INTO agent_input_queue_snapshots (session_id, payload, updated_at)
+        const statement = `INSERT INTO agent_input_queue_snapshots (session_id, payload, updated_at)
            SELECT ?, ?, ? WHERE EXISTS (
              SELECT 1 FROM schedules WHERE id = ? AND status = 'active' AND (expire_at IS NULL OR expire_at > unixepoch('subsec') * 1000) AND json_valid(resident_lease)
                AND json_extract(resident_lease, '$.generation') = ?
                AND json_extract(resident_lease, '$.state') = 'ready'
            ) ON CONFLICT(session_id) DO UPDATE SET payload = excluded.payload, updated_at = excluded.updated_at
-           RETURNING session_id AS sessionId`,
-          [sessionId, payload, now, residentFence.scheduleId, residentFence.generation],
-        );
-        if (rows.length !== 1) throw Object.assign(new Error('Resident lease is not current'), { code: 'PRECONDITION_FAILED' });
+        `;
+        const params = [sessionId, payload, now, residentFence.scheduleId, residentFence.generation];
+        const changes = beforeCommit
+          ? (await owner.client.exec(statement, params, () => { assertQueueOwner(owner); beforeCommit(); })).changes
+          : (await owner.client.query<{ sessionId: string }>(`${statement} RETURNING session_id AS sessionId`, params)).length;
+        if (changes !== 1) throw Object.assign(new Error('Resident lease is not current'), { code: 'PRECONDITION_FAILED' });
       } else {
-        await db
+        await writeSnapshotQuery(owner, db
           .insert(agentInputQueueSnapshots)
           .values({ sessionId, payload, updatedAt: now })
           .onConflictDoUpdate({
             target: agentInputQueueSnapshots.sessionId,
             set: { payload, updatedAt: now },
-          });
+          }), beforeCommit);
       }
       const mergedIds = new Set(persistableItems.flatMap(item =>
         Array.isArray(item.mergedDeliveryClientIds) ? item.mergedDeliveryClientIds.filter(id => typeof id === 'string' && id !== item.clientId) : []));
       for (const clientId of mergedIds) {
         assertQueueOwner(owner);
-        await db.insert(messages).values({ id: randomUUID(), sessionId, clientId,
-          role: 'message_tombstone', content: 'null', createdAt: now, rewindAt: now }).onConflictDoNothing();
+        await writeSnapshotQuery(owner, db.insert(messages).values({ id: randomUUID(), sessionId, clientId,
+          role: 'message_tombstone', content: 'null', createdAt: now, rewindAt: now }).onConflictDoNothing(), beforeCommit);
       }
     } catch (err) {
       log.warn('saveAgentInputQueueSnapshot failed', {
@@ -488,7 +497,7 @@ export function saveAgentInputQueueSnapshot(
       });
       throw err;
     }
-  });
+  }, beforeCommit);
 }
 
 export async function loadAllQueueSnapshotPayloads(onlyIngress = false): Promise<string[]> {

@@ -195,6 +195,77 @@ describe('agent input queue snapshot durability boundary', () => {
     }
   });
 
+  it('checks the captured writer at SQL execution before replacing or removing a saved queue', async () => {
+    const sqlite = new Database(':memory:');
+    sqlite.exec('CREATE TABLE agent_input_queue_snapshots (session_id TEXT PRIMARY KEY, payload TEXT NOT NULL, updated_at INTEGER, source TEXT, message_id TEXT, authority TEXT, phase TEXT, target_session_id TEXT, target_client_id TEXT)');
+    const sid = 'writer-bound-snapshot';
+    let current = true;
+    const client = {
+      drizzle: drizzle(sqlite),
+      exec(sql: string, values: unknown[], guard: () => void) {
+        current = false;
+        guard();
+        return sqlite.prepare(sql).run(...values);
+      },
+    };
+    mocks.getDbClient.mockReturnValue(client);
+    try {
+      await saveAgentInputQueueSnapshot(sid, [queued('original')]);
+      const payload = () => sqlite.prepare('SELECT payload FROM agent_input_queue_snapshots WHERE session_id = ?').pluck().get(sid);
+      const original = payload();
+      for (const rows of [[queued('edited')], []]) {
+        current = true;
+        await expect(saveAgentInputQueueSnapshot(sid, rows, false, false, () => {
+          if (!current) throw new Error('writer changed');
+        })).rejects.toThrow('writer changed');
+        expect(payload()).toBe(original);
+      }
+    } finally {
+      sqlite.close();
+    }
+  });
+
+  it('checks both the captured writer and resident lease before committing a fenced snapshot', async () => {
+    const sqlite = new Database(':memory:');
+    sqlite.exec(`CREATE TABLE schedules (id TEXT PRIMARY KEY, resident_lease TEXT, status TEXT DEFAULT 'active', expire_at INTEGER);
+      CREATE TABLE agent_input_queue_snapshots (session_id TEXT PRIMARY KEY, payload TEXT NOT NULL, updated_at INTEGER);
+      INSERT INTO schedules (id, resident_lease) VALUES ('schedule', '{"generation":1,"state":"ready"}');`);
+    let current = true;
+    let invalidateOnExec = false;
+    mocks.getDbClient.mockReturnValue({
+      drizzle: drizzle(sqlite),
+      query: async (sql: string, params: unknown[]) => sqlite.prepare(sql).all(...params),
+      exec: async (sql: string, params: unknown[], guard: () => void) => {
+        if (invalidateOnExec) current = false;
+        guard();
+        return sqlite.prepare(sql).run(...params);
+      },
+    });
+    const sid = 'resident-writer';
+    const fence = { scheduleId: 'schedule', generation: 1 };
+    const check = () => { if (!current) throw new Error('writer changed'); };
+    const saved = () => JSON.parse((sqlite.prepare('SELECT payload FROM agent_input_queue_snapshots WHERE session_id = ?')
+      .get(sid) as { payload: string }).payload)[0].text;
+    try {
+      await saveAgentInputQueueSnapshot(sid, [queued('original')], false, false, check, fence);
+      invalidateOnExec = true;
+      await expect(saveAgentInputQueueSnapshot(sid, [queued('stale-writer')], false, false, check, fence))
+        .rejects.toThrow('writer changed');
+      expect(saved()).toBe('original');
+      invalidateOnExec = false;
+      current = true;
+      sqlite.prepare('UPDATE schedules SET resident_lease = ? WHERE id = ?')
+        .run(JSON.stringify({ generation: 2, state: 'ready' }), 'schedule');
+      await expect(saveAgentInputQueueSnapshot(sid, [queued('stale-lease')], false, false, check, fence))
+        .rejects.toThrow('Resident lease is not current');
+      expect(saved()).toBe('original');
+      await saveAgentInputQueueSnapshot(sid, [queued('current')], false, false, check, { ...fence, generation: 2 });
+      expect(saved()).toBe('current');
+    } finally {
+      sqlite.close();
+    }
+  });
+
   it('rejects resident CAS when another SQLite connection changes the baseline during preparation', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'resident-chain-'));
     const path = join(dir, 'queue.sqlite');
