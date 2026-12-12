@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { accessSync, constants, statSync } from 'node:fs';
+import { accessSync, constants, existsSync, statSync } from 'node:fs';
 import path from 'node:path';
 
 export function ensureDevPosixResidentOwner(layout) {
@@ -9,6 +9,7 @@ export function ensureDevPosixResidentOwner(layout) {
   const directory = path.dirname(path.dirname(path.dirname(executable)));
   const build = path.join(directory, 'build.mjs');
   const inputs = [build, path.join(directory, 'build-target.mjs'), path.join(directory, 'main.c')];
+  if (!inputs.every(input => existsSync(input))) return;
   const newest = Math.max(...inputs.map(input => statSync(input).mtimeMs));
   try {
     accessSync(executable, constants.X_OK);

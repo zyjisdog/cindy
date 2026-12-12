@@ -18,6 +18,17 @@ test('packaged and Windows layouts do not build a development helper', () => {
   }
 });
 
+test('skips a source layout without the native build inputs', { skip: process.platform === 'win32' }, () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'cindy-host-owner-sources-'));
+  try {
+    const executable = path.join(root, 'native', 'posix-resident-owner', 'dist', `${process.platform}-${process.arch}`, 'cindy-resident-owner');
+    assert.doesNotThrow(() => ensureDevPosixResidentOwner({ packaged: false, posixResidentOwner: executable }));
+    assert.equal(existsSync(executable), false);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test('builds a missing helper from another cwd and fails closed without a compiler', { skip: process.platform === 'win32' }, async () => {
   const root = mkdtempSync(path.join(tmpdir(), 'cindy-host-owner-'));
   try {
