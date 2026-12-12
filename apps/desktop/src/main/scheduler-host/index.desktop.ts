@@ -82,8 +82,6 @@ import { withQuietRunArchive } from './quietRunArchive.js';
 import {
   archiveQuietScheduledTarget,
   deleteUnusedScheduledTask,
-  readScheduledTargetArchivedAt,
-  readScheduledTargetStatus,
   setInflightScheduledRunProbe,
 } from './quietRunArchive.desktop.js';
 import { createLogger } from '../logger';
@@ -304,8 +302,6 @@ const desktop = createSchedulerHost<StartSchedulerDeps>({
   wrapRunner: (runner): ScheduleRunner => withQuietRunArchive(
     withTeammateHomeGuard(runner, () => companionHomes.snapshot().demotedBotIds, ownTeammateProjectState),
     {
-      targetStatus: readScheduledTargetStatus,
-      targetArchivedAt: readScheduledTargetArchivedAt,
       isRunSilenced: (runId): boolean => getSchedulerIfInitialized()?.isRunSilenced(runId) ?? false,
       isRunQuietFailure: (runId): boolean => getSchedulerIfInitialized()?.isRunQuietFailure(runId) ?? false,
       archiveIfUntouched: archiveQuietScheduledTarget,

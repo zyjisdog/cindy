@@ -144,6 +144,8 @@ function taskMoveOutcome(schedule: Schedule): FireResult | null {
     : { sessionId: '', skipped: true, resultText: taskMoveInputMessage(moved) };
 }
 
+type ScriptTargetContext = Pick<FireContext, 'signal' | 'onTargetRestoredFromArchive'> & { runId?: string };
+
 export class ScriptScheduleRunner {
   constructor(
     private readonly deps: ScriptScheduleRunnerDeps,
@@ -177,7 +179,7 @@ export class ScriptScheduleRunner {
     }
   }
 
-  private async retireUnavailableOwner(schedule: Schedule, ctx: Pick<FireContext, 'signal'> & { runId?: string }, restore = false): Promise<FireResult | null> {
+  private async retireUnavailableOwner(schedule: Schedule, ctx: ScriptTargetContext, restore = false): Promise<FireResult | null> {
     if (schedule.targetSessionId) {
       if (!this.deps.getDb || !this.deps.scheduler) {
         throw new Error('bound script execution requires session storage and scheduler');
@@ -199,19 +201,10 @@ export class ScriptScheduleRunner {
         !!schedule.workingDir?.trim() &&
         isSameOrChildPath(schedule.workingDir, owner.workingDir);
       if (restore) {
-        const restoreOutcome = await this.targets.restoreScheduledTarget(
-          schedule.targetSessionId,
-          owner,
-          ctx.signal,
-          ...(scriptUsesOwnerWorktree ? [{ allowUnrestoredWorktreeFallback: false }] : []),
-        );
-        if (restoreOutcome === 'archived') {
-          return {
-            sessionId: schedule.targetSessionId,
-            skipped: true,
-            resultText: 'Scheduled target archived during preparation',
-          };
-        }
+        await this.targets.restoreScheduledTarget(schedule.targetSessionId, owner, ctx.signal, {
+          allowUnrestoredWorktreeFallback: !scriptUsesOwnerWorktree,
+          onTargetRestoredFromArchive: ctx.onTargetRestoredFromArchive,
+        });
       }
     }
 
@@ -223,7 +216,7 @@ export class ScriptScheduleRunner {
     return this.admitScriptTarget(schedule, ctx);
   }
 
-  private async admitScriptTarget(schedule: Schedule, ctx: Pick<FireContext, 'signal'> & { runId?: string }): Promise<FireResult | null> {
+  private async admitScriptTarget(schedule: Schedule, ctx: ScriptTargetContext): Promise<FireResult | null> {
     if (!schedule.targetSessionId) return null;
     const moved = taskMoveOutcome(schedule);
     const retired = await this.retireUnavailableOwner(schedule, ctx, !moved);
