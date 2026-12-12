@@ -42,8 +42,11 @@ import { linuxClipboardVersion, linuxSelection } from './linuxClipboard';
 import {
   openWindowsDesktopConnection,
   readWindowsDesktopSupport,
+  resolveWindowsCargoExecutable,
+  windowsCargoTarget,
   type WindowsDesktopConnection,
 } from './windowsHost';
+import { holdSystemLockShortcut } from './systemLockShortcut';
 
 const exec = promisify(execFile);
 const log = createLogger('remote-desktop:input');
@@ -96,6 +99,7 @@ async function resolveBinary(): Promise<string> {
       digest.update(await fs.readFile(path.join(sourceRoot, 'macos-input-Info.plist')));
     }
     if (process.platform === 'win32') {
+      digest.update(windowsCargoTarget());
       digest.update(await fs.readFile(path.join(sourceRoot, '.cargo', 'config.toml')));
       digest.update(await fs.readFile(path.join(sourceRoot, 'windows-input', 'src', 'desktop.rs')));
       digest.update(await fs.readFile(path.join(sourceRoot, 'windows-input', 'src', 'privacy.rs')));
@@ -139,13 +143,17 @@ async function resolveBinary(): Promise<string> {
         await fs.rm(buildDirectory, { recursive: true, force: true });
       }
     } else {
+      const cargoTarget = windowsCargoTarget();
+      const cargo = await resolveWindowsCargoExecutable();
       const manifest = path.join(sourceRoot, 'windows-input', 'Cargo.toml');
       await exec(
-        'cargo',
+        cargo,
         [
           'build',
           '--release',
           '--locked',
+          '--target',
+          cargoTarget,
           '--config',
           path.join(sourceRoot, '.cargo', 'config.toml'),
           '--manifest-path',
@@ -153,9 +161,12 @@ async function resolveBinary(): Promise<string> {
           '--target-dir',
           path.join(directory, 'build'),
         ],
-        { timeout: 180_000 },
+        { timeout: 180_000, windowsHide: true },
       );
-      await fs.copyFile(path.join(directory, 'build', 'release', inputBinaryName()), temporary);
+      await fs.copyFile(
+        path.join(directory, 'build', cargoTarget, 'release', inputBinaryName()),
+        temporary,
+      );
     }
     await fs.rename(temporary, binary);
     return binary;
@@ -266,11 +277,14 @@ export async function lockDesktopScreen(
     throw new Error('DESKTOP_LOCK_UNAVAILABLE');
   const binary = await resolveBinary();
   if (signal.aborted || !isCurrent()) throw new Error('DESKTOP_LEASE_EXPIRED');
+  const releaseLockShortcut = process.platform === 'darwin' ? holdSystemLockShortcut() : null;
   let stdout = '';
   try {
     ({ stdout } = await exec(binary, ['--lock-screen'], { timeout: 7000, maxBuffer: 1024, signal }));
   } catch (error) {
     stdout = String((error as { stdout?: unknown }).stdout ?? '');
+  } finally {
+    releaseLockShortcut?.();
   }
   if (stdout.trim() === 'locked') return;
   const reason = /^lock-failed ([a-z-]{1,16})$/m.exec(stdout)?.[1] ?? (signal.aborted ? 'aborted' : 'unknown');

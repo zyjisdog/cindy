@@ -46,7 +46,7 @@ import {
   subscribeRemoteSessionActivity,
 } from '@/features/device-link/remoteSessionActivityStore';
 import { getSessionDeviceId } from '@/features/device-link/remoteProjectsStore';
-import { useAgentIslandActivityMap } from '@/state/agentIslandActivity';
+import { useActionableAgentIslandActivities } from '@/state/agentIslandActivity';
 import { useSessionAttentionKinds } from '@/lib/sessionAttentionStore';
 import { remoteLampOf } from '../../lib/sessionLampAggregation';
 import { useRemoteSessionActivityRevision } from '@/features/device-link/remoteSessionActivityStore';
@@ -54,10 +54,11 @@ import { absorbSessionStarting } from '@/lib/sessionStartingStore';
 import { hasPendingSessionInterruption } from '@cindy/maker-shared/session-activity';
 import type { PinnedSidebarEntry } from '../../lib/pinnedSidebarOrder';
 import { projectKeyComparisonKey } from '../../lib/projectGrouping';
-import { projectKeyForDeepLink } from '../../../../../shared/projectKeys';
+import { projectKeyForDeepLink, type ProjectKeyComparisonScope } from '../../../../../shared/projectKeys';
 import { useOptionalAuthDeviceId } from '@/contexts/AuthContext';
 import { usePendingProjectFocus } from '@/state/pendingProjectFocus';
 import type { PinnedSortBy } from '../../hooks/helpers/sidebarFilterCore';
+import { SidebarScrollAnchorProbe, type SidebarScrollAnchorTracker } from '../SidebarScrollAnchor';
 export type { PinnedSidebarEntry } from '../../lib/pinnedSidebarOrder';
 
 const HEADER_HOVER_ACTION_CLASS = cn(
@@ -148,6 +149,8 @@ function ViewStyleMenu({
 }
 
 export interface PinnedSectionProps {
+  scrollAnchor?: SidebarScrollAnchorTracker;
+  projectKeyScope?: ProjectKeyComparisonScope;
   inboxMode?: boolean;
   sortBy: PinnedSortBy;
   onSortByChange: (next: PinnedSortBy) => void;
@@ -174,6 +177,8 @@ export interface PinnedSectionProps {
 }
 
 export function PinnedSection({
+  scrollAnchor,
+  projectKeyScope,
   inboxMode = false,
   sortBy,
   onSortByChange,
@@ -207,9 +212,9 @@ export function PinnedSection({
     setCollapsed(!collapsed);
   }, [collapsed]);
 
-  const activities = useAgentIslandActivityMap();
+  const activities = useActionableAgentIslandActivities();
   const attentionKinds = useSessionAttentionKinds();
-  useRemoteSessionActivityRevision();
+  useRemoteSessionActivityRevision('phase');
   const needsAttention = (session: Session) => hasPendingSessionInterruption(session)
     || notifications.has(session.id)
     || attentionKinds.has(session.id)
@@ -224,7 +229,7 @@ export function PinnedSection({
   const selfDeviceId = useOptionalAuthDeviceId();
   const [revealNonce, setRevealNonce] = useState<number | null>(null);
   if (collapsed && pendingFocus && pendingFocus.nonce !== revealNonce) {
-    const platform = window.electronAPI.platform;
+    const platform = projectKeyScope ?? window.electronAPI.platform;
     const comparisonKey = (projectKey: string) =>
       projectKeyComparisonKey(projectKey, platform) ?? projectKey;
     const target = comparisonKey(
@@ -312,6 +317,7 @@ export function PinnedSection({
       return (
         <SessionCard
           session={session}
+          pinnedRow
           inboxMode={inboxMode}
           hideInboxActions={inboxMode}
           variant={mode === 'list' ? 'list' : 'card'}
@@ -359,6 +365,7 @@ export function PinnedSection({
     ) : (
       <SessionItem
         session={entry.session}
+        pinnedRow
         inboxMode={inboxMode}
         hideInboxActions={inboxMode}
         isActive={entry.session.id === activeSessionId}
@@ -385,7 +392,8 @@ export function PinnedSection({
 
   return (
     <div data-sortable-scope="pinned" className="flex flex-col w-full">
-      <div className="group/sidebar-header flex h-6 items-center justify-between pr-3 pl-6">
+      <SidebarScrollAnchorProbe tracker={scrollAnchor} />
+      <div data-scroll-key="s:pinned" className="group/sidebar-header flex h-6 items-center justify-between pr-3 pl-6">
         <div className="flex min-w-0 items-center gap-1">
           <button
             type="button"

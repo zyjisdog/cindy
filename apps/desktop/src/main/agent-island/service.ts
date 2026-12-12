@@ -19,6 +19,8 @@ import {
 import type { SchedulerEvent } from '@cindy/maker-scheduler';
 import { BRAND_NAME } from '@cindy/maker-shared/branding';
 import {
+  isSessionRightStatusWaitingOrError,
+  resolveSessionRightStatus,
   type SessionActivitySnapshot,
   type SessionActivityTransition,
 } from '@cindy/maker-shared/session-activity';
@@ -119,6 +121,8 @@ import { withSessionRouteLock } from '../localDb/sessionRouteLock.js';
 import { confirmIslandArchive } from './archiveConfirmation.js';
 import { AgentIslandLiveActivity, agentIslandLiveActivityStateFromPill } from './liveActivity.js';
 import {
+  isAwayCoverActive,
+  onAwayCoverChange,
   isLocalPrivacyScreenActive,
   onLocalPrivacyScreenChange,
 } from '../remote-desktop/privacyScreenPresence.js';
@@ -235,7 +239,7 @@ const log = createLogger('agent-island');
 const HARDWARE_NOTCH_CENTER_TOLERANCE_PX = 2;
 const SILENCED_COMPLETION_CLEAR_MS = 2_000;
 const LAYOUT_PREFERENCE_WRITE_DEBOUNCE_MS = 150;
-const STREAMING_PREVIEW_PUBLISH_DEBOUNCE_MS = 50;
+const STREAMING_PREVIEW_PUBLISH_DEBOUNCE_MS = 200;
 const REMOTE_DAEMON_CLOSED_REASON = 'remote_daemon_closed';
 const REMOTE_AUTH_ERROR_FALLBACK_MS = 30_000;
 const ISLAND_ENTRY_ALERT_TTL_MS = 60_000;
@@ -322,6 +326,7 @@ export function initAgentIslandService(deps: AgentIslandServiceDeps): AgentIslan
     playSoundWithoutHelper: deps.playSoundWithoutHelper ?? (liveActivity ? playAgentIslandSoundWithAfplay : undefined),
   });
   setAgentIslandService(service);
+  if (supportsNativeIsland) app.on('will-quit', onAwayCoverChange(() => service.refreshCoverVisibility()));
   if (liveActivity) {
     liveActivity.setSuppressed(isLocalPrivacyScreenActive());
     const stopPrivacyWatch = onLocalPrivacyScreenChange((active) => liveActivity.setSuppressed(active));
@@ -357,6 +362,7 @@ function sessionActivitySnapshotsEqual(
     && left.recordStatus === right.recordStatus
     && left.startedAtMs === right.startedAtMs
     && left.lastActivityAtMs === right.lastActivityAtMs
+    && left.errorOccurredAtMs === right.errorOccurredAtMs
     && left.currentActionSummary === right.currentActionSummary
     && left.interactionKind === right.interactionKind
     && left.attention === right.attention
@@ -403,6 +409,7 @@ export class AgentIslandService {
   private sidebarVisibility: {
     hiddenSessionIds: Set<string>;
     knownSessionIds: Set<string>;
+    taskCreatedOnlyHiddenSessionIds: Set<string>;
     fallbackRules: AgentIslandSidebarVisibilityFallbackRules;
   } | null = null;
   private readonly sidebarFacts = new Map<string, AgentIslandSessionSidebarFacts | null>();
@@ -952,6 +959,7 @@ export class AgentIslandService {
     this.sidebarVisibility = {
       hiddenSessionIds: new Set(snapshot.hiddenSessionIds),
       knownSessionIds: new Set(snapshot.knownSessionIds),
+      taskCreatedOnlyHiddenSessionIds: new Set(snapshot.taskCreatedOnlyHiddenSessionIds ?? []),
       fallbackRules: { ...snapshot.fallbackRules },
     };
     const changed = this.syncSidebarVisibilityState();
@@ -1252,6 +1260,13 @@ export class AgentIslandService {
     if (inflightSilencedRunId && preDoneRunningActivity) {
       this.silencedRelayHolds.hold(hydrated.sessionId, inflightSilencedRunId, preDoneRunningActivity);
     }
+    if (isTerminalAgentErrorEvent(event)) {
+      setAgentIslandSessionSidebarHidden(
+        this.state,
+        hydrated.sessionId,
+        this.isLocalSessionSidebarHidden(hydrated.sessionId, { phase: 'error', attention: true }),
+      );
+    }
     const changed = applyAgentIslandEvent(this.state, hydrated, event, now, {
       suppressCompletionAttention,
       preserveCompletionAttention,
@@ -1462,7 +1477,7 @@ export class AgentIslandService {
     setAgentIslandSessionSidebarHidden(
       this.state,
       hydrated.sessionId,
-      this.isLocalSessionSidebarHidden(hydrated.sessionId),
+      this.isLocalSessionSidebarHidden(hydrated.sessionId, { phase: 'needs-interaction', attention: true }),
     );
     this.silencedRelayHolds.release(hydrated.sessionId);
     applyAgentIslandInteractionRequest(this.state, hydrated, request, Date.now());
@@ -1497,7 +1512,7 @@ export class AgentIslandService {
     setAgentIslandSessionSidebarHidden(
       this.state,
       hydrated.sessionId,
-      this.isLocalSessionSidebarHidden(hydrated.sessionId),
+      this.isLocalSessionSidebarHidden(hydrated.sessionId, { phase: 'needs-interaction', attention: true }),
     );
     this.silencedRelayHolds.release(hydrated.sessionId);
     applyAgentIslandInteractionRequest(
@@ -2040,7 +2055,7 @@ export class AgentIslandService {
   }
 
   private buildSessionActivityPayload(): AgentIslandSessionActivity[] {
-    return buildAllSessionActivitySnapshots(this.state).map(toSessionActivity);
+    return buildAllSessionActivitySnapshots(this.state, Date.now()).map(toSessionActivity);
   }
 
   private buildProcessLocalActivityPayload(
@@ -2054,11 +2069,18 @@ export class AgentIslandService {
   }
 
   getSessionActivitySnapshots(): SessionActivitySnapshot[] {
-    return this.buildSessionActivityPayload().map(canonicalSessionActivity);
+    return this.buildSessionActivityPayload().map((activity) => this.inboxActivitySnapshot(activity));
+  }
+
+  private inboxActivitySnapshot(activity: AgentIslandSessionActivity): SessionActivitySnapshot {
+    const runId = this.silencedSessionRunIds.get(activity.sessionId);
+    const inflightSilenced = this.silencedRelayHolds.has(activity.sessionId)
+      || (runId !== undefined && !this.silencedRunClearTimers.has(runId));
+    return { ...canonicalSessionActivity(activity), ...(inflightSilenced && { inflightSilenced }) };
   }
 
   getSessionActivityFlags(ids: Iterable<string>) {
-    return readSessionActivityFlags(this.state, ids);
+    return readSessionActivityFlags(this.state, ids, Date.now());
   }
 
   getNotificationRequestIds(sessionId: string): string[] {
@@ -2087,7 +2109,7 @@ export class AgentIslandService {
   }
 
   getLocalTaskActivitySnapshots(): AgentIslandSessionSnapshot[] {
-    return buildAllSessionActivitySnapshots(this.state);
+    return buildAllSessionActivitySnapshots(this.state, Date.now());
   }
 
   getLocalTaskOverview(): AgentIslandSessionSnapshot[] {
@@ -2147,7 +2169,7 @@ export class AgentIslandService {
   getSessionActivitySnapshot(sessionId: string): SessionActivitySnapshot | null {
     const activity = this.buildSessionActivityPayload()
       .find((item) => item.sessionId === sessionId);
-    return activity ? canonicalSessionActivity(activity) : null;
+    return activity ? this.inboxActivitySnapshot(activity) : null;
   }
 
   isToolCallInFlight(sessionId: string): boolean {
@@ -2293,18 +2315,45 @@ export class AgentIslandService {
     return Boolean(rules && (rules.hideAutomations || rules.hideIm || rules.hideTaskCreated || rules.hideTeammates));
   }
 
-  private isLocalSessionSidebarHidden(sessionId: string): boolean {
+  private isLocalSessionSidebarHidden(
+    sessionId: string,
+    activityOverride?: Pick<SessionActivitySnapshot, 'phase' | 'attention'> | null,
+  ): boolean {
     const visibility = this.sidebarVisibility;
     if (!visibility) return false;
-    if (visibility.hiddenSessionIds.has(sessionId)) return true;
+    const activity = activityOverride !== undefined
+      ? activityOverride
+      : (readSessionActivityFlags(this.state, [sessionId], Date.now()).get(sessionId) ?? null);
+    if (visibility.hiddenSessionIds.has(sessionId)) {
+      if (
+        visibility.taskCreatedOnlyHiddenSessionIds.has(sessionId)
+        && activity
+        && isSessionRightStatusWaitingOrError(resolveSessionRightStatus(activity))
+      ) {
+        return false;
+      }
+      return true;
+    }
     if (visibility.knownSessionIds.has(sessionId)) return false;
     if (!this.hasActiveSidebarFallbackRules()) return false;
     const facts = this.sidebarFacts.get(sessionId);
     if (facts) {
-      return isLocalSessionHiddenByFallbackRules(facts, visibility.fallbackRules);
+      return isLocalSessionHiddenByFallbackRules(facts, visibility.fallbackRules, activity);
     }
     this.ensureSidebarFacts(sessionId);
-    if (this.sidebarFactsLoading.has(sessionId)) return true;
+    if (this.sidebarFactsLoading.has(sessionId)) {
+      const rules = visibility.fallbackRules;
+      if (
+        !rules.hideAutomations
+        && !rules.hideIm
+        && !rules.hideTeammates
+        && activity
+        && isSessionRightStatusWaitingOrError(resolveSessionRightStatus(activity))
+      ) {
+        return false;
+      }
+      return true;
+    }
     const cached = this.metadataCache.get(sessionId);
     if (!cached) return false;
     return isLocalSessionHiddenByFallbackRules(
@@ -2318,6 +2367,7 @@ export class AgentIslandService {
         companionRole: cached.companion?.groupId ? 'group' : (cached.companion ? 'canonical' : null),
       },
       visibility.fallbackRules,
+      activity,
     );
   }
 
@@ -2345,7 +2395,9 @@ export class AgentIslandService {
     const nextHidden = new Set<string>();
     if (this.sidebarVisibility) {
       for (const sessionId of this.sidebarVisibility.hiddenSessionIds) {
-        nextHidden.add(sessionId);
+        if (this.isLocalSessionSidebarHidden(sessionId)) {
+          nextHidden.add(sessionId);
+        }
       }
       for (const [sessionId, session] of this.state.sessions) {
         if (session.sourceDeviceId !== null) continue;
@@ -2366,6 +2418,10 @@ export class AgentIslandService {
       }
     }
     return activeSessionChanged;
+  }
+
+  refreshCoverVisibility(): void {
+    this.publish();
   }
 
   private publish(): void {
@@ -2427,7 +2483,7 @@ export class AgentIslandService {
       chatDisplayState.sessions.find((session) => session.sessionId === pillSnapshot.priorityId)?.companion,
       taskUrl,
     ));
-    if (!this.enabled) {
+    if (!this.enabled || isAwayCoverActive()) {
       if (this.deps.liveActivity?.ownsAlerts()) {
         this.playSoundForDisplayTransition(this.lastSoundDisplayState, soundDisplayState, now);
       }

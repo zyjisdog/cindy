@@ -26,6 +26,7 @@ import { isBotToolsetAvailableOnTarget } from '../../../shared/botRemoteCapabili
 import { resolveBotAllowedBuiltinPluginIds } from '../../maker-host/plugins/types.js';
 import {
   __resetHostMcpPresentationReceiptsForTesting,
+  recordHostMcpPresentationReceipt,
   recoverHostMcpPresentationResult,
 } from '../hostMcpPresentationStore.js';
 
@@ -319,6 +320,77 @@ describe('codexHttpBridge', () => {
     }
   });
 
+  it('normalizes hidden run_tool JSON objects without losing concurrent inputs or receipts', async () => {
+    const received = vi.fn(async (input: { name: string; args: Record<string, unknown> }) => ({
+      content: [{ type: 'text' as const, text: JSON.stringify(input) }],
+    }));
+    const noargs = vi.fn(async () => ({ content: [{ type: 'text' as const, text: 'noargs' }] }));
+    const serverNames = ['cindy_helper', ...Array.from({ length: 39 }, (_, i) => `extra_${i}`)];
+    const serverFactories = Object.fromEntries(serverNames.map(name => [name, () => {
+      const server = new McpServer({ name, version: '1' });
+      server.registerTool('list_tools', { inputSchema: {} }, noargs);
+      server.registerTool('call_tool', {
+        description: 'Call a helper operation. '.repeat(80),
+        inputSchema: { name: z.string(), args: z.record(z.string(), z.unknown()) },
+      }, received);
+      server.registerTool('noargs', { inputSchema: {} }, noargs);
+      return server;
+    }]));
+    bridge = await startCodexHttpBridge({ serverFactories, logger: noopLogger() });
+    bridge.registerSessionCtx('normalization', {
+      agentKind: 'pi', sessionId: 'normalization', sessionInstanceId: 'instance', workingDir: '/repo',
+    });
+    bridge.registerSessionToken('normalization', 'normalization-token');
+    const recorder = bridge.enableMcpToolResultRecording!('normalization', 'instance');
+    const client = new Client({ name: 'antigravity-client', version: '1' });
+    await client.connect(new StreamableHTTPClientTransport(new URL(withMcpRouteIdentity(bridge.url('cindy_helper'), {
+      sessionId: 'normalization', sessionInstanceId: 'instance',
+    })), { requestInit: { headers: { Authorization: 'Bearer normalization-token' } } }));
+    try {
+      const listed = (await client.listTools()).tools.map(tool => tool.name);
+      expect(listed).toContain('run_tool');
+      expect(listed).not.toContain('call_tool');
+      const invoke = (input: unknown) => client.callTool({
+        name: 'run_tool', arguments: { name: 'call_tool', arguments: input },
+      });
+      const object = { name: 'send_to_session', args: { target_session_id: 'synthetic-object', message: 'control' } };
+      expect((await invoke(object)).content).toEqual([{ type: 'text', text: JSON.stringify(object) }]);
+      const inputs = [0, 1].map(i => ({
+        name: 'send_to_session', args: { target_session_id: `synthetic-${i}`, message: `# QA${i}\n${'测试文本\n'.repeat(160)}` },
+      }));
+      const encoded = inputs.map(input => JSON.stringify(input));
+      const results = await Promise.all(encoded.map(invoke));
+      for (const [i, input] of inputs.entries()) {
+        expect(results[i]?.content).toEqual([{ type: 'text', text: JSON.stringify(input) }]);
+        expect(received.mock.calls.map(call => call[0])).toContainEqual(input);
+        expect(recorder.take({
+          serverName: 'cindy_helper', toolName: 'run_tool',
+          input: { name: 'call_tool', arguments: encoded[i] }, requireExactInput: true,
+        })).toEqual({ fullText: JSON.stringify(input), isError: false });
+      }
+      expect(received).toHaveBeenCalledTimes(3);
+      for (const invalid of [null, [], 0, false, 'null', '[]', '42', 'true', '"text"', '{bad', JSON.stringify(encoded[0])]) {
+        const result = await invoke(invalid);
+        expect(result).toMatchObject({ isError: true, content: [{ type: 'text', text: expect.stringContaining('run_tool.arguments') }] });
+        expect(recorder.take({
+          serverName: 'cindy_helper', toolName: 'run_tool',
+          input: { name: 'call_tool', arguments: invalid }, requireExactInput: true,
+        })).toMatchObject({ isError: true, fullText: expect.stringContaining('run_tool.arguments') });
+      }
+      expect(received).toHaveBeenCalledTimes(3);
+      expect((await client.callTool({ name: 'run_tool', arguments: { name: 'noargs' } })).content)
+        .toEqual([{ type: 'text', text: 'noargs' }]);
+      expect(noargs).toHaveBeenCalledOnce();
+      const downstreamError = await invoke('{}');
+      expect(downstreamError.isError).toBe(true);
+      expect(JSON.stringify(downstreamError)).toContain('call_tool');
+      expect(received).toHaveBeenCalledTimes(3);
+    } finally {
+      recorder.dispose();
+      await client.close();
+    }
+  });
+
   it('scopes startup tools/list before thread registration without authorizing execution', async () => {
     bridge = await startCodexHttpBridge({
       serverFactories: { cindy_helper: () => {
@@ -413,6 +485,8 @@ describe('codexHttpBridge', () => {
         resolveSurface: async () => surface,
         machines: { list: listMachines },
         botMessaging: { listAgents: start },
+        askUserQuestionAsync: () => ({ request_id: 'q1', questions: [{ request_id: 'q1', question: 'Which scope?' }], pending_count: 1 }),
+        manageUserQuestions: () => ({ questions: [] }),
       }, { agentKind, workingDir: '', getSessionContext: getLiziMcpSessionContext }) },
       pluginIdByServerName: { cindy_helper: 'xdt_helper' },
       additionalBearerTokens: () => ['remote-test-token'],
@@ -447,7 +521,7 @@ describe('codexHttpBridge', () => {
     const request = (method: string, params: unknown = {}, target = url) => fetch(target, {
       method: 'POST', headers, body: JSON.stringify({ jsonrpc: '2.0', id: id++, method, params }),
     });
-    const list = async () => readRpcResponse(await request('tools/list')) as Promise<{ result: { tools: Array<{ name: string }> } }>;
+    const list = async () => readRpcResponse(await request('tools/list')) as Promise<{ result: { tools: Array<{ name: string; _meta?: Record<string, unknown> }> } }>;
     await current.withDiscoveryContext(ctx, async () => {
       expect((await list()).result.tools.map(t => t.name)).toEqual(expect.arrayContaining(['list_agents']));
       if (agentKind === 'codex') {
@@ -466,7 +540,13 @@ describe('codexHttpBridge', () => {
     expect(result).toMatchObject({ result: { content: [{ type: 'text', text: expect.stringContaining('remote-task') }] } });
     expect(start).toHaveBeenCalledWith({ callerSessionId: 'remote-bot' });
     surface = 'default';
-    expect((await list()).result.tools.map(t => t.name).sort()).toEqual(['call_tool', 'list_machines', 'list_tools']);
+    const normalTools = (await list()).result.tools;
+    expect(normalTools.map(t => t.name).sort()).toEqual([
+      ...(agentKind === 'claude-code' ? ['ask_user_question_async'] : []),
+      'call_tool', 'list_machines', 'list_tools', 'manage_user_questions',
+    ]);
+    expect(normalTools.filter(t => t._meta?.['anthropic/alwaysLoad'] === true).map(t => t.name))
+      .toEqual(agentKind === 'claude-code' ? ['ask_user_question_async'] : []);
     const machineResult = await readRpcResponse(await request('tools/call', {
       name: 'list_machines', arguments: {},
       ...(agentKind === 'codex' ? { _meta: { threadId: 'remote-thread' } } : {}),
@@ -1457,6 +1537,20 @@ describe('codexHttpBridge', () => {
     expect(bridge.mcpSessionCount()).toBe(1);
   });
 
+  it('does not recreate transports on a late instance-only reconnect after retirement', async () => {
+    const factory = vi.fn(createTestServer);
+    bridge = await startCodexHttpBridge({ serverFactories: { cindy_orca: factory }, logger: noopLogger() });
+    bridge.closeSessionInstance('old');
+    const response = await fetch(withMcpRouteIdentity(bridge.url('cindy_orca'), { sessionInstanceId: 'old' }), {
+      method: 'POST', headers: { authorization: `Bearer ${bridge.token}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize',
+        params: { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'codex', version: '1' } } }),
+    });
+    expect(response.status).toBe(410);
+    expect(factory).not.toHaveBeenCalled();
+    expect(bridge.mcpSessionCount()).toBe(0);
+  });
+
   it.each(['task', 'instance'] as const)('closes a handshake crossing %s cleanup', async scope => {
     let closeDuringInitialize = true;
     const ctx = { agentKind: 'pi' as const, sessionId: 'pi-session', sessionInstanceId: 'pi-instance', workingDir: '/repo', vendorOptions: {} };
@@ -2121,6 +2215,30 @@ describe('codexHttpBridge', () => {
     } finally {
       recorder.dispose();
       await client.close().catch(() => {});
+    }
+  });
+
+  it('bounds presentation receipts across sessions and stops sweeping after idle expiry', () => {
+    __resetHostMcpPresentationReceiptsForTesting();
+    vi.useFakeTimers();
+    try {
+      const timers = vi.getTimerCount();
+      const fullText = JSON.stringify({ xdt_card_id: 'card', result: 'a'.repeat(190_000) });
+      for (let i = 0; i < 96; i++) {
+        recordHostMcpPresentationReceipt({
+          sessionId: 'session-' + i, toolUseId: 'call', serverName: 'cindy', toolName: 'ghost_call', fullText,
+        });
+      }
+      const recover = (sessionId: string) => recoverHostMcpPresentationResult({ sessionId, toolUseId: 'call', content: '{}' });
+      expect(recover('session-0')).toBeNull();
+      expect(recover('session-95')).toEqual(fullText);
+      expect(vi.getTimerCount()).toBe(timers + 1);
+      vi.advanceTimersByTime(10 * 60_000);
+      expect(vi.getTimerCount()).toBe(timers);
+      expect(recover('session-94')).toBeNull();
+    } finally {
+      __resetHostMcpPresentationReceiptsForTesting();
+      vi.useRealTimers();
     }
   });
 

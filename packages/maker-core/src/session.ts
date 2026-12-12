@@ -1,3 +1,4 @@
+import { REMOTE_RUN_ENDED_REASON, REMOTE_RUN_MANUAL_RECOVERY_REASON } from '@cindy/maker-shared/synthetic-trigger';
 import {
   matchSupportedPermissionMode,
   parseOutputLimitDetails,
@@ -60,7 +61,9 @@ import type { ContextUsageData } from './types/context-usage.js';
 import type { PiRuntimeCapabilityManifest } from './types/pi-runtime-capabilities.js';
 import type {
   AgentMcpServerToolsReport,
+  AgentMcpSyncResult,
   AgentSessionHandle,
+  ExtraDirsUpdateOptions,
   PiModelSwitchPreview,
   AgentSessionTeardownOptions,
   BackgroundTaskSnapshot,
@@ -101,6 +104,7 @@ const CODEX_BURST_REPEAT_GAP_MS = 2_000;
 const GRACEFUL_STOP_CONFIRMATION_TIMEOUT_MS = 5_000;
 
 export const SESSION_CLOSED_MID_TURN_MESSAGE = 'Session closed before the current turn delivered a terminal event';
+type SessionCloseOptions = AgentSessionTeardownOptions & { origin?: 'orca-archive' };
 
 export const SESSION_UNAVAILABLE_CODES = [
   'SESSION_CLOSED',
@@ -136,9 +140,12 @@ export type SessionStartupPreferences = Readonly<Pick<StartSessionOptions,
 
 export interface SessionOptions {
   beforeTurn?: (session: Session, signal?: AbortSignal) => Promise<void>;
+  onMcpRequiresRecycle?: (session: Session) => void;
+  assertUserInputSupported?: (session: Session, message: UserMessage) => void;
   hostStartupPreferences?: SessionStartupPreferences;
   id: string;
   sessionInstanceId?: string;
+  imProjectQuery?: StartSessionOptions['imProjectQuery'];
   agentKind: EngineKind;
   workDir: string;
   projectDir?: string | null;
@@ -162,7 +169,7 @@ function redactEventForListeners(event: AgentEvent): AgentEvent {
   const data = event.data as Record<string, unknown>;
   const safeData = { ...data };
   let changed = false;
-  if (event.type === 'error' && typeof safeData.message === 'string') {
+  if (event.type === 'error' && !safeData.processExit && typeof safeData.message === 'string') {
     const signals = extractNonSecretErrorSignals(safeData.message);
     if (safeData.errorStatus == null && signals.errorStatus !== undefined) {
       safeData.errorStatus = signals.errorStatus;
@@ -307,6 +314,7 @@ function safeActiveToolLabel(agentKind: EngineKind, data: Record<string, unknown
 
 type TurnControlState = {
   generation: number;
+  acpPlanTurnId?: string;
   toolLoopMonitor: ToolLoopMonitor | null;
   pendingToolLoop: { toolUseId: string; verdict: HardToolLoopVerdict } | null;
   awaitingToolResultSummaries: Set<string>;
@@ -395,6 +403,7 @@ export class Session {
     return this.agentKind === 'acp' ? undefined : this.agentKind;
   }
   readonly workDir: string;
+  readonly imProjectQuery?: StartSessionOptions['imProjectQuery'];
   readonly projectDir?: string | null;
   readonly workspaceKind?: 'project' | 'dialogue';
   private readonly initialCapabilities: Capabilities;
@@ -433,6 +442,7 @@ export class Session {
   private interactionListener: InteractionRequestListener | null = null;
   private turnLifecycleObserver: SessionTurnLifecycleObserver | null = null;
   private unsolicitedTurnGeneration: number | null = null;
+  private providerInitiatedTurnRevision = 0;
   private steerAcceptedGeneration: number | null = null;
   private status: SessionStatus = 'active';
   private closePromise: Promise<void> | null = null;
@@ -502,15 +512,25 @@ export class Session {
   private readonly asyncUserQuestions: AsyncUserQuestions;
 
   private readonly beforeTurn?: (session: Session, signal?: AbortSignal) => Promise<void>;
+  private readonly onMcpRequiresRecycle?: (session: Session) => void;
+  private readonly assertUserInputSupported?: (session: Session, message: UserMessage) => void;
+  private pendingMcpSyncGeneration: number | null = null;
+  private appliedMcpSyncGeneration = 0;
+  private mcpSyncInFlight = false;
+  private mcpSyncChain: Promise<void> = Promise.resolve();
+  private lastMcpSyncResult: AgentMcpSyncResult = { status: 'unchanged' };
 
   constructor(opts: SessionOptions) {
     this.beforeTurn = opts.beforeTurn;
+    this.onMcpRequiresRecycle = opts.onMcpRequiresRecycle;
+    this.assertUserInputSupported = opts.assertUserInputSupported;
     this.hostStartupPreferences = opts.hostStartupPreferences
       ? Object.freeze({ ...opts.hostStartupPreferences }) : undefined;
     this.id = opts.id;
     this.instanceId = opts.sessionInstanceId ?? generateSessionId();
     this.agentKind = opts.agentKind;
     this.workDir = opts.workDir;
+    this.imProjectQuery = opts.imProjectQuery;
     this.projectDir = opts.projectDir;
     this.workspaceKind = opts.workspaceKind;
     this.handle = opts.handle;
@@ -608,6 +628,10 @@ export class Session {
 
   getTurnGeneration(): number {
     return this.turnGeneration;
+  }
+
+  getProviderInitiatedTurnRevision(): number {
+    return this.providerInitiatedTurnRevision;
   }
 
   getObservedCurrentTurnTerminal(): {
@@ -910,6 +934,40 @@ export class Session {
       const cancelledBeforePreparation = finishCancelledBeforeDispatch();
       if (cancelledBeforePreparation !== null) return cancelledBeforePreparation;
       if (afterTurnReserved) await afterTurnReserved();
+      if (
+        this.pendingMcpSyncGeneration !== null
+        && this.pendingMcpSyncGeneration > this.appliedMcpSyncGeneration
+      ) {
+        const targetGeneration = this.pendingMcpSyncGeneration;
+        let syncResult: AgentMcpSyncResult;
+        try {
+          syncResult = this.handle.syncMcpServers
+            ? await this.handle.syncMcpServers({ signal: reservation.abortController.signal })
+            : (this.canResumeAfterClose() ? { status: 'requires-recycle' } : { status: 'unsupported' });
+        } catch (error) {
+          const cancelled = finishCancelledBeforeDispatch();
+          if (cancelled !== null) return cancelled;
+          this.logger.warn('pre-turn MCP hot-mount sync failed; continuing with existing tools', {
+            generation: targetGeneration,
+            error: String(error),
+          });
+          syncResult = { status: 'unsupported' };
+        }
+        this.appliedMcpSyncGeneration = Math.max(this.appliedMcpSyncGeneration, targetGeneration);
+        if (this.pendingMcpSyncGeneration !== null && this.pendingMcpSyncGeneration <= this.appliedMcpSyncGeneration) {
+          this.pendingMcpSyncGeneration = null;
+        }
+        this.lastMcpSyncResult = syncResult;
+        const cancelledAfterMcpSync = finishCancelledBeforeDispatch();
+        if (cancelledAfterMcpSync !== null) return cancelledAfterMcpSync;
+        if (syncResult.status === 'requires-recycle' && this.canResumeAfterClose()) {
+          this.onMcpRequiresRecycle?.(this);
+          throw createSessionUnavailableError(
+            'SESSION_CLOSING',
+            `Session ${this.id} is recycling to apply updated MCP configuration`,
+          );
+        }
+      }
       if (this.beforeTurn) {
         try {
           await this.beforeTurn(this, reservation.abortController.signal);
@@ -921,6 +979,7 @@ export class Session {
       }
       const cancelledAfterReservation = finishCancelledBeforeDispatch();
       if (cancelledAfterReservation !== null) return cancelledAfterReservation;
+      this.assertUserInputSupported?.(this, msg);
       this.handle.validateSendOptions?.(handleOpts);
       if (turnLifecycleObserver) {
         try {
@@ -1137,6 +1196,7 @@ export class Session {
     if (!this.handle.isTurnRunning?.()) {
       throw new Error(`Session ${this.id} has no active turn to steer`);
     }
+    this.assertUserInputSupported?.(this, msg);
     const steerTurnGeneration = this.getTurnGeneration();
     const autoReviewSourceContent = opts?.[AUTO_REVIEW_SOURCE_CONTENT] ?? msg.content;
     const { beforeProviderStart, ...handleOpts } = opts ?? {};
@@ -1413,11 +1473,11 @@ export class Session {
     return this.beginClose({ reason: 'navigation' }, crashMessage);
   }
 
-  close(opts?: AgentSessionTeardownOptions): Promise<void> {
+  close(opts?: SessionCloseOptions): Promise<void> {
     return this.beginClose(opts ?? { reason: 'navigation' });
   }
 
-  private beginClose(teardown: AgentSessionTeardownOptions, crashMessage?: string): Promise<void> {
+  private beginClose(teardown: SessionCloseOptions, crashMessage?: string): Promise<void> {
     if (this.closePromise) return this.closePromise;
     if (this.status === 'closed') return Promise.resolve();
 
@@ -1479,12 +1539,109 @@ export class Session {
   }
 
   private finishRetirementIfSettled(): void {
-    if (this.terminationStarted || !this.retirementRequested || this.hasUnsettledTurn()
-      || this.sendReservation !== null || this.hostTurnLeases.size > 0
-      || this.retirementContinuationGeneration === this.turnGeneration) return;
-    void this.close().catch((error) => {
-      this.logger.warn('runtime retirement close failed', { error: String(error) });
+    if (this.terminationStarted) return;
+    if (this.retirementRequested) {
+      if (this.hasUnsettledTurn()
+        || this.sendReservation !== null || this.hostTurnLeases.size > 0
+        || this.retirementContinuationGeneration === this.turnGeneration) return;
+      void this.close().catch((error) => {
+        this.logger.warn('runtime retirement close failed', { error: String(error) });
+      });
+      return;
+    }
+    this.flushPendingMcpSyncIfSettled();
+  }
+
+  private isSettledForMcpSync(): boolean {
+    return this.status === 'active'
+      && !this.terminationStarted
+      && !this.closePromise
+      && !this.retirementRequested
+      && !this.isTurnRunning()
+      && !this.hasUnsettledTurn()
+      && this.sendReservation === null
+      && this.hostTurnLeases.size === 0
+      && this.retirementContinuationGeneration !== this.turnGeneration
+      && !this.hasPendingHostOperation();
+  }
+
+  private flushPendingMcpSyncIfSettled(): void {
+    if (
+      this.mcpSyncInFlight
+      || this.pendingMcpSyncGeneration === null
+      || this.pendingMcpSyncGeneration <= this.appliedMcpSyncGeneration
+      || !this.isSettledForMcpSync()
+    ) return;
+    const generation = this.pendingMcpSyncGeneration;
+    void this.syncMcpServers(generation, { autoRecycle: true }).catch((error) => {
+      this.logger.warn('deferred MCP hot-mount sync failed', {
+        generation,
+        error: String(error),
+      });
     });
+  }
+
+  async syncMcpServers(
+    generation: number,
+    opts?: { signal?: AbortSignal; autoRecycle?: boolean },
+  ): Promise<AgentMcpSyncResult | { status: 'deferred' }> {
+    if (this.status !== 'active' || this.terminationStarted || this.closePromise || this.retirementRequested) {
+      return { status: 'unsupported' };
+    }
+    this.pendingMcpSyncGeneration = Math.max(this.pendingMcpSyncGeneration ?? 0, generation);
+    if (this.mcpSyncInFlight) {
+      await this.mcpSyncChain;
+      if (this.appliedMcpSyncGeneration >= generation) return this.lastMcpSyncResult;
+      if (this.status !== 'active' || this.terminationStarted || this.closePromise || this.retirementRequested) {
+        return { status: 'unsupported' };
+      }
+    }
+    if (!this.isSettledForMcpSync()) {
+      return { status: 'deferred' };
+    }
+    const releaseLease = this.acquireTurnLease();
+    this.mcpSyncInFlight = true;
+    let resolveChain!: () => void;
+    this.mcpSyncChain = new Promise<void>((resolve) => {
+      resolveChain = resolve;
+    });
+    let result: AgentMcpSyncResult = { status: 'unchanged' };
+    try {
+      while (
+        this.pendingMcpSyncGeneration !== null
+        && this.pendingMcpSyncGeneration > this.appliedMcpSyncGeneration
+        && this.status === 'active'
+        && !this.terminationStarted
+        && !this.retirementRequested
+      ) {
+        const target = this.pendingMcpSyncGeneration;
+        try {
+          result = this.handle.syncMcpServers
+            ? await this.handle.syncMcpServers(opts?.signal ? { signal: opts.signal } : undefined)
+            : (this.canResumeAfterClose() ? { status: 'requires-recycle' } : { status: 'unsupported' });
+        } catch (error) {
+          this.logger.warn('MCP hot-mount sync threw', {
+            generation: target,
+            error: String(error),
+          });
+          result = this.canResumeAfterClose() ? { status: 'requires-recycle' } : { status: 'unsupported' };
+        }
+        this.appliedMcpSyncGeneration = Math.max(this.appliedMcpSyncGeneration, target);
+        this.lastMcpSyncResult = result;
+        if (this.pendingMcpSyncGeneration !== null && this.pendingMcpSyncGeneration <= this.appliedMcpSyncGeneration) {
+          this.pendingMcpSyncGeneration = null;
+        }
+        if (result.status === 'requires-recycle') break;
+      }
+      if (result.status === 'requires-recycle' && opts?.autoRecycle && this.canResumeAfterClose()) {
+        this.onMcpRequiresRecycle?.(this);
+      }
+      return result;
+    } finally {
+      this.mcpSyncInFlight = false;
+      resolveChain();
+      releaseLease();
+    }
   }
 
   closeIfIdle(): Promise<boolean> {
@@ -1508,7 +1665,7 @@ export class Session {
     return true;
   }
 
-  private async performClose(teardown: AgentSessionTeardownOptions, crashMessage?: string): Promise<void> {
+  private async performClose({ origin, ...teardown }: SessionCloseOptions, crashMessage?: string): Promise<void> {
     let closeSucceeded = false;
     try {
       const interruptedCompaction = teardown.reason === 'navigation' && this.handle.isCompactingDeliveredReply?.();
@@ -1516,6 +1673,9 @@ export class Session {
         if (this.terminalEventObservedGeneration !== this.turnGeneration) {
           this.emitUnfinishedTurn(crashMessage, 'session_event_loop_crashed', interruptedCompaction);
         }
+      } else if (origin === 'orca-archive') {
+        this.settleUnfinishedTurn(`${SESSION_CLOSED_MID_TURN_MESSAGE} (Orca Lead requested Worker archive)`,
+          'orca_worker_archived_mid_turn', interruptedCompaction);
       } else {
         this.settleUnfinishedTurn(SESSION_CLOSED_MID_TURN_MESSAGE, 'session_closed_mid_turn', interruptedCompaction);
       }
@@ -1833,11 +1993,11 @@ export class Session {
     await this.handle.setEffort(effort);
   }
 
-  async setPermissionMode(mode: PermissionMode): Promise<void> {
+  async setPermissionMode(mode: PermissionMode, assertCurrent?: () => void): Promise<void> {
     this.resolveSupportedPermissionMode(mode);
     this.externalPermissionModeChangesInFlight += 1;
     const operation = this.externalPermissionModeChangeChain.catch(() => undefined).then(async () => {
-      await this.setPermissionModeTracked(mode);
+      await this.setPermissionModeTracked(mode, assertCurrent);
     });
     const tracked = operation.finally(() => {
       this.externalPermissionModeChangesInFlight -= 1;
@@ -1849,12 +2009,13 @@ export class Session {
     await tracked;
   }
 
-  async setPermissionModeTracked(mode: PermissionMode): Promise<PermissionModeState> {
+  async setPermissionModeTracked(mode: PermissionMode, assertCurrent?: () => void): Promise<PermissionModeState> {
     const resolvedMode = this.resolveSupportedPermissionMode(mode);
     this.permissionModeChangesInFlight += 1;
     const operation = this.permissionModeChangeChain.catch(() => undefined).then(async () => {
       this.ensureActive();
       const fromMode = this.permissionModeStateValue.mode;
+      assertCurrent?.();
       await this.handle.setPermissionMode!(resolvedMode);
       this.permissionModeStateValue = {
         mode,
@@ -1884,6 +2045,7 @@ export class Session {
   async setPermissionModeIfUnchanged(
     expected: PermissionModeState,
     mode: PermissionMode,
+    assertCurrent?: () => void,
   ): Promise<boolean> {
     const resolvedMode = this.resolveSupportedPermissionMode(mode);
     if (this.externalPermissionModeChangesInFlight > 0) return false;
@@ -1894,6 +2056,7 @@ export class Session {
       if (current.mode !== expected.mode || current.generation !== expected.generation) {
         return false;
       }
+      assertCurrent?.();
       await this.handle.setPermissionMode!(resolvedMode);
       this.permissionModeStateValue = { mode, generation: current.generation + 1 };
       return true;
@@ -2056,7 +2219,7 @@ export class Session {
     dirs: string[],
     libraryRoot?: string | null,
     remote?: { hostId: string; directories: string[] },
-    ...options: [options?: { rollback: true }]
+    ...options: [options?: ExtraDirsUpdateOptions]
   ): Promise<void> {
     this.ensureActive();
     if (!this.capabilities.extraDirs.supported) {
@@ -2366,6 +2529,9 @@ export class Session {
     if (event.type === 'tool_use') {
       const toolUseId = typeof data.toolUseId === 'string' ? data.toolUseId : null;
       if (data.runtimeActivity === 'snapshot') {
+        if (this.agentKind === 'acp' && data.toolName === 'update_plan' && toolUseId?.startsWith('plan:')) {
+          control.acpPlanTurnId = toolUseId.slice('plan:'.length);
+        }
         return;
       }
       if (toolUseId) {
@@ -2725,6 +2891,10 @@ export class Session {
     const terminalBoundaryObserved =
       settleAsCurrentGeneration && isTerminal && !isBackgroundEvent && !preDispatchReservation;
     if (terminalBoundaryObserved && !lateErrorAfterDoneSnapshot && !reservationWindowLeftover) {
+      const control = this.turnControlState;
+      if (!fromEventLoop && control?.generation === resolvedGeneration && control.acpPlanTurnId) {
+        event.data = { ...(event.data as object), acpPlanTurnId: control.acpPlanTurnId };
+      }
       this.terminalEventObservedGeneration = this.turnGeneration;
       if (fromEventLoop) {
         this.providerTerminalObservedGeneration = this.turnGeneration;
@@ -2760,6 +2930,7 @@ export class Session {
       this.clearTerminalErrorDrain();
     }
     if (this.isProviderInitiatedTurnStart(event, isBackgroundEvent, isCurrentGeneration)) {
+      this.providerInitiatedTurnRevision++;
       try {
         this.turnLifecycleObserver?.onProviderInitiatedTurn?.(resolvedGeneration);
       } catch (error) {
@@ -3342,7 +3513,10 @@ export class Session {
     this.runtimeInitiatedClose = true;
     this.terminationStarted = true;
     this.closePromise = Promise.resolve();
-    this.settleUnfinishedTurn('Session event loop stopped unexpectedly without a terminal event', 'session_event_loop_crashed');
+    const remoteRecoveryReason = handleDiag?.remoteRecoveryReason;
+    this.settleUnfinishedTurn('Session event loop stopped unexpectedly without a terminal event',
+      remoteRecoveryReason === REMOTE_RUN_ENDED_REASON || remoteRecoveryReason === REMOTE_RUN_MANUAL_RECOVERY_REASON
+        ? remoteRecoveryReason : 'session_event_loop_crashed');
     this.clearTurnStallWatchdog();
     this.cancelSendReservation(this.sendReservation);
     this.sendReservation = null;
