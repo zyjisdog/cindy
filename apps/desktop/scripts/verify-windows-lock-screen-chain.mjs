@@ -173,6 +173,8 @@ async function main() {
       ['--elevate-install', String(process.pid), '--development'],
       { timeout: 150_000 },
     );
+    const cancelled = /error elevate-launch 1223\b/.test(install.stdout + install.stderr);
+    if (install.status !== 0 && !cancelled) installed = true;
     assert.equal(install.status, 0, install.stdout + install.stderr);
     installed = true;
     line(`status after install: ${status(artifacts.host)}`);
