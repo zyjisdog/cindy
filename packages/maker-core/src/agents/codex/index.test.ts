@@ -1,3 +1,4 @@
+import { AppServerResponseError } from './app-server/client.js';
 import { execFileSync, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -1501,6 +1502,24 @@ describe('CodexAgent spawn configuration', () => {
       await after.finalize();
     },
   );
+
+  it('retires auxiliary hosts only after five minutes since their last operation', async () => {
+    vi.useFakeTimers();
+    const agent = new CodexAgent(createDeps());
+    try {
+      const host = installFakeHost(agent, method => method === Method.AccountRateLimitsRead ? {} : undefined);
+      await agent.readAccountRateLimits();
+      await vi.advanceTimersByTimeAsync(4 * 60_000);
+      await agent.readAccountRateLimits();
+      await vi.advanceTimersByTimeAsync(4 * 60_000);
+      expect(host.retire).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(host.retire).toHaveBeenCalledOnce();
+    } finally {
+      vi.useRealTimers();
+      await agent.dispose();
+    }
+  });
 
   it('releases the control-plane lease when its RPC rejects', async () => {
     const agent = new CodexAgent(createDeps());
@@ -3674,7 +3693,25 @@ describe('CodexAgent capability routing', () => {
       'Codex Skill discovery expired because its control-plane app-server was replaced',
     );
 
+    const { hostSessionBindingLeases } = agent as unknown as { hostSessionBindingLeases: Map<string, unknown> };
+    expect(hostSessionBindingLeases.has('local-control:provider-oauth:external-auth')).toBe(false);
     if (displacedHost) hosts.set('local-control:provider-oauth:external-auth', displacedHost);
+    await agent.dispose();
+  });
+
+  it('keeps a replacement host leased when a retired host finishes a pending operation', async () => {
+    const agent = new CodexAgent(createDeps());
+    const state = agent as unknown as {
+      acquireHostSessionBindingLease(key: string): () => void;
+      hostSessionBindingLeases: Map<string, { count: number }>;
+    };
+    const releaseOld = state.acquireHostSessionBindingLease('local');
+    state.hostSessionBindingLeases.delete('local');
+    const releaseNew = state.acquireHostSessionBindingLease('local');
+    releaseOld();
+    expect(state.hostSessionBindingLeases.get('local')?.count).toBe(1);
+    releaseNew();
+    expect(state.hostSessionBindingLeases.has('local')).toBe(false);
     await agent.dispose();
   });
 
@@ -5085,9 +5122,9 @@ describe('CodexAgent reference directories', () => {
       )).toHaveLength(2);
     });
     const bindingLeases = (
-      agent as unknown as { hostSessionBindingLeases: Map<string, number> }
+      agent as unknown as { hostSessionBindingLeases: Map<string, { count: number }> }
     ).hostSessionBindingLeases;
-    expect(bindingLeases.get('local')).toBe(1);
+    expect(bindingLeases.get('local')?.count).toBe(1);
 
     await handle.setFastMode?.(true);
     replacementGate.resolve({
@@ -12700,7 +12737,7 @@ describe('CodexAgent MCP thread context hooks', () => {
         }, { localCompactionProviderId: 'cindy_summary' });
         await expect(agent.startSession({ sessionId: 'failed-account-switch', providerId: 'openai', model: 'gpt-5.6-luna', workingDir: dir, resumeSessionId: threadId })).rejects.toThrow();
         expect(host.request.mock.calls.some(([m]) => m === Method.ThreadStart || m === Method.ThreadFork)).toBe(false);
-        expect((agent as unknown as { hostSessionBindingLeases: Map<string, number> }).hostSessionBindingLeases.size).toBe(0);
+        expect((agent as unknown as { hostSessionBindingLeases: Map<string, { count: number }> }).hostSessionBindingLeases.size).toBe(0);
         if (failure !== 'missing-file') expect(await fs.readFile(source, 'utf8')).toBe(history);
       } finally { await fs.rm(dir, { recursive: true, force: true }); }
     });
@@ -26343,7 +26380,7 @@ describe('CodexAgent resume preparation', () => {
     expect(host.request.mock.calls.filter(([method]) => method === Method.ThreadStart)).toHaveLength(0);
     expect(prepareCodexResumeSession).toHaveBeenCalledOnce();
     expect((
-      agent as unknown as { hostSessionBindingLeases: Map<string, number> }
+      agent as unknown as { hostSessionBindingLeases: Map<string, { count: number }> }
     ).hostSessionBindingLeases.size).toBe(0);
   });
 
@@ -26421,6 +26458,19 @@ describe('CodexAgent native fork anchor events', () => {
 });
 
 describe('CodexAgent.forkSdkSession', () => {
+  const readonlyReferenceForkConfig = {
+    'permissions.cindy-readonly-references': {
+      filesystem: {
+        ':root': 'read',
+        ':workspace_roots': 'read',
+        ':tmpdir': 'write',
+        ':slash_tmp': 'write',
+        '/repo': { '.': 'write', '.git': 'read', '.agents': 'read', '.codex': 'read' },
+      },
+      network: { enabled: false },
+    },
+  };
+
   it('starts shared-subscription forks with their own proxy scope and retires it', async () => {
     MockCodexTransport.userAgent = 'mock-codex/0.153.4';
     const home = await fs.mkdtemp(path.join(os.tmpdir(), 'codex-guest-fork-'));
@@ -26731,6 +26781,37 @@ describe('CodexAgent.forkSdkSession', () => {
       lastTurnId: 'turn-at-boundary',
       excludeTurns: true,
     }, { beforeDispatch: expect.any(Function) });
+  });
+
+  it('retries a fork when Codex cannot load its saved read-only reference profile', async () => {
+    const agent = new CodexAgent(createDeps());
+    const host = installFakeHost(agent, undefined, { userAgent: 'mock-codex/0.177.1' });
+    host.request.mockRejectedValueOnce(new AppServerResponseError(Method.ThreadFork, {
+      code: -32600,
+      message: 'failed to load configuration: Could not load saved permission profile `cindy-readonly-references`: default_permissions requires a `[permissions]` table. Select a permission profile explicitly to continue.',
+    }));
+
+    const result = await agent.forkSdkSession({
+      sourceSdkSessionId: 'source-thread-id',
+      workingDir: '/repo',
+      upToMessageId: undefined,
+      lastTurnId: 'turn-at-boundary',
+    });
+
+    const firstFork = {
+      threadId: 'source-thread-id',
+      cwd: '/repo',
+      lastTurnId: 'turn-at-boundary',
+      excludeTurns: true,
+    };
+    expect(host.request).toHaveBeenCalledTimes(2);
+    expect(host.request).toHaveBeenNthCalledWith(1, Method.ThreadFork, firstFork, { beforeDispatch: expect.any(Function) });
+    expect(host.request).toHaveBeenNthCalledWith(2, Method.ThreadFork, {
+      ...firstFork,
+      config: readonlyReferenceForkConfig,
+    }, { beforeDispatch: expect.any(Function) });
+    expect(host.unsubscribeThread).toHaveBeenCalledExactlyOnceWith('fork-thread-id');
+    expect(result.newSdkSessionId).toBe('fork-thread-id');
   });
 
   it('uses the isolated rollback fallback when bounded native-turn fork is unavailable', async () => {
