@@ -50,6 +50,10 @@ function line(message) {
   console.log(`${prefix} ${message}`);
 }
 
+function describe(error) {
+  return error instanceof Error ? error.message : String(error);
+}
+
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
@@ -166,7 +170,9 @@ async function main() {
   );
   const source = options.source ? path.resolve(options.source) : await defaultSource();
   const artifacts = await stage(source);
-  let installed = false;
+  let serviceMayExist = false;
+  let verified = false;
+  let cleanupFailure;
   try {
     line(`helpers: ${source}`);
     line(`staged: ${artifacts.root}`);
@@ -174,26 +180,20 @@ async function main() {
     line(`status before install: ${before}`);
     if (options.check) {
       line(`lock state: ${lockState(artifacts.input)}`);
-      line('PASS (check only)');
+      verified = true;
       return;
     }
     assert.notEqual(before, 'ready', 'Stop the existing service before running this verification');
     line(`installing the development service for pid ${process.pid}; approve the Windows prompt`);
-    let install;
-    try {
-      install = run(
-        artifacts.host,
-        ['--elevate-install', String(process.pid), '--development'],
-        { timeout: 150_000 },
-      );
-    } catch (error) {
-      installed = true;
-      throw error;
-    }
+    serviceMayExist = true;
+    const install = run(
+      artifacts.host,
+      ['--elevate-install', String(process.pid), '--development'],
+      { timeout: 150_000 },
+    );
     const cancelled = /error elevate-launch 1223\b/.test(install.stdout + install.stderr);
-    if (install.status !== 0 && !cancelled) installed = true;
+    if (cancelled) serviceMayExist = false;
     assert.equal(install.status, 0, install.stdout + install.stderr);
-    installed = true;
     line(`status after install: ${status(artifacts.host)}`);
     assert.equal(status(artifacts.host), 'ready');
     const native = require(artifacts.addon);
@@ -223,27 +223,55 @@ async function main() {
     } else {
       line('unlocked verification complete; rerun with --lock to cover the secure desktop');
     }
-    line('PASS');
+    verified = true;
   } finally {
-    let removed = !installed;
-    if (installed && !options.keep) {
-      line('removing the development service; approve the Windows prompt');
-      const remove = run(artifacts.host, ['--elevate-uninstall'], { timeout: 150_000 });
-      removed = remove.status === 0;
-      if (!removed) line(`uninstall failed: ${remove.stdout}${remove.stderr}`);
-      else line(`status after uninstall: ${status(artifacts.host)}`);
-    }
-    if (!options.keep && removed) {
-      try {
-        await fs.rm(artifacts.root, { recursive: true, force: true });
-      } catch {
-        line(`could not remove ${artifacts.root}`);
+    if (options.keep) {
+      line(`helpers kept at ${artifacts.root}`);
+    } else {
+      let removed = !serviceMayExist;
+      if (serviceMayExist) {
+        line('removing the development service; approve the Windows prompt');
+        try {
+          const remove = run(artifacts.host, ['--elevate-uninstall'], { timeout: 150_000 });
+          removed = remove.status === 0;
+          if (removed) {
+            try {
+              line(`status after uninstall: ${status(artifacts.host)}`);
+            } catch (error) {
+              line(`status after uninstall: unavailable (${describe(error)})`);
+            }
+          } else {
+            cleanupFailure = new Error(`uninstall failed: ${remove.stdout}${remove.stderr}`);
+          }
+        } catch (error) {
+          cleanupFailure = error;
+        }
       }
-    } else if (!options.keep) line(`helpers kept at ${artifacts.root}`);
+      if (removed) {
+        try {
+          await fs.rm(artifacts.root, { recursive: true, force: true });
+        } catch (error) {
+          cleanupFailure = error;
+          line(`could not remove ${artifacts.root}`);
+        }
+      } else {
+        line(`helpers kept at ${artifacts.root}`);
+      }
+    }
+    if (cleanupFailure) {
+      line(`FAIL cleanup: ${describe(cleanupFailure)}`);
+      if (serviceMayExist) line(`retry uninstall: ${artifacts.host} --elevate-uninstall`);
+      line(`staged files: ${artifacts.root}`);
+      process.exitCode = 1;
+    } else if (verified) {
+      line(options.check
+        ? (options.keep ? 'PASS (check only; helpers kept)' : 'PASS (check only)')
+        : (options.keep ? 'PASS (helpers and development service kept)' : 'PASS'));
+    }
   }
 }
 
 main().catch((error) => {
-  console.error(`${prefix} FAIL ${error instanceof Error ? error.message : String(error)}`);
+  console.error(`${prefix} FAIL ${describe(error)}`);
   process.exit(1);
 });
