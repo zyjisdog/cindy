@@ -158,6 +158,17 @@ function makeFake(events: FakeOptions = {}) {
   };
   return {
     executor: executor as unknown as ResidentScriptExecutor,
+    terminate: () => {
+      if (exited || executor.hasTerminated) return;
+      executor.hasTerminated = true;
+      options.onTerminated?.(new Error('process terminated'));
+    },
+    confirmExit: () => {
+      if (exited) return;
+      exited = true;
+      executor.hasExited = true;
+      options.onExit({ code: null, signal: 'SIGKILL' });
+    },
     setOptions: (value: ResidentExecutorOptions) => {
       options = value;
       (executor as unknown as { options: ResidentExecutorOptions }).options = value;
@@ -1275,6 +1286,55 @@ describe('ResidentSupervisor lifecycle', () => {
     expect(fakes).toHaveLength(2);
     expect(supervisor.statusFor(input.id).state).toBe('backoff');
     expect(supervisor.statusFor(input.id).restartCount).toBe(2);
+  });
+
+  it('keeps a restarted generation reserved when its startup timeout cannot confirm exit', async () => {
+    const { supervisor, leaseStore, fakes } = harness({
+      fake: index => index === 1 ? { ready: false, exitOnKill: false } : { ready: true },
+      supervisor: { random: () => 0 },
+    });
+    const input = schedule();
+    await supervisor.ensure({ schedule: input, config: input.residentConfig as Required<ScheduleResidentConfig>, signal: signal() });
+    fakes[0]!.executor.kill();
+    await vi.advanceTimersByTimeAsync(2_200);
+    expect(fakes).toHaveLength(2);
+    expect(fakes[1]!.state.killCalls).toBeGreaterThan(0);
+    expect(fakes[1]!.executor.hasExited).toBe(false);
+    fakes[1]!.terminate();
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(fakes).toHaveLength(2);
+    expect(canTakeoverLease((await leaseStore.read(input.id))!)).toBe(false);
+    expect(await leaseStore.takeover(input.id, Date.now())).toBeNull();
+    fakes[1]!.confirmExit();
+    await vi.advanceTimersByTimeAsync(2_200);
+    expect(fakes).toHaveLength(3);
+    expect(await leaseStore.read(input.id)).toMatchObject({ generation: 3, state: 'ready' });
+    supervisor.dispose();
+  });
+
+  it('keeps the lease when a breaker retry times out before its executor exits', async () => {
+    const { supervisor, leaseStore, fakes } = harness({
+      fake: index => index === 2 ? { ready: false, exitOnKill: false } : { ready: true },
+      supervisor: { random: () => 0 },
+    });
+    const input = schedule({ residentConfig: config({ maxRestartsPerHour: 1, breakerCooldownMs: 2_000, heartbeatTimeoutMs: 60_000 }) });
+    await supervisor.ensure({ schedule: input, config: input.residentConfig as Required<ScheduleResidentConfig>, signal: signal() });
+    fakes[0]!.executor.kill();
+    await vi.advanceTimersByTimeAsync(1_100);
+    fakes[1]!.executor.kill();
+    await vi.advanceTimersByTimeAsync(4_200);
+    expect(fakes).toHaveLength(3);
+    expect(fakes[2]!.state.killCalls).toBeGreaterThan(0);
+    expect(fakes[2]!.executor.hasExited).toBe(false);
+    expect(canTakeoverLease((await leaseStore.read(input.id))!)).toBe(false);
+    expect(await leaseStore.takeover(input.id, Date.now())).toBeNull();
+    fakes[2]!.confirmExit();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(canTakeoverLease((await leaseStore.read(input.id))!)).toBe(true);
+    await vi.advanceTimersByTimeAsync(4_000);
+    expect(fakes).toHaveLength(4);
+    expect(await leaseStore.read(input.id)).toMatchObject({ generation: 4, state: 'ready' });
+    supervisor.dispose();
   });
 
   it('opens the breaker at the restart budget, then tries once after the cooldown', async () => {

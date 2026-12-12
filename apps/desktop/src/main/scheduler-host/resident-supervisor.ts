@@ -1165,6 +1165,11 @@ export class ResidentSupervisor {
 
   private scheduleRestart(inst: Instance, reason: string, countFailure = true): void {
     if (!inst.desired || this.shuttingDown) return;
+    if (inst.executor && !inst.executor.hasExited) {
+      inst.state = 'failed';
+      inst.lastError = reason;
+      return;
+    }
     if (countFailure) {
       const now = this.now();
       const recent = inst.restartTimestamps.filter(at => now - at < ONE_HOUR_MS);
@@ -1363,6 +1368,9 @@ export class ResidentSupervisor {
     if (releasing) inst.pendingRelease = patch;
     const write = async () => {
       try {
+        if (releasing && inst.generation === generation && inst.executor && !inst.executor.hasExited) {
+          throw stopUnconfirmed('Resident executor exit is not confirmed');
+        }
         const ok = await this.deps.leaseStore.update(inst.schedule.id, generation, patch);
         if (!ok) {
           this.deps.logger?.warn?.('[resident-supervisor] lease generation superseded', {
@@ -1432,7 +1440,7 @@ export class ResidentSupervisor {
     for (const id of ids) {
       const inst = this.instances.get(id);
       if (!inst) continue;
-      if (inst.pendingRelease && !inst.leaseWrite && !inst.stopJob) {
+      if (inst.pendingRelease && !inst.leaseWrite && !inst.stopJob && (!inst.executor || inst.executor.hasExited)) {
         const patch = inst.pendingRelease;
         const generation = inst.generation;
         void this.flushLease(inst, patch, true).then(() => {
@@ -1443,7 +1451,8 @@ export class ResidentSupervisor {
           }
         }).catch(() => {});
       }
-      if (inst.executor?.hasTerminated && !inst.executor.hasExited) {
+      if (inst.executor && !inst.executor.hasExited &&
+          (inst.executor.hasTerminated || inst.state === 'failed' || inst.state === 'circuit_open')) {
         inst.executor.kill();
         continue;
       }
