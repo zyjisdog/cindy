@@ -96,7 +96,8 @@ import * as authManager from '../authManager.js';
 import { getClientEndpoint } from '../clientEndpointsService.js';
 import { CURRENT_CINDY_REGION } from '../../shared/brandRegion.js';
 import { getAppCapabilities } from '../appCapabilities.js';
-import { ownerScopedUserDataPath } from '../appSessionState.js';
+import { getActiveAppSession, isAppSessionBoundaryPending, ownerScopedUserDataPath } from '../appSessionState.js';
+import { createPersistedInboxBinding, registerPersistedInboxBinding } from './persistedInboxBinding.js';
 import {
   HOOK_CONTROL_EVENT,
   HOOK_CONTROL_INVOKE,
@@ -172,6 +173,13 @@ import { setSlackCommunicationsFromIpc } from './slackCommunicationsIpc.js';
 import { inspectOfficialHookSettings } from './store.js';
 
 const log = createLogger('hook-control');
+
+registerPersistedInboxBinding(createPersistedInboxBinding(() => {
+  const owner = getActiveAppSession();
+  if (owner.mode !== 'cloud' || !owner.dataOwnerId || isAppSessionBoundaryPending()) return null;
+  const fingerprint = currentAccountFingerprint();
+  return fingerprint ? { root: ownerScopedUserDataPath(), fingerprint, settingsFile: 'slack-hook.json' } : null;
+}, dialogueWorkspaceRoots, log));
 
 let store: SlackHookStore | null = null;
 let manager: HookControlManager | null = null;
@@ -682,6 +690,7 @@ function ensureInstances(): { store: SlackHookStore; manager: HookControlManager
       collectGroupHistoryImages: (...args) => collectOfficialGroupHistoryImages({
         resolveGroupHistoryImageFile, warn: message => log.warn(message),
       }, ...args),
+      onDemandWorktree: true,
       prepareWorktree: async (workingDir, options) => {
         try {
           const prepOptions =
@@ -699,7 +708,7 @@ function ensureInstances(): { store: SlackHookStore; manager: HookControlManager
               suggestName: WorktreeManager.suggestName,
               listBranches: WorktreeManager.listBranches,
               resolveCommit: WorktreeManager.revParseCommit,
-              createWorktree: WorktreeManager.createWorktree,
+              createWorktree: (request, options) => WorktreeManager.createWorktree(request, { ...options, awaitFullCheckout: true, deferDbSync: true }),
               createId: () => options?.sessionId ?? randomUUID(),
               ...handoffSourceResolvers,
             },
