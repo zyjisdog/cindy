@@ -328,6 +328,32 @@ describe('startup prompt soft-retirement rebuild', () => {
     expect(live.send).not.toHaveBeenCalled();
   });
 
+  it('rebuilds and resends when the lazily created runtime refuses to reserve a turn after a save', async () => {
+    const { deps } = createDeps();
+    const stale = createSession({
+      send: vi.fn(async () => {
+        throw Object.assign(new Error('Session session-1 retired to apply an updated custom prompt'), {
+          code: 'SESSION_CLOSING',
+        });
+      }),
+    });
+    const fresh = createSession({ instanceId: 'fresh-runtime' });
+    let creations = 0;
+    deps.getSession = vi.fn(() => undefined);
+    deps.bootstrapSession = vi.fn(async () => {
+      creations += 1;
+      return {
+        session: creations === 1 ? stale : fresh,
+        didInjectOrcaInstructions: false,
+        didInjectProjectContext: false,
+      };
+    });
+    await createMakerSendTransaction(deps).sendToAgentAccepted(
+      'session-1', 'hello', { id: 'session-1', agentKind: 'codex', workingDir: 'C:\\repo' });
+    expect(stale.send).toHaveBeenCalledOnce();
+    expect(fresh.send).toHaveBeenCalledOnce();
+  });
+
   it('keeps the live-send path while background work defers the retirement', async () => {
     const { deps, live } = softDeps('deferred');
     await createMakerSendTransaction(deps).sendToAgentAccepted(

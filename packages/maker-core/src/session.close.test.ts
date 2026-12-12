@@ -26,7 +26,8 @@ function createDeferred(): { promise: Promise<void>; resolve: () => void } {
 }
 
 describe('Session close lifecycle', () => {
-  function liveTurn(hostContinuation = true, terminalGate?: Promise<void>, agentKind: 'pi' | 'acp' = 'pi') {
+  function liveTurn(hostContinuation = true, terminalGate?: Promise<void>, agentKind: 'pi' | 'acp' = 'pi',
+    startupUserPromptGeneration?: number) {
     const queue = createAsyncQueue<AgentEvent>();
     let running = false;
     const handle = {
@@ -44,7 +45,7 @@ describe('Session close lifecycle', () => {
       setInteractionResolver() {},
     } as unknown as AgentSessionHandle;
     const session = new Session({ id: 'test-task', agentKind, workDir: '/repo',
-      handle, capabilities: {} as never, logger: createLogger(), turnStallMs: 0 });
+      handle, capabilities: {} as never, logger: createLogger(), turnStallMs: 0, startupUserPromptGeneration });
     const seen: AgentEvent[] = [];
     if (hostContinuation) session.setTurnLifecycleObserver({
       beforeProviderStart() {}, onUndispatched() {},
@@ -144,6 +145,22 @@ describe('Session close lifecycle', () => {
     idle();
     backgroundTasks = [];
     expect(await session.closeIfIdle()).toBe(true);
+    expect(handle.close).toHaveBeenCalledOnce();
+  });
+
+  it('retires an idle prompt-owning runtime instead of reserving a turn on the stale prompt', async () => {
+    const { session, handle, queue, seen, idle } = liveTurn(false, undefined, 'pi', 7);
+    let backgroundTasks: unknown[] = [{ id: 'bg-1' }];
+    (handle as { listBackgroundTasks: () => unknown[] }).listBackgroundTasks = () => backgroundTasks;
+    await session.send('work');
+    queue.push({ type: 'done', data: { status: 'completed' }, source: 'pi' });
+    await vi.waitFor(() => expect(seen).toHaveLength(1));
+    idle();
+    expect(await session.closeAfterCurrentTurn({ soft: true })).toBe('deferred');
+    backgroundTasks = [];
+    await expect(session.send('follow-up')).rejects.toMatchObject({ code: 'SESSION_CLOSING' });
+    expect(handle.send).toHaveBeenCalledOnce();
+    await vi.waitFor(() => expect(session.getStatus()).toBe('closed'));
     expect(handle.close).toHaveBeenCalledOnce();
   });
 

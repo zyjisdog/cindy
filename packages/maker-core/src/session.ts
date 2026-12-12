@@ -875,6 +875,17 @@ export class Session {
         'SESSION_CLOSING', `Session ${this.id} is closing`,
       );
     }
+    if (
+      !allowRetirementContinuation &&
+      this.softRetirementRequested &&
+      this.startupUserPromptGeneration !== null &&
+      (await this.closeAfterCurrentTurn({ soft: true })) === 'closed'
+    ) {
+      throw createSessionUnavailableError(
+        'SESSION_CLOSING',
+        `Session ${this.id} retired to apply an updated custom prompt`,
+      );
+    }
     if (this.terminalErrorDrainGeneration !== null) {
       throw this.createSessionRunningError();
     }
