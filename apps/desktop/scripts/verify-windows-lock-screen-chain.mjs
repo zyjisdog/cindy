@@ -95,13 +95,13 @@ async function stage(source) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'cindy-lock-screen-chain-'));
   const helper = path.join(root, 'resources', 'tools', 'remote-desktop');
   await fs.mkdir(helper, { recursive: true });
-  for (const name of [hostName, inputName, addonName])
+  for (const name of [hostName, inputName])
     await fs.copyFile(path.join(source, name), path.join(helper, name));
   return {
     root,
     host: path.join(helper, hostName),
     input: path.join(helper, inputName),
-    addon: path.join(helper, addonName),
+    addon: path.join(source, addonName),
   };
 }
 
