@@ -2108,10 +2108,7 @@ async function runtimeModelControl(ctx: any, input: any): Promise<any> {
 function isCindyInternalTodoWrite(piApi: any, toolName: string): boolean {
   if (toolName !== ${JSON.stringify(CINDY_TODO_WRITE_TOOL_NAME)}) return false;
   try {
-    // 可信锚点在宿主:startSession 把本会话 configHome 下实际写入的 cindy-plan.js
-    // 确切路径放进 spawn env。比对 sourceInfo.path 必须与它逐字符一致(Windows 上
-    // 仅大小写漂移放宽),任何「同目录同名/同后缀」的第三方扩展文件都过不了;
-    // env 缺失(plan 扩展未挂载/老宿主)时整体不豁免,fail-closed。
+
     const trustedPath = process.env[${JSON.stringify(CINDY_PI_PLAN_EXTENSION_PATH_ENV)}] || '';
     if (!trustedPath) return false;
     const tool = piApi.getAllTools?.().find((entry: any) => entry?.name === toolName);
@@ -5773,8 +5770,7 @@ export default async function cindyBridge(piApi: any) {
       };
     }
     if (event.toolName === 'ask_user_question') return;
-    // 计划清单只写会话内状态，不碰文件/命令/网络；Ask/Auto/Full access 均不弹框。
-    // 仅放行本扩展注册的实例，避免同名原生/第三方工具借用这项豁免。
+
     if (isCindyInternalTodoWrite(pi, event.toolName)) return;
     if (event.toolName === 'update_plan' && ownsPlanTool(pi)) return;
     if (FILE_WRITE_BUILTINS.has(event.toolName)) {

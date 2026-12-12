@@ -47,7 +47,7 @@ function summarize(todos) {
   return parts.join(' · ');
 }
 
-export default async function cindyPlan(pi) {
+function registerTodoWrite(pi) {
   pi.registerTool({
     name: TOOL_NAME,
     label: TOOL_NAME,
@@ -79,5 +79,25 @@ export default async function cindyPlan(pi) {
       return { content: [{ type: 'text', text: summarize(todos) }] };
     },
   });
+}
+
+function hasTodoWriteTool(pi) {
+  try {
+    const tools = typeof pi.getAllTools === 'function' ? pi.getAllTools() : null;
+    return Array.isArray(tools) && tools.some((tool) => tool && tool.name === TOOL_NAME);
+  } catch {
+    return false;
+  }
+}
+
+export default async function cindyPlan(pi) {
+  const registerWhenFree = () => {
+    if (!hasTodoWriteTool(pi)) registerTodoWrite(pi);
+  };
+  if (typeof pi.on === 'function' && typeof pi.getAllTools === 'function') {
+    pi.on('session_start', registerWhenFree);
+    return;
+  }
+  registerWhenFree();
 }
 `;
