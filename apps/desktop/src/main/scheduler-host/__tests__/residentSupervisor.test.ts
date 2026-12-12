@@ -191,6 +191,65 @@ describe('ResidentSupervisor', () => {
     expect(supervisor.statusFor(input.id).state).toBe('stopped');
   });
 
+  it('shuts down after a confirmed stop and subsequent schedule deletion', async () => {
+    const leaseStore = new MemoryLeaseStore();
+    const supervisor = new ResidentSupervisor({
+      leaseStore,
+      callCapability: async () => null,
+      createExecutor: options => {
+        const fake = fakeExecutor({ onOptions: () => {} });
+        fake.setOptions(options);
+        return fake.executor;
+      },
+    });
+    const input = schedule();
+    const signal = new AbortController().signal;
+    try {
+      await supervisor.ensure({ schedule: input, config: input.residentConfig as Required<ScheduleResidentConfig>, signal });
+      await supervisor.release({ schedule: input, signal });
+      expect(leaseStore.rows.get(input.id)).toMatchObject({ state: 'stopped', pid: null, startedAt: null });
+      await leaseStore.deleteForSchedule(input.id);
+      const update = vi.spyOn(leaseStore, 'update');
+      await expect(supervisor.shutdown(2_000)).resolves.toBeUndefined();
+      expect(update).not.toHaveBeenCalled();
+    } finally {
+      supervisor.dispose();
+    }
+  });
+
+  it('requires a new stop confirmation after the same schedule id and generation are reused', async () => {
+    const leaseStore = new MemoryLeaseStore();
+    const supervisor = new ResidentSupervisor({
+      leaseStore,
+      callCapability: async () => null,
+      createExecutor: options => {
+        const fake = fakeExecutor({ onOptions: () => {} });
+        fake.setOptions(options);
+        return fake.executor;
+      },
+    });
+    const input = schedule();
+    const signal = new AbortController().signal;
+    const ensure = () => supervisor.ensure({ schedule: input, config: input.residentConfig as Required<ScheduleResidentConfig>, signal });
+    try {
+      await ensure();
+      await supervisor.release({ schedule: input, signal });
+      await leaseStore.deleteForSchedule(input.id);
+      await ensure();
+      expect(leaseStore.rows.get(input.id)?.generation).toBe(1);
+      const update = leaseStore.update.bind(leaseStore);
+      vi.spyOn(leaseStore, 'update').mockImplementation(async (id, generation, patch) => {
+        if (patch.state === 'stopped') throw new Error('release unavailable');
+        return update(id, generation, patch);
+      });
+      await expect(supervisor.release({ schedule: input, signal })).rejects.toMatchObject({ code: 'RESIDENT_STOP_UNCONFIRMED' });
+      await leaseStore.deleteForSchedule(input.id);
+      await expect(supervisor.shutdown(2_000)).rejects.toMatchObject({ code: 'RESIDENT_STOP_UNCONFIRMED' });
+    } finally {
+      supervisor.dispose();
+    }
+  });
+
   it('delivers an event and maps the reply to a fire result', async () => {
     const leaseStore = new MemoryLeaseStore();
     const supervisor = new ResidentSupervisor({

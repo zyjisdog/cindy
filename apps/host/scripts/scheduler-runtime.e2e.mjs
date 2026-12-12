@@ -38,6 +38,7 @@ import { OwnerSessionStorage } from '../../desktop/src/main/localDb/sessionStora
 import { configureHostOwner } from '../src/agent/claude-auth.mjs';
 import { applyHostNewMakerDraftPref, resetHostDraftPreferencesReadCacheForTest } from '../src/agent/remote-draft-preferences.ts';
 import { hostRuntimeLayout } from '../src/runtime-layout.mjs';
+import { ensureDevPosixResidentOwner } from '../src/ensure-dev-posix-owner.mjs';
 import { openOwnerDatabase } from '../../desktop/src/main/localDb/startupCore.ts';
 import { createDbClientForHandle } from '../../desktop/src/main/localDb/client/createDbClientForHandle.ts';
 import {
@@ -74,6 +75,7 @@ const quote = value => process.platform === 'win32' ? `"${value.replaceAll('"', 
 try {
   configureHostOwner({ userDataDir: profile, ownerId });
   const layout = hostRuntimeLayout();
+  ensureDevPosixResidentOwner(layout);
   const opened = await openOwnerDatabase({ userDataDir: profile, ownerId, isPackaged: false,
     drizzleDir: layout.drizzleDir, sqliteVecExtPath: process.env.CINDY_HOST_SQLITE_VEC_PATH || layout.sqliteVecPath });
   database = createDbClientForHandle({ db: opened.db, drizzle: opened.drizzle, dispose: async () => opened.db.close() });
@@ -1921,6 +1923,9 @@ setInterval(() => {}, 1000);
   await assert.rejects(staleRead, /Scheduled session owner changed/);
   commitVolatileAppSession(previousSession.mode, previousSession.dataOwnerId);
   console.log('PASS Node Host scheduler: CRUD, headless execution with saved defaults, preserved desktop schedule, model catalog, restart');
+} catch (error) {
+  console.error('Host scheduler acceptance failed before cleanup:', error);
+  throw error;
 } finally {
   await hostScheduler?.stop();
   await secondHost?.resetScheduler();

@@ -88,6 +88,7 @@ interface Instance {
   schedule: Schedule;
   config: Required<ScheduleResidentConfig>;
   generation: number;
+  confirmedStoppedGeneration: number | null;
   state: ResidentInstanceState;
   everReady: boolean;
   startTimedOut: boolean;
@@ -555,6 +556,7 @@ export class ResidentSupervisor {
       schedule,
       config,
       generation: 0,
+      confirmedStoppedGeneration: null,
       state: 'stopped',
       everReady: false,
       startTimedOut: false,
@@ -758,6 +760,7 @@ export class ResidentSupervisor {
             throw stopUnconfirmed('Resident reservation identity mismatch');
           }
           inst.generation = lease.generation;
+          inst.confirmedStoppedGeneration = null;
           try {
             if (invalidStart()) throw abortError();
             await nativeOwner.commit();
@@ -778,6 +781,7 @@ export class ResidentSupervisor {
         throw codeError('RESIDENT_GENERATION_CONFLICT', '另一个实例抢先接管了执行体');
       }
       inst.generation = lease.generation;
+      inst.confirmedStoppedGeneration = null;
       inst.capabilityController = new AbortController();
       if (invalidStart()) {
         if (nativeOwner) await nativeOwner.release();
@@ -1262,6 +1266,8 @@ export class ResidentSupervisor {
       }
     }
     if (!executor || executor.hasExited) {
+      if (inst.state === 'stopped' && inst.confirmedStoppedGeneration === inst.generation &&
+          !inst.starting && !inst.pendingRelease && !inst.leaseWrite) return;
       await this.recordStopped(inst, new Error('执行体已停止'));
       return;
     }
@@ -1294,7 +1300,10 @@ export class ResidentSupervisor {
     if (generation > 0) {
       await this.flushLease(inst, { state: 'stopped', pid: null, startedAt: null }, true);
     }
-    if (inst.generation === generation && inst.executor === executor) inst.state = 'stopped';
+    if (inst.generation === generation && inst.executor === executor) {
+      if (!inst.pendingRelease && !inst.leaseWrite) inst.confirmedStoppedGeneration = generation;
+      inst.state = 'stopped';
+    }
   }
 
   private async killAndWait(executor: ResidentScriptExecutor, budgetMs: number): Promise<boolean> {
@@ -1346,6 +1355,7 @@ export class ResidentSupervisor {
   private flushLease(inst: Instance, patch: ResidentLeasePatch, required = false): Promise<void> {
     const generation = inst.generation;
     if (generation <= 0) return Promise.resolve();
+    if (patch.state !== 'stopped') inst.confirmedStoppedGeneration = null;
     const releasing = patch.pid === null && patch.startedAt === null &&
       (patch.state === 'stopped' || patch.state === 'completed' || patch.state === 'failed' ||
         patch.state === 'backoff' || patch.state === 'circuit_open');
@@ -1427,7 +1437,10 @@ export class ResidentSupervisor {
         const generation = inst.generation;
         void this.flushLease(inst, patch, true).then(() => {
           if (patch.state === 'stopped' && inst.generation === generation && inst.state === 'stopping' &&
-              !inst.pendingRelease && (!inst.executor || inst.executor.hasExited)) inst.state = 'stopped';
+              !inst.pendingRelease && !inst.leaseWrite && (!inst.executor || inst.executor.hasExited)) {
+            inst.confirmedStoppedGeneration = generation;
+            inst.state = 'stopped';
+          }
         }).catch(() => {});
       }
       if (inst.executor?.hasTerminated && !inst.executor.hasExited) {

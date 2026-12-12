@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import test from 'node:test';
 import Database from 'better-sqlite3';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
@@ -7,12 +10,16 @@ import { HOST_CONTRACT_CHANNELS } from '@cindy/maker-shared/host-channel-contrac
 import { createDbClientForHandle } from '../../../desktop/src/main/localDb/client/createDbClientForHandle.js';
 import { clearCurrentDbClient, setCurrentDbClient } from '../../../desktop/src/main/localDb/client/current.js';
 import { loadAgentInputQueueSnapshotState, saveAgentInputQueueSnapshot } from '../../../desktop/src/main/localDb/agentInputQueueSnapshots.js';
+import { configureUserDataDir } from '../../../desktop/src/main/userDataPath.js';
 import type { AgentInputQueuedMessage } from '../../../desktop/src/shared/agentInputQueue.js';
 import { createInputQueue } from '../agent/input-queue.mjs';
 import { makerInputEditAssembly } from '../assembly/maker-input-edit.js';
 import { testAssemblyContext } from '../test-support/assembly-context.mjs';
 
 test('local move persists the order, checks authorization at mutation, and leaves both editor keys closed', async t => {
+  const profile = mkdtempSync(join(tmpdir(), 'cindy-queue-move-'));
+  configureUserDataDir(profile);
+  t.after(() => rmSync(profile, { recursive: true, force: true }));
   const entry = findHostIpcEntry('maker:input:move')!;
   assert.deepEqual(entry.audience, ['local']);
   assert.equal(checkHostIpcArgs(entry, ['task', 'b', 0, { expectedClearBoundaryMs: null }]), null);

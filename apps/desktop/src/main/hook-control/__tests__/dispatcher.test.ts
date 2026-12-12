@@ -1,4 +1,5 @@
 import { notifyTaskInboxAvailability } from '../../maker-ipc/task-event-inbox.js';
+import { isIdleInImDispatchers } from '../../worktree/imActivity.js';
 import { withSendToSessionLock } from '../../maker-ipc/sendToSessionLock';
 import { setSessionRouteLockImplementation, withSessionRouteLock } from '../../localDb/sessionRouteLock';
 
@@ -7241,8 +7242,8 @@ describe('durable Hook input', () => {
   it('keeps a claimed input ahead of later inputs when a busy session defers dispatch', async () => {
     vi.useFakeTimers();
     const bindings = memoryBindings();
-    bindings.set('conn-1', dispatch().externalKey, 'sess-live');
-    const fr = fakeRunner({ sessions: { 'sess-live': { workingDir: WS_DIR, usable: true } } });
+    bindings.set('conn-1', dispatch().externalKey, 'sess-durable-activity');
+    const fr = fakeRunner({ sessions: { 'sess-durable-activity': { workingDir: WS_DIR, usable: true } } });
     const { d } = makeDispatcher({ runner: fr.runner, bindings });
     const c = collector();
     const ticket = {
@@ -7258,7 +7259,7 @@ describe('durable Hook input', () => {
       await tick(40);
       expect(c.last('task.ack')?.payload.result).toBe('accepted');
       expect(fr.calls).toHaveLength(1);
-      fr.busy.add('sess-live');
+      fr.busy.add('sess-durable-activity');
       fr.finish(sessionBusyBeforeDispatchOutcome(0));
       await tick(40);
       d.handleDispatch('conn-1', dispatch({ requestId: 'second' }), c.send);
@@ -7269,10 +7270,12 @@ describe('durable Hook input', () => {
       expect(ticket.claim).toHaveBeenCalledOnce();
       expect(ticket.settle).not.toHaveBeenCalled();
       expect(c.ofType('turn.end')).toHaveLength(0);
-      fr.busy.delete('sess-live');
+      expect(isIdleInImDispatchers('sess-unrelated-activity')).toBe(true);
+      expect(isIdleInImDispatchers('sess-durable-activity')).toBe(false);
+      fr.busy.delete('sess-durable-activity');
       await vi.advanceTimersByTimeAsync(2_000);
       expect(fr.calls).toHaveLength(2);
-      expect(fr.calls[1]).toMatchObject({ sessionId: 'sess-live', inputClientId: 'durable-input' });
+      expect(fr.calls[1]).toMatchObject({ sessionId: 'sess-durable-activity', inputClientId: 'durable-input' });
       expect(ticket.claim).toHaveBeenCalledTimes(2);
       fr.finish();
       await tick(40);
@@ -7281,6 +7284,7 @@ describe('durable Hook input', () => {
       fr.finish();
       await tick(40);
       expect(c.ofType('turn.end').map(m => m.payload.requestId)).toEqual(['first', 'second']);
+      expect(isIdleInImDispatchers('sess-durable-activity')).toBe(true);
     } finally { d.dispose(); vi.useRealTimers(); }
   });
 

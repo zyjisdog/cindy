@@ -1,5 +1,5 @@
 import { execFileSync, spawn } from 'node:child_process';
-import { mkdtemp, mkdir, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, realpath, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -15,7 +15,7 @@ const hostLayout = fileURLToPath(new URL('../../../../../host/src/runtime-layout
 
 describe.skipIf(process.platform === 'win32')('POSIX resident owner packaging', () => {
   it('runs the staged helper with an unrelated working directory', async () => {
-    const root = await mkdtemp(join(tmpdir(), 'cindy-resident-package-'));
+    const root = await realpath(await mkdtemp(join(tmpdir(), 'cindy-resident-package-')));
     try {
       const unpacked = join(root, 'unpacked');
       const executable = join(unpacked, 'resources', 'tools', 'posix-resident-owner', 'cindy-resident-owner');
