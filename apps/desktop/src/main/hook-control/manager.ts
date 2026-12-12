@@ -1,6 +1,7 @@
 import { hookInboxTicket, readHookInput, serializeHookInput, reconcileClaimedHookInput, reconcileHookCancellation, recoverUnstartedHookInput } from './inbox.js';
 import { cachedHookQueueTarget, fenceHookQueueCancellation, pendingHookQueueCancellations } from './queueCancellation.js';
 import type { InboxDeliveryReader, InboxIngressRecord, TaskInboxIngress } from '../localDb/taskInboxIngress.js';
+import { registerInboxHookBinding } from './inboxBinding.js';
 import { registerOfficialBoundTasks, registerScheduledOfficial, FEISHU_CARD_REPLY_FEATURE, createCardReplySender, createOfficialCardRequests, registerOfficialCardRoute } from './taskCards.js';
 import { receiveTaskCard, type CardCaller } from '../im/feishu/taskCards.js';
 import { HOOK_FEATURE_FEISHU_BOUND_CARD, HOOK_FEATURE_FEISHU_CARDS, makeFeishuCardReceipt } from '@cindy/slack-hook-protocol';
@@ -914,8 +915,17 @@ export function createHookControlManager(deps: HookControlManagerDeps): HookCont
     return `${id}:${account}:${provider}`;
   }
 
-  const registerBoundTasks = () => registerOfficialBoundTasks(id =>
-    accountActive && !disposed && !!dispatcher?.hasBoundFeishuTask?.(dispatchId('feishu'), id));
+  let unregisterInboxBinding: (() => void) | undefined;
+  const registerBoundTasks = () => {
+    registerOfficialBoundTasks(id =>
+      accountActive && !disposed && !!dispatcher?.hasBoundFeishuTask?.(dispatchId('feishu'), id));
+    unregisterInboxBinding = registerInboxHookBinding((sessionId, location) => {
+      if (!accountActive || disposed || !dispatcher?.hasBoundFeishuTask) return false;
+      if (dispatcher.hasBoundFeishuTask(dispatchId('slack'), sessionId, location)) return true;
+      return lanes.some(lane =>
+        dispatcher.hasBoundFeishuTask?.(dispatchId(lane.config.provider), sessionId, location));
+    });
+  };
   if (accountActive) registerBoundTasks();
 
   function activateCurrentAccount(): void {
@@ -3888,6 +3898,7 @@ export function createHookControlManager(deps: HookControlManagerDeps): HookCont
     },
     async deactivateAccount() {
       accountActive = false;
+      unregisterInboxBinding?.();
       accountGeneration += 1;
       for (const entry of cancellationSweeps.values()) clearTimeout(entry.timer);
       cancellationSweeps.clear();
@@ -3972,6 +3983,7 @@ export function createHookControlManager(deps: HookControlManagerDeps): HookCont
       cancellationSweeps.clear();
       for (const entry of cancellationResolutions.values()) if (entry.timer) clearTimeout(entry.timer);
       cancellationResolutions.clear();
+      unregisterInboxBinding?.();
       stopAll();
       dispatcher?.dispose();
     },

@@ -4,6 +4,7 @@ import { TaskEventInbox, notifyTaskInboxAvailability } from './task-event-inbox.
 import { cancelHookQueueDelivery, reconcileHookQueueCancellations } from '../hook-control/queueCancellation.js';
 import { createHookRequestLedger } from '../hook-control/requestLedger.js';
 import { setSessionInputBoundaryCapture } from './sessionInputBoundary.js';
+import { promoteProjectQuery } from '../hook-control/promoteProjectQuery.js';
 import { createMemoryTaskCore } from './memoryTaskCore.js';
 import { createCompanionCloudCommandCore, companionBotId } from '../companion-cloud/commandCore.js';
 import { persistRemoteReadMessages } from './remoteReadMessageRecovery.js';
@@ -6376,6 +6377,10 @@ let recordDispatchedModelHolder: ((sessionId: string, clientId: string) => void)
 export function bootstrapScheduledSession(options: Parameters<Maker['createSession']>[0], signal?: AbortSignal, assertOwner?: () => void, inheritDesktopPrompt?: boolean): ReturnType<Maker['createSession']> {
   if (!scheduledSessionBootstrapHolder) throw new Error('Scheduled session startup is not initialized');
   return scheduledSessionBootstrapHolder(options, signal, assertOwner, inheritDesktopPrompt);
+}
+
+export function updateImQueuedWorkingDir(sessionId: string, directory: string): void {
+  agentInputCoordinatorHolder?.updateQueuedWorkingDir(sessionId, directory);
 }
 
 export function bootstrapImSession(options: Parameters<Maker['createSession']>[0], signal?: AbortSignal, assertOwner?: () => void): ReturnType<Maker['createSession']> {
@@ -22802,6 +22807,25 @@ export function registerMakerIpc(maker: Maker, options: RegisterMakerIpcOptions)
     prepareRuntimeTurn,
     prepareExternalInput: (sessionId) => takeOverLocalAgentVisibleSession(sessionId, true),
     restoreArchivedSessionForSend,
+    promoteProjectQuery: (id, signal, requestedDir) => promoteProjectQuery(id, signal, {
+      requestedDir, maker, pending: agentHandoffPending,
+      worktree: assertWriteAllowed => ({
+        getForSession: worktreeManager.getForSession, listAll: worktreeManager.listAll,
+        detectCwd: worktreeManager.detectCwd, suggestName: worktreeManager.suggestName,
+        listBranches: worktreeManager.listBranches, resolveCommit: worktreeManager.revParseCommit,
+        ...handoffSourceResolvers,
+        createWorktree: (req, opts) => worktreeManager.createWorktree(req, {
+          ...opts, awaitFullCheckout: true, deferDbSync: true, assertWriteAllowed,
+        }),
+      }),
+      discard: (directory, check) => worktreeManager.discardPrecreatedWorktree(id, directory, {
+        canRemove: async () => { check(); return true; },
+      }),
+      activated: patch => {
+        updateImQueuedWorkingDir(id, patch.workingDir);
+        broadcastSessionPatched(id, patch);
+      },
+    }),
     prepareProductTurn: (sessionId) => {
       const dispatch = prepareUpstreamMergeTurn(sessionId);
       return dispatch

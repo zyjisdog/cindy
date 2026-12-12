@@ -1,3 +1,5 @@
+import { bindHookWorktree } from './bindHookWorktree.js';
+import { queryRoot, queryTurn } from './projectAccess.js';
 import { channelQuestionAnswerOrigin } from '../maker-ipc/telegramQuestionReply.js';
 import { beginOfficialCardTurn, observeOfficialFeishuReply } from './taskCards.js';
 
@@ -158,6 +160,8 @@ import { modernLocaleOf, type SupportedLocale } from '../../shared/locale.js';
 
 export interface HookSessionRunnerPorts {
   attachmentRoot(): string;
+  ensureImWorktreeReady?(sessionId: string, workingDir: string): Promise<boolean>;
+  updateQueuedWorkingDir?(sessionId: string, directory: string): void;
   prepareBotSessionForImSend?(sessionId: string, signal?: AbortSignal): Promise<string | null>;
   prepareNewSession?(options: Parameters<ImRuntimePorts['createSession']>[0]): Promise<void>;
   createDraft: typeof import('../maker-host/session-storage.js').desktopSessionStorage.create;
@@ -1028,8 +1032,10 @@ export function createMakerHookSessionRunner(
       if (!meta && !row) return null;
       const localTask = !!row && row.remoteHostId == null && row.orcaRole !== 'worker';
       const usable = localTask && row.status !== 'archived' && row.status !== 'deleted';
-      const workingDir = meta?.workDir ?? row?.workingDir ?? null;
-      return { workingDir, usable, companionOwned: row?.source === 'bot' };
+      const storedDir = meta?.workDir ?? row?.workingDir ?? null;
+      const root = queryRoot(sessionId, row);
+      return { workingDir: root ?? storedDir, usable, companionOwned: row?.source === 'bot',
+        ...(root ? { requiresProjectAccess: true } : {}) };
     },
 
     async run(req: HookRunRequest, releaseSendLock = (): void => {}) {
@@ -1043,16 +1049,21 @@ export function createMakerHookSessionRunner(
       const startedAt = Date.now();
       const runtime = readImRuntimePorts();
       const maker = runtime.maker();
-      const captured = req.isNew || req.companionBotId || ports.assertCurrent ? captureChannelAccount() : undefined;
+      const captured = req.isNew || req.projectAccess || req.companionBotId || ports.assertCurrent ? captureChannelAccount() : undefined;
       const assertAccount = captured ? () => { ports.assertCurrent?.(); captured(); } : undefined;
       assertAccount?.();
       let initialSessionCreated = !req.isNew;
       const startSession: ImRuntimePorts['createSession'] = async options => {
+        req.projectAccess?.assertCurrent();
         if (!initialSessionCreated && ports.prepareNewSession) {
           await ports.prepareNewSession(options);
           assertAccount?.();
         }
         const created = await runtime.createSession(options);
+        if (req.projectAccess && (created.workDir !== options.workingDir ||
+          Boolean(created.imProjectQuery) !== Boolean(options.imProjectQuery))) {
+          throw new Error(imText('imBot.text.hook.run.liveSessionDirUnmapped'));
+        }
         initialSessionCreated = true;
         return created;
       };
@@ -1105,6 +1116,11 @@ export function createMakerHookSessionRunner(
           maker.getSessionMeta(req.sessionId).catch(() => null),
           getSessionRowSnapshot(req.sessionId),
         ]);
+        if (req.projectAccess && (!row || !meta || row.status !== 'active' || row.worktreePath ||
+          row.remoteHostId || row.workingDir !== meta.workDir ||
+          (queryRoot(req.sessionId, row) ?? row.workingDir) !== req.projectAccess.root)) {
+          throw new Error(imText('imBot.text.hook.run.liveSessionDirUnmapped'));
+        }
         if (meta) {
           workingDir = meta.workDir;
           model = meta.model;
@@ -1163,12 +1179,66 @@ export function createMakerHookSessionRunner(
             ).model;
 
       const providerId = req.isNew ? (resolved?.providerId ?? null) : rowProviderId;
+      const access = req.projectAccess;
+      const projectQuery = access && !req.worktreeContinuation && !agentDeviceId &&
+        effectiveAgentKind !== 'acp' ? queryTurn(access.root) : null;
+      let workspaceHandoff = req.worktreeContinuation?.handoff;
+      if (access) {
+        const check = () => {
+          req.assertInputCurrent?.();
+          assertAccount?.();
+          access.assertCurrent();
+          if (req.cancelSignal?.aborted || req.isCancelRequested?.()) throw new Error(imText('imBot.text.hook.run.cancelledBeforeRun'));
+        };
+        check();
+        if (!req.isNew && readImRuntimePorts().sessionControl.isSessionInTurn(req.sessionId)) {
+          return sessionBusyBeforeDispatchOutcome(Date.now() - startedAt);
+        }
+        const live = maker.getSession(req.sessionId);
+        if (live && Boolean(live.imProjectQuery) !== Boolean(projectQuery)) {
+          if (await maker.closeSessionIfCurrent(live, 'runtime-refresh', { onlyIfIdle: true }) !== 'closed') {
+            return sessionBusyBeforeDispatchOutcome(Date.now() - startedAt);
+          }
+          check();
+        }
+        if (projectQuery) {
+          if (req.isNew) workingDir = await access.scratch();
+          check();
+        } else {
+          if (!req.isNew && workspaceHandoff === undefined) {
+            const history = await listMessagesForAgentHandoff(req.sessionId, 400);
+            if (history.length) workspaceHandoff = buildHandoffText(history, { fromLabel: 'Cindy', toLabel: 'Cindy' });
+          }
+          check();
+          const prepared = await access.prepare();
+          let bound = false;
+          try {
+            check();
+            if (!req.isNew) {
+              await bindHookWorktree(req.sessionId, workingDir, access.root, prepared.path, check);
+              bound = true;
+              check();
+              ports.updateQueuedWorkingDir?.(req.sessionId, prepared.path);
+              runtime.sessionPatched(req.sessionId, { workingDir: prepared.path, worktreePath: prepared.path, sdkSessionId: null });
+            }
+            access.activated(prepared.path);
+            workingDir = prepared.path;
+            resumeSessionId = undefined;
+          } catch (error) {
+            if (!bound) await prepared.cleanup().catch(() => undefined);
+            throw error;
+          }
+        }
+      }
 
       let session: Awaited<ReturnType<ReturnType<ImRuntimePorts['maker']>['createSession']>>;
       const createOpts: Parameters<ReturnType<ImRuntimePorts['maker']>['createSession']>[0] = {
         id: req.sessionId,
         agentKind: effectiveAgentKind,
         workingDir,
+        ...(projectQuery && access ? {
+          readOnlyTools: true as const, imProjectQuery: projectQuery, projectDir: access.root, extraDirs: [access.root],
+        } : {}),
         model: effectiveModel,
         ...(agentDeviceId ? { agentDeviceId } : {}),
         ...(providerId !== null ? { providerId } : {}),
@@ -1417,6 +1487,7 @@ export function createMakerHookSessionRunner(
                 id: req.sessionId,
                 agentKind: effectiveAgentKind,
                 workDir: workingDir,
+                ...(projectQuery && access ? { projectDir: access.root } : {}),
                 title: req.title ?? 'New task',
                 model: admitted.model,
                 ...(agentDeviceId ? { agentDeviceId } : {}),
@@ -1643,7 +1714,7 @@ export function createMakerHookSessionRunner(
       let releaseFeishuCards: (() => void) | undefined;
       let releaseXCompanionScope: (() => void) | undefined;
       let activeHookTurnScope: (HookTurnScope & { inputClientId?: string }) | undefined;
-      let hookUserMessagePersisted = false;
+      let hookUserMessagePersisted = Boolean(req.worktreeContinuation);
       const releaseAttemptResources = (): void => {
         releaseFeishuCards?.();
         releaseFeishuCards = undefined;
@@ -1715,6 +1786,7 @@ export function createMakerHookSessionRunner(
       }
       let turnTerminalNotified = false;
       const notifyTurnTerminalOnce = (): void => {
+        if (projectQuery && session.imProjectQuery?.requested) return;
         if (turnTerminalNotified) return;
         turnTerminalNotified = true;
         try {
@@ -1848,19 +1920,25 @@ export function createMakerHookSessionRunner(
               ...contextImageBlocks,
             ]
           : promptWithNote;
-      const sendContent = replacementHandoff
+      const originalContent = replacementHandoff
         ? (prependHandoffToUserMessage(
             { type: 'user', content: sendContentBase },
             replacementHandoff,
           ) as UserMessage).content
         : sendContentBase;
+      if (session.imProjectQuery) session.imProjectQuery.requested = false;
+      const sendContent = projectQuery
+        ? (prependNoteToWireUserMessage({ type: 'user', content: originalContent }, projectQuery.note) as UserMessage).content
+        : workspaceHandoff
+          ? (prependHandoffToUserMessage({ type: 'user', content: originalContent }, workspaceHandoff) as UserMessage).content
+          : originalContent;
       const userText = req.userText ?? req.source?.userText ?? req.prompt;
       const userMessageContent =
         imageRefs.length > 0 || fileRefs.length > 0
           ? { text: userText, images: imageRefs, files: fileRefs }
           : userText;
 
-      const turnChangeAnchorClientId = req.inputClientId ?? randomUUID();
+      const turnChangeAnchorClientId = req.worktreeContinuation?.inputId ?? req.inputClientId ?? randomUUID();
       let turnChangeSetStarted = false;
       const trustedChannelOrigin = mainOwnedChannelOrigin(req.source?.im);
       const ownerHookSource = ownerAuthenticatedHookSource(req.source?.im);
@@ -1881,6 +1959,7 @@ export function createMakerHookSessionRunner(
       } : undefined;
       const bindAttemptProviderHooks = (): void => {
         req.assertInputCurrent?.();
+        req.projectAccess?.assertCurrent();
         if (req.source?.im === 'feishu') releaseFeishuCards = beginOfficialCardTurn(session.id, session.instanceId, req.feishuCardCaller);
         if (req.onRuntimeRecovery) bindRuntimeRecoveryNotice(session, async (text) => {
           if (readImRuntimePorts().maker().getSession(session.id) !== session) return false;
@@ -1995,7 +2074,7 @@ export function createMakerHookSessionRunner(
 
       try {
         const hasImages = imageBlocks.length > 0 || contextImageBlocks.length > 0;
-        let userMessagePersisted = false;
+        let userMessagePersisted = Boolean(req.worktreeContinuation);
         let pendingStartupFailure: { errorData: unknown; errorReason?: string | null; errorMessage: string } | null = null;
         const buildHookStartupRejectionData = (
           rejectedOutcome: { reason: string; diagnostic?: string; upstreamStatus?: number },
@@ -2566,6 +2645,15 @@ export function createMakerHookSessionRunner(
         finalizeInteractions();
       }
 
+      if (projectQuery && session.imProjectQuery?.requested && req.projectAccess) {
+        req.projectAccess.assertCurrent();
+        const history = await listMessagesForAgentHandoff(req.sessionId, 400);
+        const current = history.findIndex(row => row.clientId === turnChangeAnchorClientId);
+        const prior = current < 0 ? history : history.slice(0, current);
+        const handoff = prior.length ? buildHandoffText(prior, { fromLabel: 'Cindy', toLabel: 'Cindy' }) : '';
+        return { status: 'ok', finalText: '', errorMessage: null, durationMs: Date.now() - startedAt,
+          requestWorktree: { inputId: turnChangeAnchorClientId, handoff } };
+      }
       const collected = await collectOutboundForFinalText(
         ports,
         session.id,
@@ -2833,6 +2921,11 @@ export function createMakerHookSessionRunner(
       };
       try {
         if (!isCurrent()) return cancelledOutcome();
+        if (ports.ensureImWorktreeReady && !req.companionBotId &&
+          !await ports.ensureImWorktreeReady(req.sessionId, req.workingDir)) {
+          return { status: 'error', finalText: '', errorMessage: imText('imBot.text.hook.run.liveSessionDirUnmapped'), durationMs: 0 };
+        }
+        if (!isCurrent()) return cancelledOutcome();
         return await runner.run(req, releaseOnce);
       } finally {
         releaseOnce();
@@ -2841,7 +2934,15 @@ export function createMakerHookSessionRunner(
   };
   return { ...lockedRunner, run: req => {
     const scope = readImRuntimePorts().withInputAttempt;
-    return scope ? scope(() => lockedRunner.run(req)) : lockedRunner.run(req);
+    const execute = async (): Promise<HookRunOutcome> => {
+      const first = await lockedRunner.run(req);
+      if (!first.requestWorktree || !req.projectAccess) return first;
+      req.assertInputCurrent?.();
+      req.projectAccess.assertCurrent();
+      return lockedRunner.run({ ...req, isNew: false, worktreeContinuation: first.requestWorktree,
+        onProviderAccepted: undefined, replacementOfSessionId: undefined, replacementPrompt: undefined });
+    };
+    return scope ? scope(execute) : execute();
   } };
 }
 

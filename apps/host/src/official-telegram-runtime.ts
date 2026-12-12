@@ -49,6 +49,7 @@ interface OfficialTelegramRuntimePorts extends Omit<Parameters<typeof createHost
   createDraft: HookSessionRunnerPorts['createDraft'];
   createMessage: ReturnType<typeof createHostMessageStore>;
   worktree?(): HostWorktreeLifecycle;
+  ensureImWorktreeReady?: HookSessionRunnerPorts['ensureImWorktreeReady'];
   touchUserSendInDb: HookSessionRunnerPorts['touchUserSendInDb'];
   emitSessionCreated: HookSessionRunnerPorts['emitSessionCreated'];
   isBusyForArchive(id: string): boolean;
@@ -137,7 +138,10 @@ export function createHostOfficialTelegramRuntime(ports: OfficialTelegramRuntime
           },
           bindings: createHookBindingStore({ filePath: path.join(ports.ownerRoot, 'hook-bindings.json'), log }),
           terminalLedger: createHookRequestLedger({ filePath: path.join(ports.ownerRoot, 'hook-request-ledger.json'), log }),
+          onDemandWorktree: true,
           runner: createMakerHookSessionRunner({
+            ensureImWorktreeReady: ports.ensureImWorktreeReady,
+            updateQueuedWorkingDir: (id, directory) => ports.input.updateQueuedWorkingDir(id, directory),
             log, assertCurrent,
             attachmentRoot: () => attachmentRoot,
             async prepareNewSession(options) {
@@ -150,7 +154,7 @@ export function createHostOfficialTelegramRuntime(ports: OfficialTelegramRuntime
               if (!row) await ports.createDraft({
                 id, agentKind: options.agentKind, workDir: options.workingDir,
                 title: options.title ?? 'New task', model: options.model,
-                workspaceKind: options.workspaceKind,
+                workspaceKind: options.workspaceKind, projectDir: options.projectDir,
                 effort: options.effort, fastMode: options.fastMode,
                 permissionMode: options.permissionMode, providerId: options.providerId,
               });
@@ -208,7 +212,7 @@ export function createHostOfficialTelegramRuntime(ports: OfficialTelegramRuntime
               detectCwd: worktree.detect, listBranches: worktree.listBranches, suggestName: worktree.suggestName,
               createId: () => options?.sessionId ?? randomUUID(),
               createWorktree: (request, createOptions) =>
-                worktree.createWorktree(request, { ...createOptions, awaitFullCheckout: true, assertWriteAllowed }),
+                worktree.createWorktree(request, { ...createOptions, awaitFullCheckout: true, deferDbSync: true, assertWriteAllowed }),
             }, undefined, workingDir, prepOptions);
             if (!prepared.ok) return { ok: false, message: prepared.message };
             return {
