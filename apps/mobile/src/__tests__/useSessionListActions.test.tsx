@@ -1,3 +1,4 @@
+import { buildSessionActionMenu } from '../session/swipeRowRegistry';
 import { withNewSessionCreationRemoval } from '@/session/newSessionCreation';
 // @vitest-environment jsdom
 import { act, createElement } from 'react';
@@ -22,10 +23,12 @@ import {
 } from '@/session/remoteReadReplay';
 import { markDeviceAccessRevoked, clearDeviceAccessRevoked } from '@/device-link/accessRevoked';
 import { setMobileAuthOwner } from '@/auth/authOwnerGeneration';
+import { unresponsiveDevicesStore } from '@/device-link/unresponsiveDevicesStore';
 import { useMobileRemoteReadRecovery } from '@/session/useMobileRemoteReadRecovery';
 
 const mocks = vi.hoisted(() => ({
   invoke: vi.fn(),
+  openLink: vi.fn(async (_deviceId: string) => undefined),
   playHaptic: vi.fn(),
   online: true,
   presenceEpochs: new Map<string, number>(),
@@ -574,7 +577,7 @@ describe('task list mark-read', () => {
 
     const getReadyGeneration = () => offline ? undefined : 'reconnected';
     function ConnectionOnly({ version }: { version: string }) {
-      useMobileRemoteReadRecovery(mocks.invoke as RemoteInvoke, getReadyGeneration, version);
+      useMobileRemoteReadRecovery(mocks.invoke as RemoteInvoke, getReadyGeneration, version, mocks.openLink);
       return null;
     }
     act(() => root.render(createElement(ConnectionOnly, { version: 'offline' })));
@@ -667,7 +670,7 @@ describe('task list mark-read', () => {
       throw new Error('Unexpected replay write');
     });
     function ConnectionOnly() {
-      useMobileRemoteReadRecovery(mocks.invoke as RemoteInvoke, () => 'reconnected', 'reconnected');
+      useMobileRemoteReadRecovery(mocks.invoke as RemoteInvoke, () => 'reconnected', 'reconnected', mocks.openLink);
       return null;
     }
     await act(async () => root.render(createElement(ConnectionOnly)));
@@ -753,6 +756,127 @@ describe('task list mark-read', () => {
     await vi.waitFor(() => expect(hasMobilePendingRemoteReadsForDevice('host')).toBe(false));
     expect(mocks.invoke).toHaveBeenCalledTimes(2);
     expect(remoteSessionStore.getSessionLiveActivity('task')).toBeNull();
+  });
+
+  it('queues swipe read on DEVICE_UNRESPONSIVE and waits until responsiveness clears before replaying', async () => {
+    remoteSessionStore.applySessionActivity('host', {
+      sessionId: 'task',
+      phase: 'completed',
+      attention: true,
+      compactDetail: 'Turn 1',
+      completionToken: 'tok-unresp',
+    });
+    unresponsiveDevicesStore.markUnresponsive('host');
+    mocks.invoke.mockRejectedValue(
+      Object.assign(new Error('[DEVICE_UNRESPONSIVE] target device host is unresponsive (circuit open)'), {
+        code: 'DEVICE_UNRESPONSIVE',
+      }),
+    );
+    function Probe({ version }: { version: string }) {
+      actions = useSessionListActions({
+        getCachedUnreadRunIds: (id) => (id === 'task' ? ['run-unresp-1'] : []),
+      });
+      useMobileRemoteReadRecovery(
+        mocks.invoke as RemoteInvoke,
+        (deviceId) => (unresponsiveDevicesStore.has(deviceId) ? undefined : 'ready'),
+        version,
+        mocks.openLink,
+      );
+      return null;
+    }
+    try {
+      act(() => root.render(createElement(Probe, { version: 'open' })));
+      await markRead({ ...task, source: 'scheduler' });
+      expect(Alert.alert).not.toHaveBeenCalled();
+      expect(remoteSessionStore.getSessionLiveActivity('task')).toBeNull();
+      expect(getOptimisticallyReadMobileRunIds('host').has('run-unresp-1')).toBe(true);
+      expect(hasMobilePendingRemoteReadsForDevice('host')).toBe(true);
+      expect(mocks.invoke).toHaveBeenCalledTimes(2);
+
+      mocks.invoke.mockClear();
+      mocks.invoke.mockImplementation(async (_device: string, channel: string) => {
+        if (channel === 'maker:list-active') {
+          return {
+            format: 'active-sessions-v2',
+            sessions: [{
+              sessionId: 'task',
+              isTurnRunning: false,
+              activityPhase: 'completed',
+              activityAttention: true,
+              activityCompletionToken: 'tok-unresp',
+            }],
+          };
+        }
+        return [];
+      });
+      unresponsiveDevicesStore.clearUnresponsive('host');
+      await act(async () => root.render(createElement(Probe, { version: 'recovered' })));
+      await vi.waitFor(() => expect(hasMobilePendingRemoteReadsForDevice('host')).toBe(false));
+      expect(mocks.invoke).toHaveBeenCalledWith('host', 'maker:schedule:mark-run-read', ['run-unresp-1'], { preSend: expect.any(Function) });
+      expect(mocks.invoke).toHaveBeenCalledWith('host', 'notification:clear-session-attention', ['task', 'explicit'], { preSend: expect.any(Function) });
+    } finally {
+      unresponsiveDevicesStore.clearAll();
+    }
+  });
+
+  it('recovers an unresponsive peer without cancelling an in-flight replay on another healthy peer', async () => {
+    unresponsiveDevicesStore.markUnresponsive('peer-a');
+    const deferredPeerB = Promise.withResolvers<void>();
+    const markRunCalls: Array<{ deviceId: string; runId: string }> = [];
+    mocks.invoke.mockImplementation((
+      deviceId: string,
+      channel: string,
+      args: unknown[] = [],
+      options?: { preSend?: () => void },
+    ) => {
+      options?.preSend?.();
+      if (channel === 'maker:schedule:mark-run-read') {
+        markRunCalls.push({ deviceId, runId: args[0] as string });
+        if (deviceId === 'peer-b') return deferredPeerB.promise;
+      }
+      return Promise.resolve(undefined);
+    });
+    const getReadyGeneration = (deviceId: string) => (
+      unresponsiveDevicesStore.has(deviceId) ? undefined : 'ready'
+    );
+    function RecoveryOnly() {
+      useMobileRemoteReadRecovery(mocks.invoke as RemoteInvoke, getReadyGeneration, 'stable', mocks.openLink);
+      return null;
+    }
+    try {
+      act(() => root.render(createElement(RecoveryOnly)));
+      act(() => {
+        markMobileScheduleRunsReadOptimistically('peer-a', 'sess-a', ['run-a'], { pendingReplay: true });
+        markMobileScheduleRunsReadOptimistically('peer-b', 'sess-b', ['run-b'], { pendingReplay: true });
+      });
+
+      await vi.waitFor(() => {
+        expect(markRunCalls).toEqual([{ deviceId: 'peer-b', runId: 'run-b' }]);
+      });
+      expect(hasMobilePendingRemoteReadsForDevice('peer-a')).toBe(true);
+      expect(hasMobilePendingRemoteReadsForDevice('peer-b')).toBe(true);
+
+      act(() => {
+        unresponsiveDevicesStore.clearUnresponsive('peer-a');
+      });
+
+      await vi.waitFor(() => expect(hasMobilePendingRemoteReadsForDevice('peer-a')).toBe(false));
+      expect(markRunCalls).toEqual([
+        { deviceId: 'peer-b', runId: 'run-b' },
+        { deviceId: 'peer-a', runId: 'run-a' },
+      ]);
+
+      await act(async () => {
+        deferredPeerB.resolve();
+      });
+      await vi.waitFor(() => expect(hasMobilePendingRemoteReadsForDevice('peer-b')).toBe(false));
+      expect(markRunCalls).toEqual([
+        { deviceId: 'peer-b', runId: 'run-b' },
+        { deviceId: 'peer-a', runId: 'run-a' },
+      ]);
+    } finally {
+      unresponsiveDevicesStore.clearAll();
+    }
   });
 });
 
@@ -846,9 +970,11 @@ it.each(['pinned', 'automation'])('only marks the %s task read from inbox Done',
 it.each([
   { reason: 'pinned', reply: '2026-12-05T08:00:00.000Z' },
   { reason: 'automation', reply: '2026-12-05T08:00:00.000Z' },
+  { reason: 'bound-im', reply: '2026-12-05T08:00:00.000Z' },
   { reason: 'automation', reply: undefined },
 ])('records the handled time for a $reason task on Done (host reply: $reply)', async ({ reason, reply }) => {
   const original = { ...task, id: 'inbox-handled-task', status: 'active', inboxHandledAt: null,
+    imInboxBound: reason === 'bound-im',
     pinnedAt: reason === 'pinned' ? '2026-11-25T00:00:00Z' : null } as RemoteSession;
   remoteSessionStore.upsertDeviceSession('old-shard', 'Host', original);
   expect(remoteSessionStore.getSessions().find(s => s.id === original.id)?.inboxHandledAt).toBeNull();
@@ -866,6 +992,11 @@ it.each([
   const row = remoteSessionStore.getSessions().find(s => s.id === original.id);
   expect(row?.status).toBe('active');
   expect(row?.inboxHandledAt).toBe(reply ?? null);
+  if (reason === 'bound-im') {
+    const menu = buildSessionActionMenu(row?.pinnedAt, row?.status, row);
+    expect(menu.map(item => item.action)).toContain('archive');
+    expect(menu.map(item => item.action)).not.toContain('restore');
+  }
   if (reply) expect(Alert.alert).not.toHaveBeenCalled();
   else expect(Alert.alert).toHaveBeenCalledTimes(1);
 });

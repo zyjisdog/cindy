@@ -1,3 +1,5 @@
+import { PROJECT_QUERY_TOOL, runProjectQuery } from '../shared/project-query.js';
+import { isDeepStrictEqual } from 'node:util';
 import {
   describeDeviceHostedLinkActivity,
   deviceHostedEnvironmentNote,
@@ -21,11 +23,17 @@ import { promises as fs } from 'node:fs';
 import { structuredPatch } from 'diff';
 import { syncCodexArchiveState } from './archive-state.js';
 import { readCodexThreadMcpServerTools } from './mcp-server-tools.js';
+import {
+  canonicalMcpFingerprint,
+  diffMcpFingerprints,
+  extractCodexSessionMcpFingerprints,
+} from '../../mcp-hot-mount.js';
 import { CODEX_ACCOUNT_RATE_LIMITS_TIMEOUT_MS, readAccountRateLimitsWithRefresh } from './app-server/account-rate-limits.js';
 
 import {
   BaseAgent,
   LOCAL_AGENT_CLIENT,
+  REVIEW_LIVE_DELIVERY,
   AUTO_REVIEW_SOURCE_CONTENT,
   INHERITED_CAPABILITY_SELECTION,
   PINNED_SKILL_INVOCATION,
@@ -105,6 +113,7 @@ import {
 import { createAsyncQueue, type AsyncQueue } from '../shared/async-queue.js';
 import {
   assertReviewMessageContentPaths,
+  confineReadOnlyMessageContent,
   buildReviewReadGrants,
 } from '../shared/review-read-scope.js';
 import { REVIEW_READ_TOOLS, callReviewReadTool, isWindowsReviewLocalPath, reviewReadDenied } from './review-read-tools.js';
@@ -248,6 +257,7 @@ import {
   assertCodexRolloutRewriteSupported,
   readCodexRolloutModelProvider,
   sanitizeCodexForkRolloutFileInPlace,
+  bindCodexForkRollout,
 } from './rollout-sanitize.js';
 import { hasCurrentTeammateInstructions, rememberDeliveredTeammateInstructions, teammateRuntimeInstructionItem } from './teammate-runtime-instructions.js';
 import { CodexHistoryRecoveryRequiredError, isCodexHistoryRecoveryRequired } from './history-recovery.js';
@@ -260,7 +270,7 @@ import {
   matchesDeterministicUsageExhaustionText,
 } from '@cindy/maker-shared/error-redaction';
 import { AppServerHost, CodexNativeInitializationStoppedError, type ThreadEventHandlers, type ThreadSubscription } from './app-server/host.js';
-import { AppServerRequestTimeoutError, type RequestProgressDeadline } from './app-server/client.js';
+import { AppServerRequestTimeoutError, AppServerResponseError, type RequestProgressDeadline } from './app-server/client.js';
 import { useCodexHistoryHome, type CodexExternalAuth } from './app-server/external-auth.js';
 import {
   isTerminalRateLimitRetryExhaustion,
@@ -274,7 +284,6 @@ import { SYSTEM_PROMPT_APPEND as MAKER_CODEX_SYSTEM_PROMPT_APPEND } from './syst
 import { nativeAutoReviewContinuationConfig } from './native-auto-review-policy.js';
 import { sendCodexApprovalFeedback } from './approval-feedback.js';
 import { loadMemoryContext } from '../../memory/context.js';
-import { MemoryFlushController } from '../../memory/flush-controller.js';
 import { resolveMemoryScopeKey } from '../../memory/scope-resolver.js';
 import { CODEX_AGENT_COMMANDS } from './commands.js';
 import {
@@ -617,6 +626,27 @@ const REVIEW_CREDENTIAL_GLOB_DENIES: Record<string, 'deny'> = Object.fromEntries
   REVIEW_SENSITIVE_CREDENTIAL_GLOB_PATTERNS.map((pattern) => [pattern, 'deny'] as const),
 );
 
+function readonlyReferencesConfig(workingDir: string, writableDirs: readonly string[] = []): Record<string, unknown> {
+  return {
+    [`permissions.${READONLY_REFERENCES_PERMISSION_PROFILE}`]: {
+      filesystem: {
+        ':root': 'read',
+        ':workspace_roots': 'read',
+        ':tmpdir': 'write',
+        ':slash_tmp': 'write',
+        [workingDir]: {
+          '.': 'write',
+          '.git': 'read',
+          '.agents': 'read',
+          '.codex': 'read',
+        },
+        ...Object.fromEntries(writableDirs.map(dir => [dir, 'write'])),
+      },
+      network: { enabled: false },
+    },
+  };
+}
+
 function quoteReviewConfigSegment(value: string): string {
   return `"${value.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
 }
@@ -691,6 +721,13 @@ const CODEX_SUBAGENT_NATIVE_USER_INPUT_DENIAL_MESSAGE =
   `[System — not a user answer] ${CODEX_SUBAGENT_ASK_USER_QUESTION_DENIAL_MESSAGE}`;
 const DISABLE_ASK_USER_DYNAMIC_TOOL_FALLBACK = process.env.XDT_CODEX_DISABLE_ASK_USER_DYNAMIC_TOOL === '1';
 const CODEX_DYNAMIC_TOOL_UNSUPPORTED_PROVIDER_IDS = new Set(['xai']);
+
+const IM_WORKTREE_TOOL: DynamicToolSpec = {
+  type: 'function',
+  name: 'cindy_request_worktree',
+  description: 'Call only when the user request requires changing project files or running a build. End the read-only turn immediately after calling. The host will prepare an isolated worktree and continue the request.',
+  inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+};
 
 const ASK_USER_DYNAMIC_TOOL: DynamicToolSpec = {
   type: 'function',
@@ -1803,7 +1840,8 @@ export class CodexAgent extends BaseAgent {
 
   private createHostSeqByKey = new Map<string, number>();
 
-  private hostSessionBindingLeases = new Map<string, number>();
+  private readonly idleOperationTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private hostSessionBindingLeases = new Map<string, { count: number }>();
 
   private hostCredentialModeSwitches = new Map<string, Promise<void>>();
 
@@ -2098,15 +2136,44 @@ export class CodexAgent extends BaseAgent {
     return next;
   }
 
+  private cancelIdleOperationRetirement(key: string): void {
+    const timer = this.idleOperationTimers.get(key);
+    if (timer) clearTimeout(timer);
+    this.idleOperationTimers.delete(key);
+  }
+
+  private scheduleIdleOperationRetirement(key: string, host: AppServerHost): void {
+    if (key !== hostKey() && !isLocalControlPlaneHostKey(key)
+      && !/^local-account:.*:(?:control-plane|models)(?::external-auth)?$/.test(key)
+      && !this.archiveHostKeys.has(key)) return;
+    if (this.hosts.get(key) !== host || this.hostActiveUseCount(key, host)) return;
+    this.cancelIdleOperationRetirement(key);
+    const generation = this.hostGenerations.get(key) ?? 0;
+    const timer = setTimeout(() => {
+      if (this.idleOperationTimers.get(key) !== timer) return;
+      this.idleOperationTimers.delete(key);
+      if (this.hosts.get(key) !== host || this.hostActiveUseCount(key, host)
+        || this.hostPromises.has(key) || this.retiringHosts.has(key)
+        || this.hostCredentialModeSwitches.has(key) || this.hostCredentialModeSwitches.has(LOCAL_MCP_REFRESH_KEY)) return;
+      void this.retireHostKey(key, 'idle auxiliary host', {
+        expectedHost: host, expectedGeneration: generation, failIfActive: true, rejectBeforeMutation: true,
+        logPrefix: 'codex auxiliary idle release', throwOnShutdownFailure: true,
+      }).catch(error => this.deps.logger.warn('Codex auxiliary host retirement failed', { error: String(error) }));
+    }, 5 * 60_000);
+    timer.unref?.();
+    this.idleOperationTimers.set(key, timer);
+  }
+
   private acquireHostSessionBindingLease(key: string): () => void {
-    this.hostSessionBindingLeases.set(key, (this.hostSessionBindingLeases.get(key) ?? 0) + 1);
+    this.cancelIdleOperationRetirement(key);
+    const leases = this.hostSessionBindingLeases.get(key) ?? { count: 0 };
+    leases.count++;
+    this.hostSessionBindingLeases.set(key, leases);
     let released = false;
     return () => {
-      if (released) return;
+      if (released || this.hostSessionBindingLeases.get(key) !== leases) return;
       released = true;
-      const next = (this.hostSessionBindingLeases.get(key) ?? 1) - 1;
-      if (next <= 0) this.hostSessionBindingLeases.delete(key);
-      else this.hostSessionBindingLeases.set(key, next);
+      if (--leases.count === 0) this.hostSessionBindingLeases.delete(key);
     };
   }
 
@@ -2117,7 +2184,7 @@ export class CodexAgent extends BaseAgent {
   ): number {
     const bindingLeases = Math.max(
       0,
-      (this.hostSessionBindingLeases.get(key) ?? 0) - (opts.ignoreBindingLeases ?? 0),
+      (this.hostSessionBindingLeases.get(key)?.count ?? 0) - (opts.ignoreBindingLeases ?? 0),
     );
     return host.activeSubscriptions + bindingLeases;
   }
@@ -2220,7 +2287,7 @@ export class CodexAgent extends BaseAgent {
       const host = this.hosts.get(candidate);
       return count + (host
         ? this.hostActiveUseCount(candidate, host)
-        : (this.hostSessionBindingLeases.get(candidate) ?? 0))
+        : (this.hostSessionBindingLeases.get(candidate)?.count ?? 0))
         + (options.allLocalHosts && this.hostPromises.has(candidate) ? 1 : 0);
     }, 0);
     const retire = async (assertWritable?: () => void): Promise<void> => {
@@ -2630,7 +2697,9 @@ assertRouteCurrent();
       const generation = this.hostGenerations.get(key);
       const release = this.acquireHostSessionBindingLease(key);
       return { key, host, release: () => {
-        if (this.hostGenerations.get(key) === generation) release();
+        release();
+        if (this.hostGenerations.get(key) !== generation) return;
+        this.scheduleIdleOperationRetirement(key, host);
       } };
     }
   }
@@ -3519,7 +3588,6 @@ assertRouteCurrent();
 
     let makerMemoryRules = '';
     let makerMemoryIndex = '';
-    let memoryFlushController: MemoryFlushController | null = null;
     const makerMemoryFlag = reviewMode
       ? false
       : opts.makerMemoryEnabled ?? this.deps.runtimeConfig.makerMemoryEnabled ?? false;
@@ -3543,7 +3611,6 @@ assertRouteCurrent();
       scopeKey: string;
       rules: string;
       index: string;
-      flushController: MemoryFlushController | null;
     }> | null = null;
     if (makerMemoryEnabled && makerMemory) {
       if (startup.signal.aborted) {
@@ -3571,17 +3638,12 @@ assertRouteCurrent();
           }
         }
         if (memoryPrepAbort.signal.aborted || startup.signal.aborted) {
-          return { scopeKey, rules: '', index: '', flushController: null };
+          return { scopeKey, rules: '', index: '' };
         }
         try {
           const memoryContext = await loadMemoryContext({
             manager: makerMemory, scopeKey, hosted: !!hosted,
             snapshot: opts.makerMemoryIndexSnapshot, projectDirectory: opts.makerMemoryProjectDir,
-          });
-          const flushController = new MemoryFlushController({
-            logger: log.child('memory-flush'),
-            workdir: scopeKey,
-            agentKind: 'codex',
           });
           log.debug('maker memory loaded for session', {
             rulesBytes: memoryContext.rules.length,
@@ -3591,13 +3653,12 @@ assertRouteCurrent();
             scopeKey,
             rules: memoryContext.rules,
             index: memoryContext.index,
-            flushController,
           };
         } catch (e) {
           log.warn('maker memory load failed at session start (skipping injection)', {
             error: String(e),
           });
-          return { scopeKey, rules: '', index: '', flushController: null };
+          return { scopeKey, rules: '', index: '' };
         }
       })();
       this.inFlightMemoryPreps.add(prepPromise);
@@ -4183,7 +4244,6 @@ assertRouteCurrent();
       if (sdkSessionId) this.deliveredTeammateInstructions.delete(sdkSessionId);
       nativeRecovery?.publish('codex', 'contextCompaction', {});
       compactionStormTracker.noteCompaction();
-      memoryFlushController?.onCompactBoundary();
     };
     const handledCollabTerminalItemIds = new Set<string>();
     const deferredTerminalTurnCompletions = new Map<string, TurnCompletedParams>();
@@ -4268,6 +4328,7 @@ assertRouteCurrent();
         data: {
           type: 'codex/usage_receipt',
           ...(isSubagent ? { isSubagent: true } : {}),
+          ...(isSubagent && turnId ? { rootTurnId: turnId } : {}),
           usage,
         },
       });
@@ -4352,6 +4413,9 @@ assertRouteCurrent();
     }>();
     let turnStartSeq = 0;
     let sendGeneration = 0;
+    let reviewGeneration: number | undefined;
+    let threadProcess: object | undefined;
+    let reviewEvent: ((thread: string, turn: string, kind: 'end' | 'input' | 'steer', input?: unknown) => void) | undefined;
 
     const beginTurnStart = (
       ownerSendGen: number,
@@ -4381,11 +4445,26 @@ assertRouteCurrent();
     const turnOriginByTurnId = new Map<string, {
       usageRoute: UsageRoute;
       startSeq: number | null;
+      liveReview: boolean;
       sendGen: number;
       startedAtMs: number;
       model?: string;
       serviceTier?: ServiceTier | null;
     }>();
+
+    const observedUpstreamServerError = (errorThread: string, turnId: string): boolean =>
+      !opts.remoteHostId && errorThread === threadId
+      && this.deps.hasCodexUpstreamServerError?.(sid, errorThread, turnId) === true;
+
+    const observedRequestBudgetExceeded = (
+      errorThread: string, turnId: string, error: Parameters<typeof classifyCodexError>[0],
+    ): boolean => {
+      const info = error?.codexErrorInfo;
+      if (opts.remoteHostId || errorThread !== threadId || !turnId || !info || typeof info !== 'object'
+        || !('responseTooManyFailedAttempts' in info) || info.responseTooManyFailedAttempts?.httpStatusCode !== 429) return false;
+      const requestId = /, request id: ([A-Za-z0-9_.:-]{1,128})$/.exec(error?.message ?? '')?.[1];
+      return !!requestId && this.deps.getCodexBudgetRequestId?.(sid, errorThread, turnId) === requestId;
+    };
 
     const previousCompactionModelRejection = (errorThread: string, turnId: string): CodexDownshiftModelRejection | undefined => {
       if (opts.remoteHostId || errorThread !== threadId || !turnId) return;
@@ -4749,7 +4828,12 @@ assertRouteCurrent();
     };
     let serviceTierMutationGeneration = 0;
     const vo: Record<string, unknown> = { ...(opts.vendorOptions ?? {}) };
+    const imQuery = opts.readOnlyTools && !reviewMode && !opts.botRuntimeProfile && !opts[LOCAL_AGENT_CLIENT]
+      && !opts.remoteHostId && !opts.deviceHosted
+      ? opts.imProjectQuery : undefined;
     const sessionDynamicTools = [
+      ...(imQuery ? [IM_WORKTREE_TOOL] : []),
+      ...(imQuery?.invoke ? [{ type: 'function' as const, ...PROJECT_QUERY_TOOL }] : []),
       ...(hardReadOnly && process.platform === 'win32' ? REVIEW_READ_TOOLS : []),
       ...(!hardReadOnly && !opts[LOCAL_AGENT_CLIENT]?.hostToolsOnly && shouldRegisterAskUserDynamicTool(opts) ? [ASK_USER_DYNAMIC_TOOL] : []),
     ];
@@ -5173,9 +5257,15 @@ assertRouteCurrent();
         throw new Error('Codex Skill discovery expired because its control-plane app-server was replaced');
       };
       assertCurrentSkillDiscoveryHost();
-      const catalog = await this.listSkillsForHost(skillDiscoveryHost, opts.workingDir, false, timeoutMs);
-      assertCurrentSkillDiscoveryHost();
-      return catalog;
+      const releaseDiscovery = this.acquireHostSessionBindingLease(skillDiscoveryHostKey);
+      try {
+        const catalog = await this.listSkillsForHost(skillDiscoveryHost, opts.workingDir, false, timeoutMs);
+        assertCurrentSkillDiscoveryHost();
+        return catalog;
+      } finally {
+        releaseDiscovery();
+        this.scheduleIdleOperationRetirement(skillDiscoveryHostKey, skillDiscoveryHost);
+      }
     };
     if (requiresCodexCapabilitySkillDiscovery(capabilityRoutingPolicy)) {
       try {
@@ -5250,7 +5340,7 @@ assertRouteCurrent();
       }
       return out;
     };
-    const readSessionMcpConfig = (): Record<string, unknown> => {
+    const readSessionMcpConfig = (vendorOptionsOverride?: Record<string, unknown>): Record<string, unknown> => {
       const client = opts[LOCAL_AGENT_CLIENT];
       if (client) return {
         [`mcp_servers.${client.mcpName ?? 'client'}.url`]: client.url,
@@ -5260,7 +5350,7 @@ assertRouteCurrent();
       };
       if (hosted) return readHostedMcpConfig();
       const config = host.getSessionMcpConfig(opts.sessionInstanceId, {
-        vendorOptions: vo,
+        vendorOptions: vendorOptionsOverride ?? vo,
         workingDir: opts.workingDir,
       });
       if (opts.remoteHostId && opts.botRuntimeProfile?.mcpPolicy
@@ -5507,25 +5597,6 @@ assertRouteCurrent();
         return decision;
       });
     };
-    const readonlyReferencesConfig = (): Record<string, unknown> => ({
-      [`permissions.${READONLY_REFERENCES_PERMISSION_PROFILE}`]: {
-        filesystem: {
-          ':root': 'read',
-          ':workspace_roots': 'read',
-          ':tmpdir': 'write',
-          ':slash_tmp': 'write',
-          [opts.workingDir]: {
-            '.': 'write',
-            '.git': 'read',
-            '.agents': 'read',
-            '.codex': 'read',
-          },
-          ...Object.fromEntries(mutableWritableDirs.map((dir) => [dir, 'write'])),
-          ...(codexExtraWritableRoots[0] ? { [codexExtraWritableRoots[0]]: 'write' } : {}),
-        },
-        network: { enabled: false },
-      },
-    });
     const reviewPermissionsConfig: Record<string, unknown> = {
       [`permissions.${REVIEW_PERMISSION_PROFILE}`]: {
         filesystem: {
@@ -5586,6 +5657,7 @@ assertRouteCurrent();
     const registerCodexMcpContext = (
       threadId: string,
       mcpCallerKind: 'root' | 'descendant',
+      contextOpts?: { refreshDisabledPolicy?: boolean },
     ): void => {
       if (!textOnlyPolicyCleanups.has(threadId) && !opts.remoteHostId && host.isCodexProxyActive()
         && this.deps.registerCodexTextOnlyPolicy) {
@@ -5605,6 +5677,7 @@ assertRouteCurrent();
           ...((makerMemoryEnabled || opts.makerMemoryScopeKey) ? { memoryScopeKey } : {}),
           ...(opts.remoteHostId ? { remoteHostId: opts.remoteHostId } : {}),
           vendorOptions: vo,
+          ...(contextOpts?.refreshDisabledPolicy ? { refreshDisabledPolicy: true } : {}),
         });
         log.debug('codex MCP thread context registered', {
           threadId: prefixId(threadId),
@@ -5644,9 +5717,9 @@ assertRouteCurrent();
       }
     };
     const descendantMcpThreadIds = new Set<string>();
-    const registerRootCodexMcpContext = (): void => {
+    const registerRootCodexMcpContext = (contextOpts?: { refreshDisabledPolicy?: boolean }): void => {
       descendantMcpThreadIds.delete(threadId);
-      registerCodexMcpContext(threadId, 'root');
+      registerCodexMcpContext(threadId, 'root', contextOpts);
       registeredRootCodexThreadId = threadId;
     };
     const registerDescendantCodexMcpContext = (descendantThreadId: string): void => {
@@ -6318,7 +6391,7 @@ assertRouteCurrent();
           'memories.use_memories': false,
         } : {}),
         ...(permissionProfile === READONLY_REFERENCES_PERMISSION_PROFILE
-          ? readonlyReferencesConfig()
+          ? readonlyReferencesConfig(opts.workingDir, [...mutableWritableDirs, ...codexExtraWritableRoots])
           : {}),
         ...(hardReadOnly ? reviewPermissionsConfig : {}),
         ...(readonlyReferenceDirsSupported
@@ -6468,8 +6541,14 @@ assertRouteCurrent();
         if (pinnedSkill) {
           throw new Error('A pinned Skill invocation is not allowed in review mode');
         }
-        await assertReviewMessageContentPaths(content, opts.workingDir, reviewReadGrants);
-        return toAppServerInput(content, opts.workingDir);
+        if (reviewMode) {
+          await assertReviewMessageContentPaths(content, opts.workingDir, reviewReadGrants);
+          return toAppServerInput(content, opts.workingDir);
+        }
+        return toAppServerInput(
+          await confineReadOnlyMessageContent(content, opts.workingDir, reviewReadGrants),
+          opts.workingDir,
+        );
       }
       if (typeof content !== 'string') {
         if (pinnedSkill) {
@@ -6636,6 +6715,11 @@ assertRouteCurrent();
         model: mutableModel,
         native: approvalsReviewerRouteSupported,
       });
+      this.deps.registerCodexReviewerRouteContext?.({
+        sessionId: sid,
+        threadId: targetThreadId,
+        model: mutableCatalogModel ?? mutableModel,
+      });
     };
 
     if (opts.resumeSessionId && !isLikelyValidThreadId(opts.resumeSessionId)) {
@@ -6656,7 +6740,6 @@ assertRouteCurrent();
         memoryScopeKey = prepared.scopeKey;
         makerMemoryRules = prepared.rules;
         makerMemoryIndex = prepared.index;
-        memoryFlushController = prepared.flushController;
       } catch (error) {
         releaseHostBindingLeaseIfNeeded();
         throw error;
@@ -6681,7 +6764,46 @@ assertRouteCurrent();
       userPrompt: reviewMode || isolatedBotProfile(opts.botRuntimeProfile) ? undefined : opts.userPrompt,
     };
     const developerInstructions = buildCodexDeveloperInstructions(developerInstructionParts);
+    const computeCodexHostProvidersFingerprint = (): string => {
+      const providers = this.deps.mcpProviders ?? [];
+      const ctx = {
+        agentKind: 'codex' as const,
+        workingDir: opts.workingDir,
+        vendorOptions: vo,
+        sessionId: opts.sessionId,
+      };
+      return canonicalMcpFingerprint(
+        providers.map((provider) => ({
+          name: provider.name,
+          fingerprint: provider.getConfigFingerprint?.(ctx) ?? null,
+          codexConfig: provider.toCodexMcpConfig?.(ctx) ?? null,
+        })),
+      );
+    };
+    const startupHostMcpProvidersFingerprint = computeCodexHostProvidersFingerprint();
+    const normalizeDisabledPluginIds = (value: unknown): string[] | null => (
+      Array.isArray(value)
+        ? [...new Set(value.filter((id): id is string => typeof id === 'string' && id.length > 0))].sort()
+        : null
+    );
+    const resolveLiveDisabledBuiltinPluginIds = (): string[] | null => {
+      if (
+        isolatedBotProfile(opts.botRuntimeProfile)
+        || Array.isArray(vo.__cindyAllowedBuiltinPluginIds)
+        || typeof this.deps.resolveDisabledBuiltinPluginIds !== 'function'
+      ) {
+        return null;
+      }
+      const isOrcaSession = vo.orcaRole === 'lead' || vo.orcaRole === 'worker';
+      return (normalizeDisabledPluginIds(this.deps.resolveDisabledBuiltinPluginIds(opts.workingDir)) ?? []).filter(
+        (id) => !isOrcaSession || id !== 'collab',
+      );
+    };
+    let appliedDisabledBuiltinPluginIds: string[] | null =
+      normalizeDisabledPluginIds(vo.__cindyDisabledBuiltinPluginIds) ?? resolveLiveDisabledBuiltinPluginIds();
+    let appliedSessionMcpFingerprints = new Map<string, string>();
     const logStartupContextFootprint = (config: ThreadStartParams['config']) => {
+      appliedSessionMcpFingerprints = extractCodexSessionMcpFingerprints(config ?? {});
       const mcpServerNames = Object.keys(config ?? {}).flatMap((key) => {
         const match = /^mcp_servers\.([A-Za-z0-9_-]+)\.(?:url|command)$/.exec(key);
         if (!match || config?.[`mcp_servers.${match[1]}.enabled`] === false) return [];
@@ -6862,8 +6984,9 @@ assertRouteCurrent();
         assertCurrentHost('thread/start dispatch');
         const response = await host.request<ThreadStartResponse>(Method.ThreadStart, params, {
           ...criticalThreadRpcOptions(), threadOwner,
-          beforeDispatch: () => {
+          beforeDispatch: (process: object) => {
             assertCurrentHost('thread/start write');
+            threadProcess = process;
             startup.threadDispatched = true;
           },
         });
@@ -7041,8 +7164,9 @@ assertRouteCurrent();
           const requestOptions = {
             ...criticalThreadRpcOptions(),
             threadOwner,
-            beforeDispatch: () => {
+            beforeDispatch: (process: object) => {
               assertCurrentHost('thread/resume write');
+              threadProcess = process;
               startup.threadDispatched = true;
             },
           };
@@ -7543,6 +7667,7 @@ assertRouteCurrent();
             if (closed || signal?.aborted || resp.thread.id !== threadId) {
               throw new Error('Codex context settings resume was not confirmed');
             }
+            appliedSessionMcpFingerprints = extractCodexSessionMcpFingerprints(workspaceConfig.config ?? {});
             subscription = host.subscribeThread(threadId, handlers, threadOwner);
             registerRootCodexMcpContext();
             resetAcceptedUsageCursors('context settings refresh');
@@ -8083,7 +8208,10 @@ assertRouteCurrent();
           try {
             await withCodexGenerationPaused(requestThreadId, turnId, `${timingPauseId}:feedback`, () =>
               sendCodexApprovalFeedback(
-                (method, params, options) => host.request(method, params, options),
+                (method, params, options) => {
+                  reviewEvent?.(requestThreadId, turnId, 'steer', params.input);
+                  return host.request(method, params, options);
+                },
                 { threadId: requestThreadId, turnId, itemId: opts.itemId!, reason: denialReason },
               ),
             );
@@ -8306,6 +8434,9 @@ assertRouteCurrent();
     let upstreamIdleTimer: ReturnType<typeof setTimeout> | null = null;
     let upstreamIdleLastEventType: string | null = null;
     let upstreamIdleLastEventAt = 0;
+    const reconnectSleepGate = this.deps.codexReconnectSleepGate?.(opts);
+    const reconnectWatchdogNow = reconnectSleepGate?.now ?? Date.now;
+    let unsubscribeReconnectAwake: (() => void) | undefined;
     let reconnectStallTimer: ReturnType<typeof setTimeout> | null = null;
     let reconnectStallTurnId: string | null = null;
     let reconnectStallTurnGeneration = 0;
@@ -8327,11 +8458,12 @@ assertRouteCurrent();
       timer: ReturnType<typeof setTimeout> | null,
       remainingMs: number,
       sliceStartedAt: number,
+      now = Date.now,
     ): number | null {
       if (!timer && remainingMs <= 0) return null;
       if (!timer || sliceStartedAt <= 0 || remainingMs <= 0) return Math.max(0, remainingMs);
       const slice = Math.min(remainingMs, CODEX_UPSTREAM_IDLE_SLICE_MS);
-      const elapsed = Math.max(0, Date.now() - sliceStartedAt);
+      const elapsed = Math.max(0, now() - sliceStartedAt);
       if (elapsed > slice + CODEX_UPSTREAM_IDLE_SUSPEND_GAP_MS) return remainingMs;
       return Math.max(0, remainingMs - elapsed);
     }
@@ -8344,6 +8476,8 @@ assertRouteCurrent();
       upstreamIdleSliceStartedAt = 0;
     }
     function clearReconnectStall(): void {
+      unsubscribeReconnectAwake?.();
+      unsubscribeReconnectAwake = undefined;
       if (reconnectStallTimer) {
         clearTimeout(reconnectStallTimer);
         reconnectStallTimer = null;
@@ -8499,16 +8633,28 @@ assertRouteCurrent();
       );
     }
 
+    function deferReconnectStallUntilAwake(): boolean {
+      if (unsubscribeReconnectAwake) return true;
+      if (!reconnectSleepGate?.hold()) return false;
+      unsubscribeReconnectAwake = reconnectSleepGate.subscribeAwake(() => {
+        unsubscribeReconnectAwake?.();
+        unsubscribeReconnectAwake = undefined;
+        armReconnectStallSlice();
+      });
+      return true;
+    }
+
     function armReconnectStallSlice(): void {
       if (!isReconnectStallCurrent() || reconnectStallRemainingMs <= 0) {
         clearReconnectStall();
         return;
       }
+      if (deferReconnectStallUntilAwake()) return;
       const slice = Math.min(reconnectStallRemainingMs, CODEX_UPSTREAM_IDLE_SLICE_MS);
-      reconnectStallSliceStartedAt = Date.now();
+      reconnectStallSliceStartedAt = reconnectWatchdogNow();
       reconnectStallTimer = setTimeout(() => {
         reconnectStallTimer = null;
-        const elapsed = Date.now() - reconnectStallSliceStartedAt;
+        const elapsed = reconnectWatchdogNow() - reconnectStallSliceStartedAt;
         if (elapsed > slice + CODEX_UPSTREAM_IDLE_SUSPEND_GAP_MS) {
           log.info('codex reconnect watchdog skipped a suspended slice', {
             threadId,
@@ -8525,6 +8671,10 @@ assertRouteCurrent();
         }
         if (!isReconnectStallCurrent()) {
           clearReconnectStall();
+          return;
+        }
+        if (deferReconnectStallUntilAwake()) {
+          reconnectStallRemainingMs = 1;
           return;
         }
         const stalledThreadId = threadId;
@@ -8604,6 +8754,7 @@ assertRouteCurrent();
             reconnectStallTimer,
             reconnectStallRemainingMs,
             reconnectStallSliceStartedAt,
+            reconnectWatchdogNow,
           ) ?? reconnectStallRemainingMs;
         if (reconnectStallTimer) {
           clearTimeout(reconnectStallTimer);
@@ -9866,7 +10017,9 @@ assertRouteCurrent();
       params: DynamicToolCallParams,
       meta: { requestId: string | number },
     ): Promise<DynamicToolCallResponse> => {
-      if (hardReadOnly && process.platform !== 'win32') {
+      const requestWorktree = imQuery && params.tool === IM_WORKTREE_TOOL.name && params.namespace === null;
+      const projectQuery = imQuery?.invoke && params.tool === PROJECT_QUERY_TOOL.name && params.namespace === null;
+      if (hardReadOnly && process.platform !== 'win32' && !requestWorktree && !projectQuery) {
         return {
           contentItems: [{ type: 'inputText', text: 'Cindy Review does not allow dynamic tools.' }],
           success: false,
@@ -9895,6 +10048,23 @@ assertRouteCurrent();
           && !turnInterruptOrigins.has(params.turnId)
           && !resolvedWhileBufferedRequestIds.has(String(meta.requestId));
         if (!readIsActive() || params.namespace) return reviewReadDenied();
+        if (projectQuery && imQuery) {
+          const policy = activeTurnPermissionPolicy;
+          const text = await runProjectQuery(params.arguments, {
+            query: imQuery, deps: this.deps, policy, resolve: dispatchInteraction,
+            isCurrent: () => readIsActive() && !activeToolsDisabled && policy === activeTurnPermissionPolicy,
+            context: { agentKind: 'codex', workingDir: opts.workingDir, vendorOptions: vo,
+              sessionId: sid, sessionInstanceId: opts.sessionInstanceId, memoryScopeKey },
+            memoryEnabled: makerMemoryEnabled,
+          });
+          return text ? { success: true, contentItems: [{ type: 'inputText', text }] } : reviewReadDenied();
+        }
+        if (requestWorktree && imQuery) {
+          if (activeToolsDisabled || !params.arguments || typeof params.arguments !== 'object'
+            || Array.isArray(params.arguments) || Object.keys(params.arguments).length) return reviewReadDenied();
+          imQuery.requested = true;
+          return { success: true, contentItems: [{ type: 'inputText', text: 'End this read-only turn now. The host will prepare a worktree and continue the request.' }] };
+        }
         const response = await callReviewReadTool(params.tool, params.arguments, opts.workingDir, reviewReadGrants);
         return await gateServerRequestTurn(params.turnId, params.threadId) && readIsActive()
           ? response : reviewReadDenied();
@@ -10928,7 +11098,9 @@ assertRouteCurrent();
         planCycleActive = false;
         currentTurnPlanModeActive = false;
         if (turn.error?.message) {
-          const classified = classifyCodexError(turn.error, downshiftRejection);
+          const classified = classifyCodexError(turn.error, downshiftRejection,
+            turn.status === 'failed' && observedUpstreamServerError(params.threadId, turn.id),
+            turn.status === 'failed' && observedRequestBudgetExceeded(params.threadId, turn.id, turn.error));
           eventQueue.push({
             type: 'error',
             data: {
@@ -11014,7 +11186,7 @@ assertRouteCurrent();
           yieldClaim.deferredPlanCapabilitySelectionText =
             existingYieldClaim.deferredPlanCapabilitySelectionText;
         }
-      } else if (yieldedCells.length > 0) {
+      } else if (yieldedCells.length > 0 && !(turnOriginByTurnId.get(turn.id)?.liveReview ?? (sendGeneration === reviewGeneration))) {
         yieldClaim = mintYieldContinuationClaim(yieldedCells, turn.id, 0);
         yieldClaim.capabilitySelectionText = completedCapabilitySelectionText;
         yieldClaim.autoReviewIntent = currentAutoReviewIntent;
@@ -11548,7 +11720,7 @@ assertRouteCurrent();
         sessionHostForceRetired = true;
         subscriptionInvalidatedByTransport = false;
         resetCodexGenerationTiming(translatorRt);
-        if (!opts.remoteHostId && !hosted && !opts[LOCAL_AGENT_CLIENT]) closeCodexMcpInstance();
+        if (!hosted && !opts[LOCAL_AGENT_CLIENT]) closeCodexMcpInstance();
 
         const hadPendingWork =
           isTurnInFlight
@@ -11698,6 +11870,7 @@ assertRouteCurrent();
         turnOriginByTurnId.set(params.turn.id, {
           usageRoute: startedOwner?.[1].usageRoute ?? existingTurnOrigin?.usageRoute ?? activeUsageRoute(),
           startSeq: startedOwner?.[0] ?? null,
+          liveReview: existingTurnOrigin?.liveReview ?? ((startedOwner?.[1].sendGen ?? sendGeneration) === reviewGeneration),
           sendGen: startedOwner?.[1].sendGen ?? sendGeneration,
           startedAtMs:
             startedOwner?.[1].startedAtMs
@@ -11871,10 +12044,6 @@ assertRouteCurrent();
             && hadRequestThisTurn && totalInput > 0 && totalInput !== previousContextTokens;
           if (contextChanged || (last.outputTokens > 0 && (translatorRt.generationPendingToolIds.size > 0 || settledReading))) pushStatus(lastStatusText);
           else maybePushUsageRefresh();
-          if (memoryFlushController) {
-            const snap = usageTracker.snapshot();
-            memoryFlushController.onUsageUpdate(snap.contextTokens, snap.contextWindow);
-          }
         } else {
           log.debug('ignoring duplicate or out-of-order Codex usage snapshot', {
             threadId: params.threadId,
@@ -11926,6 +12095,7 @@ assertRouteCurrent();
           return;
         }
         if (enqueueIfBufferedTurn(params.turn.id, () => handlers.turnCompleted?.(params))) return;
+        reviewEvent?.(params.threadId, params.turn.id, 'end');
         if (isIdleOrphanTurnId(params.turn.id)) {
           terminalErroredTurnIds.add(params.turn.id);
           return;
@@ -12057,6 +12227,7 @@ assertRouteCurrent();
           return;
         }
         if (collabTerminalKey) handledCollabTerminalItemIds.add(collabTerminalKey);
+        if (params.item.type === 'userMessage') reviewEvent?.(params.threadId, params.turnId, 'input', params.item.content);
         if (params.item.type === 'userMessage' && params.turnId === currentTurnId && overloadRetry
           && turnOriginByTurnId.get(params.turnId)?.sendGen === overloadRetry.sendGen) {
           overloadRetry.inputAcceptedInNativeHistory = true;
@@ -12273,6 +12444,7 @@ assertRouteCurrent();
           return;
         }
         if (enqueueIfBufferedTurn(params.turnId, () => handlers.error?.(params))) return;
+        if (!params.willRetry) reviewEvent?.(params.threadId, params.turnId, 'end');
         let effectiveParams = params;
         let isTerminalError = params.willRetry !== true;
         const isTransportError = params.scope === 'transport';
@@ -12492,6 +12664,9 @@ assertRouteCurrent();
         translateErrorNotification(effectiveParams, errorEventQueue, {
           rt: translatorRt,
           log,
+          observedUpstreamServerError: !effectiveParams.willRetry && observedUpstreamServerError(params.threadId, params.turnId),
+          observedRequestBudgetExceeded: !effectiveParams.willRetry && !isTransportError
+            && observedRequestBudgetExceeded(params.threadId, params.turnId, effectiveParams.error),
           previousCompactionModelRejection: downshiftRejection,
           onSamplingAttemptFailed: () => assistantReplyByTurn.delete(effectiveParams.turnId),
           onCapacityRetry: ({ errorStatus, turnId: retryTurnId }) => {
@@ -12718,6 +12893,11 @@ assertRouteCurrent();
         if (rejectClosedOrCancelledSend(sendOpts, 'before start')) {
           return;
         }
+        const review = sendOpts?.[REVIEW_LIVE_DELIVERY];
+        const originalProcess = threadProcess;
+        let written = false;
+        if (review && (!originalProcess || subscriptionInvalidatedByTransport || threadId !== review.threadId ||
+            opts.remoteHostId || hostedGuest || reviewMode)) throw new Error('Live review target unavailable');
         const internalOpts = sendOpts as CodexInternalSendOptions | undefined;
         const yieldAttempt = internalOpts?.[CODEX_YIELD_CONTINUATION];
         const isContinuation = internalOpts?.[CODEX_INTERNAL_CONTINUATION] === true
@@ -12781,6 +12961,10 @@ assertRouteCurrent();
         let turnThreadWorkspaceConfig: ReturnType<typeof currentThreadWorkspaceConfig>;
         let turnThreadProfileFingerprint: string | null;
         try {
+          if (review && (currentContextLimit() !== appliedContextLimit ||
+              workspacePermissionProfileFingerprint !== currentWorkspacePermissionProfileFingerprint() ||
+              mcpRecoveryPending || expectedMcpNeedsRecheck && threadMayHaveRollout && expectedRuntimeMcpConfig()))
+            throw new Error('Review source requires thread refresh');
           const contextRefresh = ensureContextLimitForNextTurn(sendOpts?.signal);
           if (contextRefresh) await contextRefresh;
           const profileRefresh = ensureWorkspacePermissionProfileForNextTurn(sendOpts?.signal);
@@ -12909,6 +13093,7 @@ assertRouteCurrent();
             ) {
               turnOriginByTurnId.set(resp.turn.id, {
                 usageRoute: startEntry.usageRoute,
+                liveReview: review !== undefined,
                 startSeq: ownerSeq,
                 sendGen: startEntry.sendGen,
                 startedAtMs: startEntry.startedAtMs,
@@ -12980,6 +13165,7 @@ assertRouteCurrent();
                 : turnOriginByTurnId.get(resp.turn.id)?.serviceTier;
               turnOriginByTurnId.set(resp.turn.id, {
                 usageRoute: startEntry?.usageRoute ?? turnOriginByTurnId.get(resp.turn.id)?.usageRoute ?? activeUsageRoute(),
+                liveReview: review !== undefined,
                 startSeq: ownerSeq,
                 sendGen: mySendGen,
                 startedAtMs:
@@ -13016,7 +13202,7 @@ assertRouteCurrent();
           }
         };
         let continueNativeHistory = false;
-        overloadRetry = {
+        overloadRetry = review ? null : {
           attempt: 0,
           inputAcceptedInNativeHistory: false,
           automaticRecoveryAttempted: false,
@@ -13118,12 +13304,44 @@ assertRouteCurrent();
           capabilitySelectionText,
           turnParams.serviceTier,
         );
+        let receiptTurn: string | undefined;
+        const nativeReceipt = review ? Promise.withResolvers<boolean>() : undefined;
+        const earlyReceipts = new Map<string, boolean>();
+        const matchesReviewInput = (input: unknown) => Array.isArray(input) && isDeepStrictEqual(turnParams.input, input.map(part => {
+          if (part?.type !== 'text') return part;
+          const { text_elements, ...rest } = part;
+          return Array.isArray(text_elements) && text_elements.length === 0 ? rest : part;
+        }));
+        const observeReview: NonNullable<typeof reviewEvent> = (thread, turn, kind, input) => {
+          if (thread !== review?.threadId || !written || !turn) return;
+          if (kind !== 'end' && !matchesReviewInput(input)) return;
+          const recorded = kind === 'input';
+          if (turn === receiptTurn) nativeReceipt?.resolve(recorded);
+          else if (!receiptTurn && !earlyReceipts.has(turn)) earlyReceipts.set(turn, recorded);
+        };
+        if (review) {
+          reviewEvent = observeReview;
+          reviewGeneration = mySendGen;
+        }
         let initialStartSettledOk = false;
         let initialStartSettledByCancel = false;
         try {
           const resp = await host.request<TurnStartResponse>(Method.TurnStart, turnParams, {
             ...criticalThreadRpcOptions(Method.TurnStart),
+            ...(review && { existingProcess: originalProcess, beforeDispatch: (process: object) => {
+              assertCurrentHost('review turn/start write');
+              if (written || mySendGen !== sendGeneration || threadId !== review.threadId ||
+                  process !== originalProcess || sendOpts?.signal?.aborted)
+                throw new Error('Live review dispatch expired');
+              review.check();
+              written = true;
+            } }),
           });
+          if (review && written && threadId === review.threadId) {
+            receiptTurn = resp.turn?.id;
+            if (typeof receiptTurn !== 'string' || !receiptTurn.trim()) throw new Error('Live review start returned no turn ID');
+            if (receiptTurn && earlyReceipts.has(receiptTurn)) nativeReceipt?.resolve(earlyReceipts.get(receiptTurn)!);
+          }
           markTurnConfigAccepted();
           adoptUnidentifiedDeadTurn(resp, initialStartSeq);
           isolateCancelledTurnStart(resp, sendOpts, 'after turn/start');
@@ -13136,7 +13354,7 @@ assertRouteCurrent();
           if (isLocalAcceptBoundaryError(e)) {
             throw e;
           }
-          if (/thread not found/i.test(String(e))) {
+          if (!review && /thread not found/i.test(String(e))) {
             log.info('turn/start hit "thread not found" — daemon likely restarted, attempting thread/resume + retry', {
               threadId,
             });
@@ -13238,6 +13456,8 @@ assertRouteCurrent();
           ) {
             overloadRetry.pendingAutomaticRecovery = null;
           }
+          if (reviewGeneration === mySendGen) reviewGeneration = undefined;
+          if ((!initialStartSettledOk || !receiptTurn) && reviewEvent === observeReview) reviewEvent = undefined;
           endTurnStart(initialStartSeq);
           pendingTurnStartPlanMode = null;
           flushDeferredTerminalTurnCompletionsIfIdle();
@@ -13279,6 +13499,15 @@ assertRouteCurrent();
             throw new Error(`Codex turn/start failed: ${String(finalErr)}`);
           }
         }
+        if (review && receiptTurn && nativeReceipt) {
+          try {
+            const deadline = AbortSignal.timeout(30_000);
+            const signal = sendOpts?.signal ? AbortSignal.any([sendOpts.signal, deadline]) : deadline;
+            if (await awaitCodexRouteSelection(nativeReceipt.promise, signal)) review.received(receiptTurn);
+          } finally {
+            if (reviewEvent === observeReview) reviewEvent = undefined;
+          }
+        }
         if (rejectClosedOrCancelledSend(sendOpts, 'before resolving send')) {
           return;
         }
@@ -13317,6 +13546,7 @@ assertRouteCurrent();
         );
         let steerRpc: Promise<unknown>;
         try {
+          reviewEvent?.(threadId, steeredTurnId, 'steer', input);
           steerRpc = host.request(Method.TurnSteer, {
             threadId,
             input,
@@ -13428,6 +13658,7 @@ assertRouteCurrent();
               reconnectStallTimer,
               reconnectStallRemainingMs,
               reconnectStallSliceStartedAt,
+              reconnectWatchdogNow,
             )
           : null;
         const reconnectGenerationAtStop = reconnectStallTurnGeneration;
@@ -13601,6 +13832,84 @@ assertRouteCurrent();
         threadId,
         serverName,
       ),
+
+      syncMcpServers: async (syncOpts?: { signal?: AbortSignal }) => {
+        if (closed || hardReadOnly || reviewMode || hosted || opts.remoteHostId || opts[LOCAL_AGENT_CLIENT]) {
+          return { status: 'unsupported' };
+        }
+        if (!isCurrentHost()) {
+          return { status: 'requires-recycle' };
+        }
+        if (computeCodexHostProvidersFingerprint() !== startupHostMcpProvidersFingerprint) {
+          return { status: 'requires-recycle' };
+        }
+        const nextDisabledBuiltinPluginIds = resolveLiveDisabledBuiltinPluginIds();
+        const prevDisabledSet = new Set(appliedDisabledBuiltinPluginIds ?? []);
+        const nextDisabledSet = new Set(nextDisabledBuiltinPluginIds ?? []);
+        const newlyEnabledPluginIds = nextDisabledBuiltinPluginIds !== null
+          ? [...prevDisabledSet].filter((id) => !nextDisabledSet.has(id)).sort()
+          : [];
+        const newlyDisabledPluginIds = nextDisabledBuiltinPluginIds !== null
+          ? [...nextDisabledSet].filter((id) => !prevDisabledSet.has(id)).sort()
+          : [];
+        const disabledPolicyChanged = nextDisabledBuiltinPluginIds !== null
+          && (newlyEnabledPluginIds.length > 0 || newlyDisabledPluginIds.length > 0);
+        const probeVendorOptions = disabledPolicyChanged && nextDisabledBuiltinPluginIds !== null
+          ? { ...vo, __cindyDisabledBuiltinPluginIds: nextDisabledBuiltinPluginIds }
+          : vo;
+        const nextConfig = {
+          ...(hardReadOnly ? {} : readSessionMcpConfig(probeVendorOptions)),
+          ...capabilityRoutingConfig,
+          ...customProviderThreadConfig,
+        };
+        const nextFingerprints = extractCodexSessionMcpFingerprints(nextConfig);
+        const diff = diffMcpFingerprints(appliedSessionMcpFingerprints, nextFingerprints);
+        if (!diff.changed && !disabledPolicyChanged) {
+          return { status: 'unchanged' };
+        }
+        const applyBridgeDisabledPolicy = (): void => {
+          if (!disabledPolicyChanged || nextDisabledBuiltinPluginIds === null) return;
+          vo.__cindyDisabledBuiltinPluginIds = nextDisabledBuiltinPluginIds;
+          appliedDisabledBuiltinPluginIds = nextDisabledBuiltinPluginIds;
+          registerRootCodexMcpContext({ refreshDisabledPolicy: true });
+          for (const descendantThreadId of descendantMcpThreadIds) {
+            registerCodexMcpContext(descendantThreadId, 'descendant', { refreshDisabledPolicy: true });
+          }
+        };
+        if (!diff.changed) {
+          applyBridgeDisabledPolicy();
+          return {
+            status: 'synced',
+            added: newlyEnabledPluginIds,
+            removed: newlyDisabledPluginIds,
+            updated: [],
+          };
+        }
+        if (manualCompact || !threadMayHaveRollout) {
+          return { status: 'requires-recycle' };
+        }
+        const hadPrevDisabledPolicy = Object.prototype.hasOwnProperty.call(vo, '__cindyDisabledBuiltinPluginIds');
+        const prevDisabledPolicy = vo.__cindyDisabledBuiltinPluginIds;
+        if (disabledPolicyChanged && nextDisabledBuiltinPluginIds !== null) {
+          vo.__cindyDisabledBuiltinPluginIds = nextDisabledBuiltinPluginIds;
+        }
+        try {
+          const refresh = ensureContextLimitForNextTurn(syncOpts?.signal, true, false);
+          if (refresh) await refresh;
+        } catch {
+          if (hadPrevDisabledPolicy) vo.__cindyDisabledBuiltinPluginIds = prevDisabledPolicy;
+          else delete vo.__cindyDisabledBuiltinPluginIds;
+          return { status: 'requires-recycle' };
+        }
+        appliedSessionMcpFingerprints = nextFingerprints;
+        applyBridgeDisabledPolicy();
+        return {
+          status: 'synced',
+          added: [...new Set([...diff.added, ...newlyEnabledPluginIds])],
+          removed: [...new Set([...diff.removed, ...newlyDisabledPluginIds])],
+          updated: diff.updated,
+        };
+      },
 
       getUsageSnapshot(): UsageSnapshot {
         return liveUsageSnapshot();
@@ -14195,6 +14504,10 @@ assertRouteCurrent();
   }
 
   async forkSdkSession(opts: ForkSdkSessionOptions): Promise<ForkSdkSessionResult> {
+    const writer = opts.localStripWriter;
+    if (writer && (!opts.stripEncryptedReasoning || opts.hostedGuestHome || opts.remoteHostId || opts.tailTurnsToDrop))
+      throw new Error('Local strip writer requires a local untrimmed fork');
+    writer?.assertCurrent();
     const nativeSubscriptionAccount = opts[NATIVE_SUBSCRIPTION_ACCOUNT];
     nativeSubscriptionAccount?.assertCurrent();
     const log = this.deps.logger.child('codex/fork');
@@ -14357,12 +14670,23 @@ assertRouteCurrent();
               ...(guestForkConfig ? { config: guestForkConfig } : {}),
             };
             stage = 'thread-fork';
-            const resp = await host.request<ThreadForkResponse>(Method.ThreadFork, params, {
+            const requestFork = (forkParams: ThreadForkParams) => host.request<ThreadForkResponse>(Method.ThreadFork, forkParams, {
               beforeDispatch: () => {
                 forkRouteSignal.throwIfAborted();
                 if (!selection.isCurrent()) throw new CodexRouteSelectionChangedError();
+                writer?.assertCurrent();
                 forkDispatched = true;
               },
+            });
+            const resp = await requestFork(params).catch((error: unknown) => {
+              if (!opts.workingDir || !supportsCodexReadonlyReferenceDirs(initResp.userAgent)
+                || !(error instanceof AppServerResponseError) || error.code !== -32600
+                || !error.message.includes(`Could not load saved permission profile \`${READONLY_REFERENCES_PERMISSION_PROFILE}\``)
+                || !error.message.includes('default_permissions requires a `[permissions]` table')) throw error;
+              return requestFork({
+                ...params,
+                config: { ...params.config, ...readonlyReferencesConfig(opts.workingDir) },
+              });
             });
             return { host, resp, initResp, usedNativeForkAnchor };
           } catch (error) {
@@ -14381,6 +14705,17 @@ assertRouteCurrent();
         }
       })();
       let newSdkSessionId = resp.thread.id;
+      let owned: Awaited<ReturnType<typeof bindCodexForkRollout>> | undefined;
+      if (writer) {
+        createdThreadIds.add(newSdkSessionId);
+        if (!forkCodexHome || !newSdkSessionId || newSdkSessionId === opts.sourceSdkSessionId)
+          throw new Error('Missing local fork identity');
+        const file = typeof resp.thread.path === 'string' ? resp.thread.path
+          : await this.findRolloutPath(newSdkSessionId, undefined, forkCodexHome);
+        owned = await bindCodexForkRollout(file, newSdkSessionId, forkCodexHome);
+        writer.registerRollout(owned);
+        writer.assertCurrent();
+      }
       if (forkCodexHome && typeof resp.thread.path === 'string') {
         await this.deps.recordCodexThreadLocation?.(newSdkSessionId, forkSqliteHome ?? forkCodexHome, resp.thread.path);
       }
@@ -14413,8 +14748,9 @@ assertRouteCurrent();
         stage = 'host-retire';
         await retireForkHost(true);
         stage = 'child-sanitize';
-        const childRolloutPath = await this.findRolloutPath(newSdkSessionId, undefined, forkCodexHome);
-        const sanitizeStats = await sanitizeCodexForkRolloutFileInPlace(childRolloutPath);
+        const childRolloutPath = owned?.file ?? await this.findRolloutPath(newSdkSessionId, undefined, forkCodexHome);
+        const sanitizeStats = await sanitizeCodexForkRolloutFileInPlace(childRolloutPath,
+          owned && writer ? { localWrite: { child: owned, assertCurrent: writer.assertCurrent } } : undefined);
         log.info('fork child rollout sanitized', {
           newSdkSessionId,
           unsafeLines: sanitizeStats.unsafeLines,
@@ -14511,6 +14847,7 @@ assertRouteCurrent();
     for (const key of this.hosts.keys()) {
       this.hostGenerations.set(key, (this.hostGenerations.get(key) ?? 0) + 1);
     }
+    for (const key of this.idleOperationTimers.keys()) this.cancelIdleOperationRetirement(key);
     this.hosts.clear();
     this.hostPromises.clear();
     this.hostCredentialModes.clear();
@@ -14596,6 +14933,7 @@ assertRouteCurrent();
   }
 
   private beginHostRetirement(key: string, host: AppServerHost, reason: string): Promise<void> {
+    this.cancelIdleOperationRetirement(key);
     const existing = this.retiringHosts.get(key);
     if (existing?.host === host && existing.promise) return existing.promise;
     const entry = existing?.host === host ? existing : {
@@ -14660,7 +14998,7 @@ assertRouteCurrent();
       const host = this.hosts.get(key);
       const activeUseCount = (host
         ? this.hostActiveUseCount(key, host)
-        : (this.hostSessionBindingLeases.get(key) ?? 0))
+        : (this.hostSessionBindingLeases.get(key)?.count ?? 0))
         + (this.hostPromises.has(key) ? 1 : 0);
       if (activeUseCount > 0) {
         throw new Error(
@@ -14697,7 +15035,7 @@ assertRouteCurrent();
     const host = this.hosts.get(key);
     const activeUseCount = host
       ? this.hostActiveUseCount(key, host)
-      : (this.hostSessionBindingLeases.get(key) ?? 0);
+      : (this.hostSessionBindingLeases.get(key)?.count ?? 0);
     if (opts.failIfActive && activeUseCount > 0) {
       throw new Error(
         `Cannot restart local Codex host while ${activeUseCount} active Codex session(s) are attached`,
@@ -14821,7 +15159,10 @@ assertRouteCurrent();
           }
           return key;
         } finally {
-          if (this.hostGenerations.get(key) === generation) release();
+          release();
+          if (this.hostGenerations.get(key) === generation) {
+            this.scheduleIdleOperationRetirement(key, host);
+          }
         }
       }));
       log.info('setMemory ◀ pushed to app-server, hot-reloaded all live threads');
@@ -14837,11 +15178,12 @@ assertRouteCurrent();
     }
   }
 
-  async resetMemory(): Promise<MemoryResetResult> {
+  async resetMemory(assertCurrent?: () => void): Promise<MemoryResetResult> {
     const log = this.deps.logger.child('codex/resetMemory');
     log.info('resetMemory ▶');
     return this.withHostOperation(() => this.getUtilityHost(), async (host) => {
-      await host.request(Method.MemoryReset, {});
+      assertCurrent?.();
+      await host.request(Method.MemoryReset, {}, { beforeDispatch: assertCurrent });
       log.info('resetMemory ◀ ok');
       return {};
     });
