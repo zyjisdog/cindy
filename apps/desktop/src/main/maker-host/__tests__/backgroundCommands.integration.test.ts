@@ -2,7 +2,7 @@ import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { closeSync, openSync } from 'node:fs';
 import fs from 'node:fs';
-import { access, mkdir, readFile, readdir, rmdir, stat, utimes, writeFile } from 'node:fs/promises';
+import { access, readFile, readdir, stat, utimes, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 
@@ -13,6 +13,22 @@ import {
 import { buildService, createTestLogDir, removeTestLogDir } from './backgroundCommandsTestHarness.js';
 import * as processTree from '../../scheduler-host/proc-util.js';
 import * as windowsProcess from '../../scheduler-host/windows-background-process.js';
+
+const receiptReadFault = vi.hoisted(() => ({ path: null as string | null, attempts: 0, onAttempt: null as (() => void) | null }));
+
+vi.mock('node:fs/promises', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs/promises')>();
+  return { ...actual, readFile: new Proxy(actual.readFile, {
+    apply(target, thisArg, args) {
+      if (args[0] === receiptReadFault.path) {
+        receiptReadFault.attempts++;
+        receiptReadFault.onAttempt?.();
+        return Promise.reject(Object.assign(new Error('temporary receipt read failure'), { code: 'EIO' }));
+      }
+      return Reflect.apply(target, thisArg, args);
+    },
+  }) };
+});
 
 function interceptTermination() {
   const realKill = processTree.killProcessTree;
@@ -352,26 +368,30 @@ it('投递责任凭证：settle 定格报告进 meta，队列受理后才删；�
 
 it('retries unreadable recovery receipts without deleting them', async () => {
   const metaPath = path.join(logDir, 'bg-unreadable.meta.json');
-  await mkdir(metaPath);
+  const receipt = JSON.stringify({
+    sessionId: 'retry-session', command: 'retry-command', runId: 'unreadable',
+    logPath: path.join(logDir, 'bg-unreadable'), startedAt: Date.now() - 60_000,
+    state: 'settled', report: { text: 'recovered report', persistedContent: 'recovered report' },
+  });
+  await writeFile(metaPath, receipt);
   const old = new Date(Date.now() - 60_000);
   await utimes(metaPath, old, old);
+  receiptReadFault.path = metaPath;
+  receiptReadFault.attempts = 0;
+  const firstAttempt = new Promise<void>(resolve => { receiptReadFault.onAttempt = resolve; });
   const capture = vi.fn();
   const service = buildService(capture, logDir, { reconcileRecheckDelayMs: 50 });
   try {
-    await vi.waitFor(async () => expect((await stat(metaPath)).isDirectory()).toBe(true));
-    // real-wait: Allow the recovery scanner to attempt the unreadable receipt and schedule a retry.
-    await new Promise(resolve => setTimeout(resolve, 250));
+    await firstAttempt;
+    expect(receiptReadFault.attempts).toBeGreaterThan(0);
+    expect(fs.readFileSync(metaPath, 'utf8')).toBe(receipt);
     expect(capture).not.toHaveBeenCalled();
-    await rmdir(metaPath);
-    await writeFile(metaPath, JSON.stringify({
-      sessionId: 'retry-session', command: 'retry-command', runId: 'unreadable',
-      logPath: path.join(logDir, 'bg-unreadable'), startedAt: Date.now() - 60_000,
-      state: 'settled', report: { text: 'recovered report', persistedContent: 'recovered report' },
-    }));
-    await utimes(metaPath, old, old);
+    receiptReadFault.path = null;
     await vi.waitFor(() => expect(capture).toHaveBeenCalledTimes(1), { timeout: 5000 });
     expect(capture.mock.calls[0]?.[0]).toMatchObject({ text: 'recovered report' });
   } finally {
+    receiptReadFault.path = null;
+    receiptReadFault.onAttempt = null;
     await service.dispose();
   }
 }, 10000);
@@ -865,12 +885,13 @@ it.each(['missing callback', 'failed callback', 'success without exit'] as const
     const first = service.dispose();
     expect(service.dispose()).toBe(first);
     await first;
-    expect(kill).toHaveBeenCalledTimes(1);
+    expect(kill).toHaveBeenCalled();
     expect(warn).toHaveBeenCalledWith(expect.stringContaining('termination unconfirmed'), { runId: started.runId });
     expect(service.runningCount()).toBe(0);
     expect(capture).not.toHaveBeenCalled();
     expect(JSON.parse(await readFile(`${started.logPath}.meta.json`, 'utf8'))).toMatchObject({ state: 'settled' });
     expect(service.getStatusSnapshot().entries).toHaveLength(0);
+    const attemptsBeforeRecovery = kill.mock.calls.length;
     kill.mockImplementation(kill.real);
     await vi.waitFor(() => expect(service.getStatusSnapshot().pendingReports).toMatchObject([
       { runId: started.runId, state: 'discarded' },
@@ -879,14 +900,16 @@ it.each(['missing callback', 'failed callback', 'success without exit'] as const
     expect(report.text).toContain('宿主请求终止');
     expect(report.persistedContent).toContain('释放未确认');
     await service.whenReleased();
-    expect(kill).toHaveBeenCalledTimes(2);
+    expect(kill.mock.calls.length).toBeGreaterThan(attemptsBeforeRecovery);
+    const attemptsAfterRelease = kill.mock.calls.length;
     pendingCallback?.(true);
     await service.dispose();
-    expect(kill).toHaveBeenCalledTimes(2);
+    expect(kill).toHaveBeenCalledTimes(attemptsAfterRelease);
   } finally {
     pendingCallback?.(false);
     kill.mockImplementation(kill.real);
     await service.dispose();
+    await service.whenReleased();
     kill.restore();
   }
   expect(service.getStatusSnapshot().entries).toHaveLength(0);

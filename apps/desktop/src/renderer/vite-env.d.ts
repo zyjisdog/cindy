@@ -8383,7 +8383,7 @@ interface ElectronAPI {
       update: (id: string, patch: unknown) => Promise<unknown>;
       delete: (id: string) => Promise<void>;
       pause: (id: string) => Promise<unknown>;
-      resume: (id: string) => Promise<unknown>;
+      resume: (id: string, expected?: unknown) => Promise<unknown>;
       runNow: (id: string) => Promise<{ runId: string }>;
       residentStatus: (id: string) => Promise<import('@cindy/maker-shared/resident-executor').ResidentExecutorStatus>;
       residentLog: (id: string) => Promise<{
