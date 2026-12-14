@@ -594,6 +594,9 @@ import {
 } from './database-size-warning-settings';
 import { createDatabaseSizeWarningSettingsWatcher } from './database-size-warning-settings-watcher.js';
 import { registerHostSettingsIpc } from './host-settings/ipc.js';
+import { registerPersonalizationIpc } from './host-settings/personalization-ipc.js';
+import { configureDelegatedPersonalization } from './host-settings/personalization.js';
+import { createDelegatedPersonalization } from './host-settings/personalization-host-client.js';
 import { markCloudLoginWindow } from './cloud-settings-client/login-window-registry.js';
 import { cloudInstancesEnabled, cloudWindowArguments } from './cloud-settings-client/enabled.js';
 import { cloudLoginWindowLifecycle, registerCloudSettingsClientIpc } from './cloud-settings-client/runtime.js';
@@ -1897,6 +1900,10 @@ function installHostClientMode(): boolean {
     log: (message, meta) => hostIpcLog.warn(message, meta ?? {}),
   });
   hostManagementIpcProxy = ipcProxy;
+  if (getInstanceConfig()) configureDelegatedPersonalization(createDelegatedPersonalization(
+    ipcProxy, projectWindowOwnerStamp,
+    () => isAppSessionBoundaryPending() || authManager.getAuthState().ownerBoundaryPending === true,
+  ));
   const gitWatchClient = createHostGitWatchClient(ipcProxy, projectWindowOwnerStamp, () => eventBridge.reconnect());
   const pinnedCardMode = createPinnedCardModeRelay({
     send: async enabled => {
@@ -2380,6 +2387,14 @@ function installHostClientMode(): boolean {
       }
     },
     onPluginPush: (channel, payload, ownerStamp) => {
+      if (channel === 'personalization:changed') {
+        if (payload !== null || isAppSessionBoundaryPending() || authManager.getAuthState().ownerBoundaryPending
+          || !matchesHostIpcOwnerStamp(ownerStamp, projectWindowOwnerStamp())) return;
+        for (const win of BrowserWindow.getAllWindows()) {
+          if (isTrustedAppRendererWindow(win)) win.webContents.send(channel, ownerStamp);
+        }
+        return;
+      }
       const currentOwner = () => isAppSessionBoundaryPending() || authManager.getAuthState().ownerBoundaryPending
         ? null : projectWindowOwnerStamp();
       if (isHostPreferencePush(channel)) {
@@ -5950,6 +5965,7 @@ function parseOptionalDeviceLinkDeviceId(value: unknown): string | null | undefi
 }
 
 const registerIpcHandlers = () => {
+  if (!hostClientMode) registerPersonalizationIpc();
   if (getInstanceConfig()) {
     configureAdditionalSettingsRuntime({
       chatEmbedding: {
