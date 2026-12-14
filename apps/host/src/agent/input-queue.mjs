@@ -52,6 +52,7 @@ import { isSessionErrorSuppressed } from '../../../desktop/src/main/maker-ipc/se
 import { createIpcError } from '../../../desktop/src/shared/ipc-errors.ts';
 import { parseOrcaRemoteLead } from '../../../desktop/src/shared/orcaRemoteWorker.ts';
 import { hasInputDeliveryCancellation, inheritSnapshotLoadedDbClient, readInputDeliveryReceipts, saveCancelledInputDelivery } from '../../../desktop/src/main/localDb/agentInputQueueSnapshots.ts';
+import { cancelHookQueueDelivery } from '../../../desktop/src/main/hook-control/queueCancellation.ts';
 import { readUnsentInputMutation } from '@cindy/device-link';
 import { sanitizeSourceMessageClientId } from '@cindy/maker-shared/message-source';
 import { readExpectedTailRecoveryId } from '@cindy/maker-shared/agent-input-projection';
@@ -826,6 +827,15 @@ export function createInputQueue(deps) {
         assertTaskNotBeingRemoved(id);
       }
       if (state.persistenceError) throwIpcError('PRECONDITION_FAILED', 'Resume the queue before editing after a writer change');
+    }
+    function editPendingQueue(id, edit) {
+      const checkWriter = captureQueueWriter();
+      return command(id, async (state, admission) => {
+        await awaitPreviousWriterSnapshot(id, state, admission, checkWriter);
+        checkWriter?.();
+        refuseWhileHeld();
+        return edit();
+      });
     }
     async function mutate(id, fn, boundary, readAfterUnlock = false) {
       return command(id, async (state, admission) => {
@@ -2240,18 +2250,10 @@ export function createInputQueue(deps) {
       },
       acquirePendingEdit(id, clientId, holder, expected) {
         if (!deps.persistQueueSnapshot || !deps.loadQueueSnapshot) throw new Error('Queue edit persistence unavailable');
-        return command(id, async (state, admission) => {
-          await awaitPreviousWriterSnapshot(id, state, admission);
-          refuseWhileHeld();
-          return coordinator.acquirePendingEdit(id, clientId, holder, expected);
-        });
+        return editPendingQueue(id, () => coordinator.acquirePendingEdit(id, clientId, holder, expected));
       },
       confirmPendingEdit(id, clientId, handle, savedText) {
-        return command(id, async (state, admission) => {
-          await awaitPreviousWriterSnapshot(id, state, admission);
-          refuseWhileHeld();
-          return coordinator.confirmPendingEdit(id, clientId, handle, savedText);
-        });
+        return editPendingQueue(id, () => coordinator.confirmPendingEdit(id, clientId, handle, savedText));
       },
       moveLocal(id, clientId, index, opts, check) {
         return editLocalQueue(id, opts, check, () => coordinator.move(id, clientId, index));
@@ -2597,6 +2599,14 @@ export function createInputQueue(deps) {
         }));
         const errors = settled.filter(result => result.status === 'rejected').map(result => result.reason);
         if (errors.length) throw new AggregateError(errors, 'Failed to drain task persistence');
+      },
+      hasHookQueuedInput(id, clientId) {
+        assertCurrent();
+        return !coordinator.isQueueRestored(id) || coordinator.hasPendingQueueItem(id, clientId);
+      },
+      cancelHookQueuedInput(id, clientId, assertOwnerCurrent) {
+        const check = () => { assertOwnerCurrent(); assertCurrent(); };
+        return cancelHookQueueDelivery(id, clientId, check, () => coordinator.remove(id, clientId), () => flushed(id));
       },
       flushQueueSnapshots: id => flushed(id).catch(() => undefined),
       setCurrentTurnNotification(sessionId, mode) {

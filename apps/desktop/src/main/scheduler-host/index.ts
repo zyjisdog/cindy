@@ -63,6 +63,7 @@ export interface SchedulerHostRuntime<Deps extends SchedulerHostStartDeps> {
   ensureResidentExecutor?: ScheduleRunner['ensureResidentExecutor'];
   releaseResidentExecutor?: ScheduleRunner['releaseResidentExecutor'];
   refreshResidentSchedule?: ScheduleRunner['refreshResidentSchedule'];
+  fenceResidentScheduleUpdate?: ScheduleRunner['fenceResidentScheduleUpdate'];
   wrapInterruptedRunner?(runner: ScheduleRunner): ScheduleRunner;
   automationAccount?: Parameters<typeof withPluginAutomationHost>[1];
   captureFireContext?: () => () => void;
@@ -258,6 +259,7 @@ export function createSchedulerHost<Deps extends SchedulerHostStartDeps>(runtime
       ...(runtime.ensureResidentExecutor ? { ensureResidentExecutor: runtime.ensureResidentExecutor } : {}),
       ...(runtime.releaseResidentExecutor ? { releaseResidentExecutor: runtime.releaseResidentExecutor } : {}),
       ...(runtime.refreshResidentSchedule ? { refreshResidentSchedule: runtime.refreshResidentSchedule } : {}),
+      ...(runtime.fenceResidentScheduleUpdate ? { fenceResidentScheduleUpdate: runtime.fenceResidentScheduleUpdate } : {}),
     };
     const primaryGuard = withPluginAutomationHost(hookedBase, runtime.automationAccount);
     const runner = runtime.wrapRunner ? runtime.wrapRunner(primaryGuard) : primaryGuard;

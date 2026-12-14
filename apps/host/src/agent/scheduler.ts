@@ -1,6 +1,7 @@
 import { isTeammateProjectPath } from '@cindy/maker-shared/teammate-project';
 import { runRegisteredProject } from './import-project-dispatch.js';
 import { readAtResourceRootGrants } from '../../../desktop/src/main/projectDirectoryStore.js';
+import { ownerScopedPath } from '../../../desktop/src/main/ownerContext.js';
 import { currentTemplateWrite, type TemplateAuthority } from '../../../desktop/src/main/maker-ipc/scheduleTemplateCreateCore.js';
 import { listRegisteredProjectPaths } from '../../../desktop/src/main/localDb/ipc/recentWorkdirsCore.js';
 import { requireString } from '../../../desktop/src/main/utils/ipcValidate.js';
@@ -17,6 +18,7 @@ import { formatScheduleUnsupportedMessage } from '@cindy/maker-shared/schedule-e
 import type { SchedulerMcpDeps } from '@cindy/mcps';
 import { BUILTIN_TEMPLATES, resolveResidentConfig, type CreateScheduleInput, type Schedule, type ScheduleRunner, type SchedulerEvent } from '@cindy/maker-scheduler';
 import { createSchedulerHost, type SchedulerHostStartDeps } from '../../../desktop/src/main/scheduler-host/index.js';
+import { restartResidentExecutor } from '../../../desktop/src/main/scheduler-host/resident-control.js';
 import { MakerScheduleRunner, ScheduledFireDeferredError, type SchedulerRunnerRuntime } from '../../../desktop/src/main/scheduler-host/runner.js';
 import { ResidentSupervisor } from '../../../desktop/src/main/scheduler-host/resident-supervisor.js';
 import { ResidentScriptExecutor } from '../../../desktop/src/main/scheduler-host/resident-script-runner.js';
@@ -325,6 +327,7 @@ export function createHostScheduler(ports: HostSchedulerPorts) {
             ports.workingDirectory.recoverMissingWorkingDir(sessionId, workingDir, { assertWritable })),
       });
       const notifier = { async notify() {} };
+      const residentReceiptDir = process.platform === 'win32' ? ownerScopedPath('automation-state', 'resident-release') : undefined;
       const leaseStore = new DrizzleResidentLeaseStore(deps.getDb);
       const broker = typeof ports.scriptBroker === 'function' ? ports.scriptBroker(leaseStore) : ports.scriptBroker;
       const scriptRunner = new ScriptScheduleRunner({
@@ -357,14 +360,20 @@ export function createHostScheduler(ports: HostSchedulerPorts) {
           signal.throwIfAborted();
           return blocked;
         },
-        createExecutor: options => new ResidentScriptExecutor({ ...options, windowsProcessJobAddon: hostRuntimeLayout().windowsProcessJobAddon ?? undefined,
-          posixScopeLauncher: hostRuntimeLayout().posixScopeLauncher ?? undefined }),
+        createExecutor: options => new ResidentScriptExecutor({ ...options,
+          windowsProcessJobAddon: hostRuntimeLayout().windowsProcessJobAddon ?? undefined,
+          posixScopeLauncher: hostRuntimeLayout().posixScopeLauncher ?? undefined,
+          posixResidentOwner: hostRuntimeLayout().posixResidentOwner ?? undefined }),
         leaseStore,
+        ...(residentReceiptDir ? { nativeScope: {
+          executable: hostRuntimeLayout().windowsResidentOwner!,
+          receiptDirectory: residentReceiptDir,
+        } } : {}),
         logger: deps.logger,
         isPassive: () => stopping || !!ports.profileHold(),
-        callCapability: ({ schedule, generation, runId, method, params }) => {
+        callCapability: ({ schedule, generation, runId, signal, method, params }) => {
           assertFireWritable();
-          return broker.call({ method, params }, new Set(schedule.scriptConfig?.capabilities ?? []), { schedule, generation, runId });
+          return broker.call({ method, params }, new Set(schedule.scriptConfig?.capabilities ?? []), { schedule, generation, runId, signal });
         },
         finalizeCapabilityCalls: runId => broker.finalizeActiveCalls?.(runId),
         expireSchedule: async schedule => {
@@ -536,6 +545,7 @@ export function createHostScheduler(ports: HostSchedulerPorts) {
     },
     releaseResidentExecutor: input => residentSupervisor!.release(input),
     refreshResidentSchedule: schedule => residentSupervisor?.refreshSchedule(schedule),
+    fenceResidentScheduleUpdate: schedule => residentSupervisor!.fenceScheduleUpdate(schedule),
     createBackgroundInterval: createScheduleBackgroundInterval,
     runInBackground: work =>
       runOutsideScheduleCallContext(() =>
@@ -746,6 +756,7 @@ export function createHostScheduler(ports: HostSchedulerPorts) {
       }
     };
   const sharedOperations = createScheduleOperations({
+    getResidentSupervisor: () => residentSupervisor,
     withScheduler: createWithScheduler(true),
     isRemoteInvoke: () => true,
     captureRequestGuard: captureScheduledOwnerGuard,
@@ -757,6 +768,7 @@ export function createHostScheduler(ports: HostSchedulerPorts) {
     const withScheduler = createWithScheduler(enforceHold);
     const getService = () => ports.getGroupChatService?.();
     const local = createScheduleOperations({
+      getResidentSupervisor: () => residentSupervisor,
       withScheduler,
       isRemoteInvoke: () => false,
       captureRequestGuard: captureScheduledOwnerGuard,
@@ -861,9 +873,13 @@ export function createHostScheduler(ports: HostSchedulerPorts) {
     },
     mcp: {
       getScheduler, listModels, supportsScheduleDesktopNotification, hookScript,
+      residentExecutor: {
+        statusFor: id => residentSupervisor?.statusFor(id) ?? null,
+        restart: schedule => restartResidentExecutor(getScheduler(), schedule.id, () => residentSupervisor),
+      },
       ...(ports.provisionDedicatedSession ? { provisionDedicatedSession: ports.provisionDedicatedSession } : {}),
     } satisfies
-      Pick<SchedulerMcpDeps, 'getScheduler' | 'listModels' | 'supportsScheduleDesktopNotification' | 'hookScript' | 'provisionDedicatedSession'>,
+      Pick<SchedulerMcpDeps, 'getScheduler' | 'listModels' | 'supportsScheduleDesktopNotification' | 'hookScript' | 'provisionDedicatedSession' | 'residentExecutor'>,
     resumeInterruptedScheduleRun(sessionId: string, enqueuePrompt: Parameters<typeof host.resumeInterruptedScheduleRun>[1]) {
       if (stopping || !host.getSchedulerIfInitialized()) return null;
       assertActive();

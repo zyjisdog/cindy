@@ -13,8 +13,20 @@ export function schedulerFailureDetail(message: string): string {
     .replace(/\s+/g, ' ').trim().slice(0, 1024);
 }
 
+export async function prepareQueuedPromptSnapshot(
+  snapshots: Pick<GitSnapshotCoordinator, 'onTurnStart'> | null | undefined,
+  sessionId: string, item: AgentInputQueuedMessage, signal?: AbortSignal, runSignal?: AbortSignal,
+): Promise<void> {
+  const effectiveSignal = runSignal && signal ? AbortSignal.any([signal, runSignal]) : signal;
+  const anchor = typeof item.clientId === 'string' && item.clientId.length > 0 ? item.clientId : undefined;
+  await (anchor
+    ? snapshots?.onTurnStart(sessionId, effectiveSignal, { anchor })
+    : snapshots?.onTurnStart(sessionId, effectiveSignal));
+}
+
 export interface SchedulerQueuedPromptRequest {
   sessionId: string;
+  clientId?: string;
   inheritTargetPlanMode?: boolean;
   text: string;
   persistedContent: string;
@@ -27,10 +39,11 @@ export interface SchedulerQueuedPromptRequest {
   onAcceptedRollback?: () => void | Promise<void>;
   onAcceptedCommit?: () => void | Promise<void>;
   assertDispatchCurrent?: () => void;
+  findDeliveredClientId?: () => Promise<string | undefined>;
   onDiscarded?: () => void;
 }
 
-export type SchedulerEnqueueResult = { clientId: string; queuedBehindBusy?: boolean } | { duplicate: true } | { retry: true };
+export type SchedulerEnqueueResult = { clientId: string; queuedBehindBusy?: boolean } | { duplicate: true; duplicateClientId?: string } | { retry: true };
 
 export interface SchedulerQueueBridge {
   ensureQueueRestored(sessionId: string): Promise<boolean>;
@@ -118,9 +131,7 @@ export function createSchedulerQueueBridge<Meta>(deps: SchedulerQueueBridgeDeps<
     async prepareSnapshot(snapshots, sessionId, item, signal) {
       const entry = find(sessionId, item.clientId);
       const runSignal = entry?.queued ? entry.req.signal : undefined;
-      const effectiveSignal = runSignal && signal ? AbortSignal.any([signal, runSignal]) : signal;
-      const anchor = typeof item.clientId === 'string' && item.clientId.length > 0 ? item.clientId : undefined;
-      await (anchor ? snapshots?.onTurnStart(sessionId, effectiveSignal, { anchor }) : snapshots?.onTurnStart(sessionId, effectiveSignal));
+      await prepareQueuedPromptSnapshot(snapshots, sessionId, item, signal, runSignal);
     },
     onQueueAccepted(sessionId, clientId) {
       const entry = find(sessionId, clientId);
@@ -181,21 +192,26 @@ export function createSchedulerQueueBridge<Meta>(deps: SchedulerQueueBridgeDeps<
       if (!inputCoordinator.isQueueRestored(req.sessionId)) {
         return { retry: true as const };
       }
-      if (inputCoordinator.isQueuePaused(req.sessionId)) {
-        return { retry: true as const };
-      }
+      if (!req.findDeliveredClientId && inputCoordinator.isQueuePaused(req.sessionId)) return { retry: true as const };
+      const deliveredClientId = req.findDeliveredClientId ? await req.findDeliveredClientId() : undefined;
       req.assertDispatchCurrent?.();
+      if (deliveredClientId) return { duplicate: true as const, duplicateClientId: deliveredClientId };
+      let duplicateClientId: string | undefined;
       if (
         inputCoordinator.hasQueuedItemWhere(
           req.sessionId,
-          (item) =>
-            item.origin?.kind === 'scheduler' && item.origin.scheduleId === req.origin.scheduleId,
+          (item) => {
+            if (item.origin?.kind !== 'scheduler' || item.origin.scheduleId !== req.origin.scheduleId) return false;
+            duplicateClientId = item.clientId;
+            return true;
+          },
           { includeRecovery: true },
         )
       ) {
-        return { duplicate: true as const };
+        return { duplicate: true as const, ...(req.clientId && duplicateClientId ? { duplicateClientId } : {}) };
       }
-      const clientId = deps.createId();
+      if (inputCoordinator.isQueuePaused(req.sessionId)) return { retry: true as const };
+      const clientId = req.clientId ?? deps.createId();
       const queuedBehindBusy = deps.isSessionBusy(req.sessionId);
       const onAccepted = trackPrompt(clientId, req);
       try {

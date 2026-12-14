@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import type { MakerScheduleRunnerDeps } from '../runner.desktop';
 import type { StartSchedulerDeps } from '../index.desktop';
 import type { SchedulerOptions } from '@cindy/maker-scheduler';
@@ -119,6 +119,15 @@ vi.mock('../../model-groups/sessionStart.desktop.js', () => ({
 }));
 
 import { resetScheduler, startScheduler } from '../index.desktop';
+
+const originalResourcesPath = Object.getOwnPropertyDescriptor(process, 'resourcesPath');
+beforeAll(() => {
+  Object.defineProperty(process, 'resourcesPath', { value: join(tmpdir(), 'cindy-test-resources'), configurable: true });
+});
+afterAll(() => {
+  if (originalResourcesPath) Object.defineProperty(process, 'resourcesPath', originalResourcesPath);
+  else Reflect.deleteProperty(process, 'resourcesPath');
+});
 
 afterEach(async () => {
   await resetScheduler();

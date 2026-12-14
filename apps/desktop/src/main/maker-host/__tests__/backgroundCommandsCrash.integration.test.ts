@@ -10,6 +10,7 @@ import { expect, it, vi } from 'vitest';
 import { createBackgroundCommandService, type BackgroundCommandStartResult } from '../background-commands.js';
 import { createTestLogDir, removeTestLogDir, noopLogger } from './backgroundCommandsTestHarness.js';
 import { AgentInputCoordinator } from '../../maker-ipc/agent-input-coordinator.js';
+import { createBackgroundCommandInbox } from '../../maker-ipc/backgroundCommandInbox.js';
 import { createSchedulerQueueBridge } from '../../maker-ipc/schedulerQueueBridge.js';
 import {
   awaitAgentInputQueueSnapshotPersistence,
@@ -43,6 +44,7 @@ it.runIf(process.platform === 'win32')('kills an actual command tree on host cra
   let host: ChildProcess | undefined;
   let db: Database.Database | undefined;
   let service: ReturnType<typeof createBackgroundCommandService> | undefined;
+  let inbox: ReturnType<typeof createBackgroundCommandInbox> | undefined;
   let pids: number[] = [];
   try {
     await writeFile(childScript, `
@@ -89,9 +91,20 @@ it.runIf(process.platform === 'win32')('kills an actual command tree on host cra
     await vi.waitFor(() => expect(pids.filter(processAlive)).toEqual([]), { timeout: 15_000 });
 
     db = new Database(databasePath);
-    db.exec('CREATE TABLE agent_input_queue_snapshots (session_id TEXT PRIMARY KEY, payload TEXT NOT NULL, updated_at INTEGER, source TEXT, message_id TEXT, authority TEXT, phase TEXT, target_session_id TEXT, target_client_id TEXT)');
+    db.exec(`CREATE TABLE sessions (id TEXT PRIMARY KEY, cleared_at INTEGER, status TEXT DEFAULT 'active');
+      CREATE TABLE agent_input_queue_snapshots (session_id TEXT PRIMARY KEY REFERENCES sessions(id), payload TEXT NOT NULL, updated_at INTEGER NOT NULL);
+      CREATE TABLE messages (id TEXT, session_id TEXT, client_id TEXT, role TEXT, agent_meta TEXT, rewind_at INTEGER, created_at INTEGER, UNIQUE(session_id, client_id));
+      INSERT INTO sessions (id) VALUES ('${sessionId}');`);
+    for (const name of ['0179_task_inbox_ingress.sql', '0180_task_inbox_waits.sql', '0181_task_inbox_execution_terminals.sql', '0182_task_inbox_target_cleanup.sql']) {
+      db.exec(await readFile(new URL(`../../../../drizzle/${name}`, import.meta.url), 'utf8'));
+    }
     db.exec("CREATE TRIGGER fail_save BEFORE INSERT ON agent_input_queue_snapshots BEGIN SELECT RAISE(FAIL, 'snapshot temporarily unavailable'); END");
-    mocks.getDbClient.mockReturnValue({ drizzle: drizzle(db) });
+    const conn = db;
+    mocks.getDbClient.mockReturnValue({ drizzle: drizzle(conn),
+      query: async (sql: string, params: unknown[] = []) => conn.prepare(sql).all(...params),
+      queryOne: async (sql: string, params: unknown[] = []) => conn.prepare(sql).get(...params),
+      exec: async (sql: string, params: unknown[] = [], preSend?: () => void) => { preSend?.(); return conn.prepare(sql).run(...params); },
+    });
     const coordinator = new AgentInputCoordinator({
       isTurnRunning: () => true,
       hasPendingInteraction: () => false,
@@ -116,8 +129,6 @@ it.runIf(process.platform === 'win32')('kills an actual command tree on host cra
         status: 'active', title: null, userSendAt: null, workingDir: logDir, workspaceKind: null, providerId: null,
       }),
       createId: () => 'crash-report',
-      discardWatchers: new Map(),
-      preparations: new Map(),
       enqueue: async req => {
         const settings = { model: 'test', effort: 'medium', permissionMode: 'default', workingDir: logDir };
         coordinator.enqueue(req.targetSessionId, {
@@ -131,17 +142,15 @@ it.runIf(process.platform === 'win32')('kills an actual command tree on host cra
         });
       },
     });
+    inbox = createBackgroundCommandInbox({ authority: 'test', assertCurrent: () => {}, restoreArchived: async () => {},
+      enqueue: queue.enqueuePrompt, persist: async session => {
+        coordinator.retryQueueSnapshotPersistence(session);
+        await awaitAgentInputQueueSnapshotPersistence(session);
+      }, log: noopLogger,
+    });
     service = createBackgroundCommandService({
       resolveLogDir: () => logDir,
-      enqueueReport: async req => {
-        const result = await queue.enqueuePrompt(req);
-        if (!('retry' in result)) {
-          coordinator.retryQueueSnapshotPersistence(req.sessionId);
-          await awaitAgentInputQueueSnapshotPersistence(req.sessionId);
-          req.onSnapshotPersisted?.();
-        }
-        return result;
-      },
+      enqueueReport: inbox.retain,
       logger: noopLogger,
       reportRetryDelayMs: 50,
       reportRetryMaxDelayMs: 100,
@@ -157,6 +166,7 @@ it.runIf(process.platform === 'win32')('kills an actual command tree on host cra
       expect(await loadAgentInputQueueSnapshot(sessionId)).toHaveLength(1);
     }, { timeout: 15_000 });
     expect(service.runningCount()).toBe(0);
+    inbox.close();
     db.close();
     db = new Database(databasePath);
     mocks.getDbClient.mockReturnValue({ drizzle: drizzle(db) });
@@ -176,6 +186,7 @@ it.runIf(process.platform === 'win32')('kills an actual command tree on host cra
     }
     for (const pid of pids) if (processAlive(pid)) process.kill(pid, 'SIGKILL');
     await service?.dispose();
+    inbox?.close();
     db?.close();
     await removeTestLogDir(logDir);
   }

@@ -17,13 +17,14 @@ import path from 'node:path';
 import { spawnPosixScopedProcess } from '../scheduler-host/posix-scoped-process.js';
 import { spawnWindowsBackgroundProcess } from '../scheduler-host/windows-background-process.js';
 import { ownChildProcess, type ObservedProcess } from '../utils/process-observation.js';
-import { renameSyncWithRetry, stageExclusiveFileSync } from '../utils/atomicWriteFile.js';
+import { renameWithYieldingRetry, stageExclusiveFileSync } from '../utils/atomicWriteFile.js';
 import {
   isShellDesktopInputCommand,
   SHELL_DESKTOP_INPUT_DENIAL_CODE,
   SHELL_DESKTOP_INPUT_DENIAL_REASON,
 } from '@cindy/maker-core';
 import type { SchedulerQueuedPromptRequest } from '../maker-ipc/register.js';
+import type { InboxExecutionTerminalOutcome } from '../localDb/taskInboxIngress.js';
 
 export const BACKGROUND_COMMAND_MAX_MS = 24 * 60 * 60 * 1000;
 export const BACKGROUND_COMMAND_MAX_CONCURRENT = 8;
@@ -42,6 +43,7 @@ export const BACKGROUND_COMMAND_START_GRACE_MS = 3_000;
 
 export interface BackgroundCommandStartInput {
   sessionId: string;
+  sessionClearedAt?: number | null;
   sessionInstanceId?: string;
   command: string;
   shell?: BackgroundCommandShell;
@@ -143,8 +145,12 @@ type CommandExit = {
 };
 type ObservedExit = CommandExit & { outputCapped: boolean };
 type CompletedCommand = ObservedExit & { tail: string; treeUnconfirmed: boolean; hostKilled: boolean };
-type CommandReport = { text: string; persistedContent: string };
-type CommandIdentity = { sessionId: string; runId: string; command: string };
+type CommandReport = { text: string; persistedContent: string; terminalOutcome?: InboxExecutionTerminalOutcome };
+type CommandIdentity = { sessionId: string; runId: string; command: string; sessionClearedAt?: number | null };
+
+function isTerminalOutcome(value: unknown): value is InboxExecutionTerminalOutcome {
+  return value === 'completed' || value === 'failed' || value === 'timeout' || value === 'cancelled' || value === 'abnormal-exit' || value === 'observation-lost';
+}
 
 export type BackgroundCommandStartResult =
   | {
@@ -162,12 +168,17 @@ export type BackgroundCommandStartResult =
 
 export type BackgroundCommandReportRequest = SchedulerQueuedPromptRequest & {
   onSnapshotPersisted?: () => void;
+  commandPreview?: string;
+  terminalOutcome?: InboxExecutionTerminalOutcome;
+  sessionClearedAt?: number | null;
 };
 
 export interface BackgroundCommandServiceDeps {
   enqueueReport: (
     req: BackgroundCommandReportRequest,
   ) => Promise<{ clientId: string } | { duplicate: true } | { retry: true }>;
+  closeReportInbox?: () => void;
+  pendingReportStatus?: () => BackgroundCommandPendingReport[];
   resolveLogDir: () => string;
   reportRetryDelayMs?: number;
   reportRetryMaxDelayMs?: number;
@@ -186,6 +197,7 @@ export function createBackgroundCommandService(deps: BackgroundCommandServiceDep
     runId: string;
     sessionId: string;
     command: string;
+    sessionClearedAt?: number | null;
     startedAt: number;
     logPath: string;
     metaPath: string | null;
@@ -309,9 +321,18 @@ export function createBackgroundCommandService(deps: BackgroundCommandServiceDep
         ? `请以日志尾部判断成败：exit ${input.exit.code} 只说明进程怎么结束——0 也可能带着错误走完，非 0 也可能是预期结果。\n`
         : '') +
       `请根据结果继续推进任务；不需要用户决策时向用户简短汇报即可。`;
+    const observedExit = input.exit.code !== null || input.exit.signal !== null || input.exit.spawnError !== undefined;
+    const terminalOutcome: InboxExecutionTerminalOutcome = input.exit.hostTerminated || !observedExit
+      ? 'observation-lost'
+      : input.exit.hostKilled ? 'cancelled'
+        : input.exit.timedOut ? 'timeout'
+          : input.exit.spawnError || input.logTruncated ? 'failed'
+            : input.exit.signal ? 'abnormal-exit'
+              : input.exit.code === 0 ? 'completed' : 'failed';
     return {
       text,
       persistedContent: `${title} · ${status}${releaseUnconfirmed ? ' · 资源释放未确认' : ''} · ${duration} · ${digest} · ${shortHead}`,
+      ...(terminalOutcome ? { terminalOutcome } : {}),
     };
   }
 
@@ -327,6 +348,8 @@ export function createBackgroundCommandService(deps: BackgroundCommandServiceDep
     return deps.enqueueReport({
       sessionId: identity.sessionId,
       ...report,
+      ...(identity.sessionClearedAt !== undefined ? { sessionClearedAt: identity.sessionClearedAt } : {}),
+      commandPreview: identity.command.length > 120 ? `${identity.command.slice(0, 120)}…` : identity.command,
       inheritTargetPlanMode: true,
       origin: { kind: 'scheduler', scheduleId: `bgcmd:${identity.runId}`, scheduleName: '后台命令' },
       onAccepted: () => {},
@@ -464,6 +487,16 @@ export function createBackgroundCommandService(deps: BackgroundCommandServiceDep
     return running.has(runId) || pendingReports.has(runId);
   }
 
+  let reconcileRetry: ReturnType<typeof setTimeout> | undefined;
+  function retryReconciliation(): void {
+    if (disposed || reconcileRetry) return;
+    reconcileRetry = setTimeout(() => {
+      reconcileRetry = undefined;
+      if (!disposed) reconcileInterruptedRuns();
+    }, deps.reconcileRecheckDelayMs ?? BACKGROUND_COMMAND_RECONCILE_RECHECK_MS);
+    reconcileRetry.unref?.();
+  }
+
   function reconcileInterruptedRuns(): void {
     const logDir = deps.resolveLogDir();
     void readdir(logDir)
@@ -487,6 +520,7 @@ export function createBackgroundCommandService(deps: BackgroundCommandServiceDep
               }
               await reconcileOne(full, now);
             } catch {
+              retryReconciliation();
             }
           }),
         );
@@ -504,6 +538,7 @@ export function createBackgroundCommandService(deps: BackgroundCommandServiceDep
                 }
                 await reconcileOne(item.full, Date.now());
               } catch {
+                retryReconciliation();
               }
             })).then(next => recheck(next.filter(item => item !== undefined)));
           }, deps.reconcileRecheckDelayMs ?? BACKGROUND_COMMAND_RECONCILE_RECHECK_MS);
@@ -511,7 +546,7 @@ export function createBackgroundCommandService(deps: BackgroundCommandServiceDep
         };
         recheck(deferred);
       })
-      .catch(() => {});
+      .catch(retryReconciliation);
   }
 
   async function reconcileOne(full: string, now: number): Promise<void> {
@@ -522,23 +557,27 @@ export function createBackgroundCommandService(deps: BackgroundCommandServiceDep
       runId?: string;
       logPath?: string;
       startedAt?: number;
+      sessionClearedAt?: number | null;
       state?: string;
-      report?: { text?: string; persistedContent?: string };
+      report?: { text?: string; persistedContent?: string; terminalOutcome?: InboxExecutionTerminalOutcome };
     };
+    const contents = await readFile(full, 'utf8');
     try {
-      meta = JSON.parse(await readFile(full, 'utf8'));
+      meta = JSON.parse(contents);
     } catch {
       meta = {};
     }
     if (!meta.sessionId || !meta.command || !meta.runId || !meta.logPath) {
       return void unlink(full).catch(() => {});
     }
+    if (meta.state === 'reported') return void unlink(full).catch(() => {});
     const durationMs = Math.max(0, now - (meta.startedAt ?? now));
     const preset:
-      | { text: string; persistedContent: string }
+      | CommandReport
       | undefined =
       meta.state === 'settled' && meta.report?.text && meta.report?.persistedContent
-        ? { text: meta.report.text, persistedContent: meta.report.persistedContent }
+        ? { text: meta.report.text, persistedContent: meta.report.persistedContent,
+            ...(isTerminalOutcome(meta.report.terminalOutcome) ? { terminalOutcome: meta.report.terminalOutcome } : {}) }
         : undefined;
     const observationReport = preset ?? interruptedReport(meta.runId, meta.command, meta.logPath, durationMs);
     const staging = `${full}.reconcile.tmp`;
@@ -551,6 +590,7 @@ export function createBackgroundCommandService(deps: BackgroundCommandServiceDep
           runId: meta.runId,
           logPath: meta.logPath,
           startedAt: meta.startedAt ?? now,
+          ...(meta.sessionClearedAt === null || Number.isSafeInteger(meta.sessionClearedAt) ? { sessionClearedAt: meta.sessionClearedAt } : {}),
           state: 'settled',
           report: observationReport,
         }),
@@ -564,6 +604,7 @@ export function createBackgroundCommandService(deps: BackgroundCommandServiceDep
       sessionId: meta.sessionId,
       runId: meta.runId,
       command: meta.command,
+      ...(meta.sessionClearedAt === null || Number.isSafeInteger(meta.sessionClearedAt) ? { sessionClearedAt: meta.sessionClearedAt } : {}),
       report: observationReport,
       metaPath: full,
       snapshotBackfilled: true,
@@ -657,7 +698,7 @@ export function createBackgroundCommandService(deps: BackgroundCommandServiceDep
         }
       };
 
-      const identity = { sessionId: input.sessionId, runId, command };
+      const identity = { sessionId: input.sessionId, runId, command, ...(input.sessionClearedAt !== undefined ? { sessionClearedAt: input.sessionClearedAt } : {}) };
       const record = { ...identity, logPath, startedAt };
       const metaPath = logPath + '.meta.json';
       try {
@@ -856,7 +897,10 @@ export function createBackgroundCommandService(deps: BackgroundCommandServiceDep
             state: 'settled',
             report: preset,
           }), 0o600, '.bg-settle.tmp');
-          renameSyncWithRetry(staging, metaPath, true);
+          if (!await renameWithYieldingRetry(staging, metaPath, () => !entry.terminationDelivered)) {
+            await unlink(staging).catch(() => {});
+            return;
+          }
         } catch (error) {
           if (staging) void unlink(staging).catch(() => {});
           deps.logger.warn?.('[background-command] settled meta write failed', {
@@ -915,7 +959,12 @@ export function createBackgroundCommandService(deps: BackgroundCommandServiceDep
         }),
       ]);
       if (outcome.kind === 'exit') {
-        reportSent = true;
+        try {
+          writeFileSync(metaPath, JSON.stringify({ ...record, state: 'reported' }), 'utf8');
+          reportSent = true;
+        } catch {
+          deps.logger.warn?.('[background-command] synchronous receipt flag write failed', { runId });
+        }
         return {
           ok: true,
           runId,
@@ -933,6 +982,19 @@ export function createBackgroundCommandService(deps: BackgroundCommandServiceDep
 
     ownedCount(): number {
       return running.size;
+    },
+
+    async ownsExecution(sessionId: string, runId: string, clearedAt: number | null): Promise<boolean> {
+      const entry = running.get(runId);
+      if (entry) return entry.sessionId === sessionId && entry.sessionClearedAt === clearedAt;
+      if (!/^bg-[a-z0-9]+-[a-f0-9]{8}$/.test(runId)) return false;
+      try {
+        const meta = JSON.parse(await readFile(path.join(deps.resolveLogDir(), `${runId}.log.meta.json`), 'utf8'));
+        return meta.runId === runId && meta.sessionId === sessionId && meta.sessionClearedAt === clearedAt
+          && (meta.state === 'running' || meta.state === 'settled');
+      } catch {
+        return false;
+      }
     },
 
     whenReleased(): Promise<void> {
@@ -956,13 +1018,14 @@ export function createBackgroundCommandService(deps: BackgroundCommandServiceDep
             logPath: entry.logPath,
             active: entry.active,
           })),
-        pendingReports: [...pendingReports.values()],
+        pendingReports: [...pendingReports.values(), ...(deps.pendingReportStatus?.() ?? [])],
       };
     },
 
     dispose(): Promise<void> {
       if (disposal) return disposal;
       disposed = true;
+      deps.closeReportInbox?.();
       if (orphanPoll) clearInterval(orphanPoll);
       for (const stop of [...activeDeliveryTouches]) stop();
       const draining = [...running.values()].map(entry => {

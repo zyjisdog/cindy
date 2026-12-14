@@ -1,4 +1,9 @@
+import { admitResidentInput, resumeResidentInputs } from './residentInputInbox.js';
+import { residentCreationFence, type ResidentCreationFence } from '../localDb/residentCreationFence.js';
 import { TaskEventInbox, notifyTaskInboxAvailability } from './task-event-inbox.js';
+import { cancelHookQueueDelivery, reconcileHookQueueCancellations } from '../hook-control/queueCancellation.js';
+import { createHookRequestLedger } from '../hook-control/requestLedger.js';
+import { setSessionInputBoundaryCapture } from './sessionInputBoundary.js';
 import { promoteProjectQuery } from '../hook-control/promoteProjectQuery.js';
 import { createMemoryTaskCore } from './memoryTaskCore.js';
 import { createCompanionCloudCommandCore, companionBotId } from '../companion-cloud/commandCore.js';
@@ -53,7 +58,7 @@ import { withRemoteAccountReads } from '../subscription-accounts/remotePreflight
 import { prepareSubscriptionAccountForSend } from '../subscription-accounts/prepareSend.js';
 import { accountProviderId, orderableProviderIds, readMergedProviderAccount, resolveSubscriptionPoolProvider as resolveSubscriptionPoolProviderRef } from '../subscription-accounts/placement.js';
 import { legacyCodexAccountCanRun } from '../subscription-accounts/legacyAccountAccess.js';
-import { createSchedulerQueueBridge, schedulerFailureDetail, type SchedulerQueueBridge, type SchedulerQueuedPromptRequest, type SchedulerEnqueueResult } from './schedulerQueueBridge.js';
+import { createSchedulerQueueBridge, prepareQueuedPromptSnapshot, schedulerFailureDetail, type SchedulerQueueBridge, type SchedulerQueuedPromptRequest, type SchedulerEnqueueResult } from './schedulerQueueBridge.js';
 import {
   markCindyOfficialSkills,
   readBuiltInSkillDescriptorsInRequestScope,
@@ -2512,6 +2517,12 @@ export async function resumeStartupQueuedSessionsForCurrentOwner(): Promise<void
     scope === activeOwnerScopeKey() &&
     !isAppSessionBoundaryPending() &&
     !usageLimitRecoverySuspended;
+  const coordinator = agentInputCoordinatorHolder;
+  await resumeResidentInputs(isCurrent, async ({ sessionId, item }, current) => {
+    await coordinator.enqueueDurably(sessionId, item, current);
+  }, error => log.warn('resident input recovery deferred', { error: String(error) }))
+    .catch(error => log.warn('resident input scan unavailable', { error: String(error) }));
+  if (!isCurrent() || coordinator !== agentInputCoordinatorHolder) return;
   const runner = new StartupQueuedInputResumeRunner({
     isCurrent,
     listCandidateSessionIds: listResumableQueuedSessionIds,
@@ -4307,6 +4318,21 @@ export function noteSilentStopSessionReset(sessionId: string): void {
 type ExplicitStopOptions = { keepQueue?: boolean; stillOwned?: () => boolean };
 let explicitStopImpl: ((sessionId: string, options?: ExplicitStopOptions) => Promise<void>) | null = null;
 
+export function hasHookQueuedInput(sessionId: string, clientId: string): boolean {
+  const coordinator = agentInputCoordinatorHolder;
+  return !!coordinator && (!coordinator.isQueueRestored(sessionId) || coordinator.hasPendingQueueItem(sessionId, clientId));
+}
+
+export async function cancelHookQueuedInput(sessionId: string, clientId: string, assertCurrent: () => void): Promise<void> {
+  const coordinator = agentInputCoordinatorHolder;
+  const check = () => {
+    assertCurrent();
+    if (coordinator !== agentInputCoordinatorHolder) throw new Error('Input coordinator changed');
+  };
+  await cancelHookQueueDelivery(sessionId, clientId, check, () => coordinator?.remove(sessionId, clientId),
+    () => awaitQueuedSnapshotWrite(sessionId));
+}
+
 export async function stopSessionTurnExplicitly(sessionId: string, options?: ExplicitStopOptions): Promise<void> {
   if (explicitStopImpl) {
     await explicitStopImpl(sessionId, options);
@@ -4711,6 +4737,7 @@ interface OrcaCollabService {
     expiresAtMs?: number;
     readonly [AUTO_REVIEW_DELEGATED_CONTINUATION]?: true;
     deliveryClientId?: string;
+    residentFence?: ResidentCreationFence;
     sourceFiles?: string[];
     targetSessionId?: string;
     message: string;
@@ -15082,6 +15109,7 @@ export function registerMakerIpc(maker: Maker, options: RegisterMakerIpcOptions)
   let persistUserTurnMessage: typeof createDbMessage = createDbMessage;
 
   async function sendToSessionInternal(params: {
+    residentFence?: ResidentCreationFence;
     sourceFiles?: string[];
     expiresAtMs?: number;
     feishuGuestScope?: AgentInputQueuedMessage['feishuGuestScope'];
@@ -15125,6 +15153,14 @@ export function registerMakerIpc(maker: Maker, options: RegisterMakerIpcOptions)
     silent?: boolean;
     quietArchiveOnSilentComplete?: QuietTurnArchiveInput;
   }, hostDispatch?: 'bot' | 'group' | 'group-assistant', localSessionTool = false, inheritDesktopPrompt = false): Promise<SendToSessionInternalResult> {
+    const resident = params.residentFence;
+    if (resident) {
+      const scope = residentCreationFence.getStore();
+      if (!scope || scope.scheduleId !== resident.scheduleId || scope.generation !== resident.generation || scope.signal?.aborted) {
+        throw new Error('Invalid resident dispatch scope');
+      }
+      params = { ...params, forceQueue: true, requireQueuePersistence: true, residentFence: scope };
+    }
     await assertTaskActionCurrent();
     if (params.sourceFiles && (!params.targetSessionId || !params.dispatcherSessionId))
       return { ok: false, errorCode: 'INVALID_ARGS', message: 'File handoff requires existing local source and target tasks.' };
@@ -15604,6 +15640,7 @@ export function registerMakerIpc(maker: Maker, options: RegisterMakerIpcOptions)
               }
               if (provOutcome.state === 'provisioning') {
                 await enqueueSendToSessionMessage({
+                  residentFence: params.residentFence,
                   targetSessionId: provisionedSessionId,
                   message,
                   persistedContent: persistedContent ?? message,
@@ -15663,6 +15700,7 @@ export function registerMakerIpc(maker: Maker, options: RegisterMakerIpcOptions)
                 };
               }
               await enqueueSendToSessionMessage({
+                residentFence: params.residentFence,
                 targetSessionId: provisionedSessionId,
                 message,
                 persistedContent: persistedContent ?? message,
@@ -15879,11 +15917,12 @@ export function registerMakerIpc(maker: Maker, options: RegisterMakerIpcOptions)
         if (!inheritedAgentDeviceId && !session.remoteHostId && params.beforeLocalTaskDispatch) {
           await params.beforeLocalTaskDispatch(session.id);
         }
-        if (verifiedOwnerRequestText(params.autoReviewUserText) !== undefined || params.silent === true) {
+        if (resident || verifiedOwnerRequestText(params.autoReviewUserText) !== undefined || params.silent === true) {
           const meta = await maker.getSessionMeta(session.id);
           const dbRow = await getSessionRowSnapshot(session.id);
           if (!meta || !dbRow) throw new Error('Created session metadata unavailable');
-          await enqueueSendToSessionMessage({ targetSessionId: session.id, message,
+          await enqueueSendToSessionMessage({
+            residentFence: params.residentFence, targetSessionId: session.id, message,
             persistedContent: persistedContent ?? message, clientId, meta, dbRow,
             origin: queuedOrigin, sourcePlugin, autoReviewUserText: params.autoReviewUserText,
             ...(params.silent === true
@@ -16086,7 +16125,7 @@ export function registerMakerIpc(maker: Maker, options: RegisterMakerIpcOptions)
           sourceRoot: source.workingDir, targetSessionId, paths: params.sourceFiles, assertCurrent: assertFileScopeCurrent });
       }
       let steerFallbackReason: SessionHandoffSteerFallbackReason | undefined;
-      if (params.delivery === 'steer') {
+      if (!resident && params.delivery === 'steer') {
         const steerClientId = explicitClientId ?? createId();
         const hasPluginReply = Boolean(
           params.pluginReply || (queuedOrigin?.kind === 'session' && queuedOrigin.pluginReply),
@@ -16179,7 +16218,7 @@ export function registerMakerIpc(maker: Maker, options: RegisterMakerIpcOptions)
         const durableDelivery = qClientId.startsWith('schedule-delivery:')
           || qClientId.startsWith('teammate-refusal:')
           || qClientId.startsWith('child-task-failure:');
-        if (durableDelivery) {
+        if (durableDelivery && !resident) {
           await inputCoordinator.ensureQueueRestored(targetSessionId);
           const persisted = await getPersistedInputClientIds(targetSessionId, [qClientId]);
           if (persisted.has(qClientId) || inputCoordinator.hasKnownClientId(targetSessionId, qClientId)) {
@@ -16194,6 +16233,7 @@ export function registerMakerIpc(maker: Maker, options: RegisterMakerIpcOptions)
           inputCoordinator.setInteractionLock(targetSessionId, admissionLock, true);
         }
         await enqueueSendToSessionMessage({
+          residentFence: params.residentFence,
           targetSessionId,
           message,
           persistedContent: persistedContent ?? message,
@@ -19680,6 +19720,7 @@ export function registerMakerIpc(maker: Maker, options: RegisterMakerIpcOptions)
   }
 
   async function enqueueSendToSessionMessage(params: {
+    residentFence?: ResidentCreationFence;
     expiresAtMs?: number;
     feishuGuestScope?: AgentInputQueuedMessage['feishuGuestScope'];
     feishuCardReply?: AgentInputQueuedMessage['feishuCardReply'];
@@ -19710,10 +19751,11 @@ export function registerMakerIpc(maker: Maker, options: RegisterMakerIpcOptions)
     silent?: boolean;
     quietArchiveOnSilentComplete?: QuietTurnArchiveInput;
   }): Promise<void> {
+    const residentOwner = params.residentFence ? getCurrentDbClientSnapshot() : undefined;
     const queued = await buildSessionControlInputItem(params);
     await inputCoordinator.ensureQueueRestored(params.targetSessionId).catch(() => undefined);
     await assertTaskActionCurrent();
-    const durable = params.requireQueuePersistence && isRestartRecoverableInput(queued);
+    const durable = (params.requireQueuePersistence || params.residentFence) && isRestartRecoverableInput(queued);
     const owner = durable ? activeOwnerScopeKey() : undefined;
     const beforeEnqueue = () => {
       if (durable) params.authorizationGuard?.assertCurrent();
@@ -19736,6 +19778,16 @@ export function registerMakerIpc(maker: Maker, options: RegisterMakerIpcOptions)
     };
     const enqueue = async () => {
       const opts = params.manualUiSend ? { manualUiSend: true } : undefined;
+      if (params.residentFence) {
+        if (!durable || !residentOwner) throw new Error('Resident input is not recoverable');
+        const current = () => residentOwner === getCurrentDbClientSnapshot() && owner === activeOwnerScopeKey() && !isAppSessionBoundaryPending();
+        await admitResidentInput({ sessionId: params.targetSessionId, clearedAt: params.dbRow.clearedAt ?? null, item: queued },
+          params.residentFence, current, async ({ sessionId, item }, valid) => {
+            await inputCoordinator.enqueueDurably(sessionId, item, valid, undefined,
+              { enqueueOptions: opts, sharedReconnectTarget: params.sharedReconnectTarget, beforeEnqueue });
+          });
+        return;
+      }
       if (durable) {
         await inputCoordinator.enqueueDurably(params.targetSessionId, queued,
           () => owner === activeOwnerScopeKey() && !isAppSessionBoundaryPending(), undefined,
@@ -25577,8 +25629,7 @@ export function registerMakerIpc(maker: Maker, options: RegisterMakerIpcOptions)
       }
       publishUiTurnDispatching(sessionId, item.clientId);
       if (schedulerQueueBridgeHolder) await schedulerQueueBridgeHolder.prepareSnapshot(gitSnapshotCoordinator, sessionId, item, signal);
-      else if (item.clientId) await gitSnapshotCoordinator?.onTurnStart(sessionId, signal, { anchor: item.clientId });
-      else await gitSnapshotCoordinator?.onTurnStart(sessionId, signal);
+      else await prepareQueuedPromptSnapshot(gitSnapshotCoordinator, sessionId, item, signal);
     },
     onRetryUndispatchedUserTurn: (sessionId) => {
       clearPendingTurnChangeSets(sessionId);
@@ -25619,7 +25670,18 @@ export function registerMakerIpc(maker: Maker, options: RegisterMakerIpcOptions)
       if (filtered.length === snapshot.items.length) return snapshot;
       return inheritSnapshotLoadedDbClient({ ...snapshot, items: filtered }, snapshot);
     },
-    getPersistedClientIds: getPersistedInputClientIds,
+    isInputDeliveryCancelled: hasInputDeliveryCancellation,
+    getPersistedClientIds: async (sessionId, clientIds, batchRecoveryIds) => {
+      const scope = activeOwnerScopeKey();
+      const check = () => {
+        if (!scope || scope !== activeOwnerScopeKey() || isAppSessionBoundaryPending()) throw new Error('Account changed during queue recovery');
+      };
+      check();
+      const ledger = createHookRequestLedger({ filePath: ownerScopedUserDataPath('hook-request-ledger.json'), log });
+      await reconcileHookQueueCancellations(sessionId, clientIds, ledger, check);
+      check();
+      return getPersistedInputClientIds(sessionId, clientIds, batchRecoveryIds);
+    },
     getQueueAttachmentReceipts: (sid, cid) => queuedAttachmentOwnership.getCurrentReceipts(sid, cid),
     restoreQueueAttachments: (sid, cid, receipts) => {
       if (queuedAttachmentOwnership.getCurrentOwnerId(sid, cid)) return;
@@ -25645,6 +25707,16 @@ export function registerMakerIpc(maker: Maker, options: RegisterMakerIpcOptions)
   });
   agentInputCoordinatorHolder?.disposeRemoteStartupRecoveries();
   agentInputCoordinatorHolder = inputCoordinator;
+  setSessionInputBoundaryCapture(sessionId => {
+    assertRemoteInputClearNotInFlight(sessionId, true);
+    const generation = inputCoordinator.getGeneration(sessionId);
+    return () => {
+      assertRemoteInputClearNotInFlight(sessionId, true);
+      if (agentInputCoordinatorHolder !== inputCoordinator || !inputCoordinator.isGenerationCurrent(sessionId, generation)) {
+        throw new Error('Session input boundary changed');
+      }
+    };
+  });
   setRemoteExecBackgroundContinuation(remoteExecBackgroundWakes);
   setSessionSenderAnchorCandidateReader(liveSenderAnchorCandidates);
   setBotInvitationRuntimeReady({

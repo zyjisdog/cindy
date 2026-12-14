@@ -1,4 +1,4 @@
-import { spawnResidentProcess } from './resident-process.js';
+import { spawnResidentProcess, type ResidentProcessFactory } from './resident-process.js';
 import { ScriptLineBuffer, trackCall, callFailure } from './script-io.js';
 
 import { completionSignal, ownChildProcess, type ProcessOwner, type ObservedProcess } from '../utils/process-observation.js';
@@ -34,6 +34,8 @@ export interface ResidentExecutorOptions {
   schedule: ResidentExecutorSchedule;
   windowsProcessJobAddon?: string;
   posixScopeLauncher?: string;
+  posixResidentOwner?: string;
+  processFactory?: ResidentProcessFactory;
   runId: string;
   firedAt: number;
   heartbeatIntervalMs: number;
@@ -150,7 +152,11 @@ export class ResidentScriptExecutor {
     if (!command) throw new Error('常驻脚本缺少可执行命令');
     let owned: ReturnType<typeof spawnResidentProcess>;
     try {
-      owned = spawnResidentProcess(command, this.options.schedule.workingDir?.trim() || undefined, buildScriptEnv(), this.options.windowsProcessJobAddon, this.options.posixScopeLauncher);
+      const cwd = this.options.schedule.workingDir?.trim() || undefined;
+      const env = buildScriptEnv();
+      owned = this.options.processFactory
+        ? this.options.processFactory(command, cwd, env, this.options.windowsProcessJobAddon, this.options.posixResidentOwner)
+        : spawnResidentProcess(command, cwd, env, this.options.windowsProcessJobAddon, this.options.posixResidentOwner, undefined, this.options.posixScopeLauncher);
     } catch (error) {
       queueMicrotask(() => this.handleExit(null, null, error instanceof Error ? error : new Error(String(error))));
       return;
@@ -163,9 +169,11 @@ export class ResidentScriptExecutor {
     child.stderr?.on('data', (chunk: Buffer) => this.onStderr(chunk));
     const owner = ownChildProcess(child, {
       requireTreeConfirmation: true,
+      spawnFailureConfirmsRelease: owned.spawnFailureConfirmsRelease,
       terminate,
     });
     this.owner = owner;
+    owned.onUnconfirmedTermination?.(error => this.handleExit(null, null, error));
     void owner.physicalCompletion.then(async physical => {
       if (physical.kind === 'exit') void owner.terminate(2_000);
       await owner.drain(2_000);

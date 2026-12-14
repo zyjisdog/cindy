@@ -141,6 +141,7 @@ import { createDefaultLayout } from '../../desktop/src/shared/layoutTree.ts';
 
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { hostRuntimeLayout, hostSavedTeamsToolsEnabled } from './runtime-layout.mjs';
+import { ensureDevPosixResidentOwner } from './ensure-dev-posix-owner.mjs';
 import { createHostServerApi, requestAccountDeviceDirectory, type DeviceDirectoryReadGuard } from './server-api.js';
 import { createHostEnterpriseQuotaReader, HOST_USAGE_CLAUDE_ACCOUNT_CHANGED } from './agent/enterprise-quota.js';
 import {
@@ -687,6 +688,7 @@ if (command === '--help' || command === '-h') {
   );
   process.exitCode = 2;
 } else {
+ensureDevPosixResidentOwner(hostRuntimeLayout());
 const PORT = Number(process.env.CINDY_HOST_PORT ?? '3456');
 if (!Number.isInteger(PORT) || PORT < 0 || PORT > 65535) throw new Error('CINDY_HOST_PORT must be a valid port');
 const profileDir = resolveHostDataDir();
@@ -4548,11 +4550,15 @@ function projectAuthState() {
 let stopIdleImMaintenance: (() => void) | undefined;
 
 async function disposeOwnerRuntime(): Promise<void> {
+  const errors: unknown[] = [];
+  const attempt = async (operation: () => unknown) => {
+    try { await operation(); } catch (error) { errors.push(error); }
+  };
   liveRuntime.retire();
   currentProtection = null;
   stopIdleImMaintenance?.();
   stopIdleImMaintenance = undefined;
-  await hostScheduler.stop();
+  await attempt(() => hostScheduler.stop());
   projectSearch.reset();
   windowTerminalAssembly.windowTerminal.service.disposeScoped();
   ghostsIpcService.onOwnerChanged();
@@ -4573,10 +4579,6 @@ async function disposeOwnerRuntime(): Promise<void> {
   remoteIdentityReady = false;
   endAuthRefreshes();
   coexistenceMonitor?.stop(); coexistenceMonitor = null;
-  const errors: unknown[] = [];
-  const attempt = async (operation: () => unknown) => {
-    try { await operation(); } catch (error) { errors.push(error); }
-  };
   try {
     startupQueuedResumeRunner?.cancel();
     startupQueuedResumeRunner = null;

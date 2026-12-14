@@ -3,6 +3,7 @@ import * as path from 'node:path';
 import { ResidentStateStore } from './resident-state-store.js';
 import { DrizzleResidentLeaseStore } from './resident-lease-store.js';
 import { ResidentSupervisor } from './resident-supervisor.js';
+import { setResidentSupervisorForIpc } from './resident-control.js';
 import { ResidentScriptExecutor } from './resident-script-runner.js';
 import {
   commitDesktopBoundScheduleModelGroupDecision,
@@ -266,6 +267,7 @@ const desktop = createSchedulerHost<StartSchedulerDeps>({
     if (!ownerId) throw new Error('Scheduler resident state requires an active database owner');
     const assertResidentOwner = captureScheduledOwnerGuard();
     const residentStateDir = ownerScopedPath(getUserDataDir(), ownerId, 'automation-state');
+    const residentReceiptDir = path.join(residentStateDir, 'resident-release');
     const leaseStore = new DrizzleResidentLeaseStore(deps.getDb);
     const showAutomationNotification = (title: string, body: string): void => {
       if (!Notification.isSupported() || !getDesktopNotificationsEnabled()) return;
@@ -307,14 +309,23 @@ const desktop = createSchedulerHost<StartSchedulerDeps>({
       },
       createExecutor: options => new ResidentScriptExecutor({ ...options, posixScopeLauncher, windowsProcessJobAddon: app.isPackaged
         ? path.join(process.resourcesPath, 'windows-process-job', 'cindy-windows-process-job.node')
-        : path.join(app.getAppPath(), 'native', 'windows-process-job', 'dist', process.arch, 'cindy-windows-process-job.node') }),
+        : path.join(app.getAppPath(), 'native', 'windows-process-job', 'dist', process.arch, 'cindy-windows-process-job.node'),
+        posixResidentOwner: app.isPackaged
+          ? path.join(process.resourcesPath, 'tools', 'posix-resident-owner', 'cindy-resident-owner')
+          : path.join(app.getAppPath(), 'native', 'posix-resident-owner', 'dist', `${process.platform}-${process.arch}`, 'cindy-resident-owner') }),
       leaseStore,
+      ...(process.platform === 'win32' ? { nativeScope: {
+        executable: app.isPackaged
+          ? path.join(process.resourcesPath, 'windows-process-job', 'cindy-resident-owner.exe')
+          : path.join(app.getAppPath(), 'native', 'windows-process-job', 'dist', process.arch, 'cindy-resident-owner.exe'),
+        receiptDirectory: residentReceiptDir,
+      } } : {}),
       isPassive: () => !app.isPackaged && process.env.XDT_SCHEDULER_PASSIVE === '1',
       logger: deps.logger,
-      callCapability: ({ schedule, generation, runId, method, params }) => broker.call(
+      callCapability: ({ schedule, generation, runId, signal, method, params }) => broker.call(
         { method, params },
         new Set(schedule.scriptConfig?.capabilities ?? []),
-        { schedule, runId, generation },
+        { schedule, runId, generation, signal },
       ),
       finalizeCapabilityCalls: runId => broker.finalizeActiveCalls(runId),
       expireSchedule: (schedule) => {
@@ -324,6 +335,7 @@ const desktop = createSchedulerHost<StartSchedulerDeps>({
       notify: ({ schedule, reason }) => showAutomationNotification(schedule.name, reason),
     });
     residentSupervisor = supervisor;
+    setResidentSupervisorForIpc(supervisor);
     const scriptRunner = new ScriptScheduleRunner({
       posixScopeLauncher,
       windowsProcessJobAddon: app.isPackaged
@@ -364,6 +376,7 @@ const desktop = createSchedulerHost<StartSchedulerDeps>({
   ensureResidentExecutor: input => residentSupervisor!.ensure(input),
   releaseResidentExecutor: input => residentSupervisor!.release(input),
   refreshResidentSchedule: schedule => residentSupervisor?.refreshSchedule(schedule),
+  fenceResidentScheduleUpdate: schedule => residentSupervisor!.fenceScheduleUpdate(schedule),
   dialogueWorkspaceRoots: () => dialogueWorkspaceRoots(),
   beforeAutomaticTimers: (active, deps) => warnMissingHookNode(active, deps.getMainWindow(), companionHomes.snapshot().demotedBotIds),
   onStarted(scheduler, deps, passive) {
@@ -376,6 +389,7 @@ const desktop = createSchedulerHost<StartSchedulerDeps>({
   },
   async beforeReset() {
     await residentSupervisor?.shutdown(QUIT_RESWEEP_BUDGET_MS);
+    setResidentSupervisorForIpc(null);
     stopRewoundSchedulerPromptCleanup();
     await stopScheduleWebhooks();
   },

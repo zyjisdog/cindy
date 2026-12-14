@@ -800,6 +800,8 @@ async function processClaimedMessage(
 
     const { create_time: createTime = '', root_id: rootId, parent_id: parentId } = data.message ?? {};
     const delivery = { appId: botAppId, chatId, senderOpenId, createTime, messageType: msgType, rawContent };
+    const logicalKey = createTime ? logicalSendKey(delivery) : null;
+    if (logicalKey) inboxIdentity = 'feishu-logical:' + logicalKey;
     let pairing: ReturnType<typeof coordinateDualDelivery> | undefined;
     const needsTopicLookup = !incomingThreadId && (rootId || parentId);
     const finishLookup = needsTopicLookup ? trackDualDeliveryTopicLookup(delivery) : undefined;

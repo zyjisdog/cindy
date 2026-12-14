@@ -483,6 +483,7 @@ export interface ImTurnRunner {
   createInboxAvailability?(resume: () => Promise<void>): ImInboxAvailability;
   countVolatileGuests?(userId: string, scopeKey?: string): number;
   withInputAttempt?: ImRuntimePorts['withInputAttempt'];
+
   attachSessionOutput(
     session: MakerSession,
     userId: string,
@@ -1738,6 +1739,7 @@ export function createTurnRunner(
         item.queuedFor = { session: state.makerSession, account: captureImAccountGeneration() };
       }
       retainPendingSend(state, item);
+
       preWire.finish();
       log.info(`queued message for session=${row.id.slice(-8)} position=${pendingVolatileCount(state.makerSession.id)}`);
       if (state.queue.length === 0) {
@@ -1859,6 +1861,7 @@ export function createTurnRunner(
           claimIsNew: !!item.claim && !prePersisted,
           ...(item.inputClientId ? { inputClientId: item.inputClientId } : {}),
           ...(item.inputReceipt ? { acceptInboxInput: true } : {}),
+
         });
     await adapter.onUserMessagePersisted?.({
       sessionId: rowId,
@@ -2534,6 +2537,7 @@ export function createTurnRunner(
         }
         if (item.claim && !acceptedAt) item.checkNew?.();
         item.queuedFor = undefined;
+
         const localizedStartupError = subscriptionAccountErrorNotice(startupErrorData);
         const rejectedBeforeDispatch = outcome.reason === 'provider-rejected-before-dispatch';
         const category = rejectedBeforeDispatch
@@ -2647,6 +2651,7 @@ export function createTurnRunner(
         retainPendingSend(state, item, true);
         log.info(
           `${deferredByMaintenance ? 'maintenance claim expired' : 'SESSION_RUNNING race'} for session=${rowId.slice(-8)} — requeued at head (pendingSends=${pendingVolatileCount(state.makerSession.id)})`,
+
         );
         await notifyQueuedPosition(userId, item, 1);
         inputInbox.wakeAfterDelay(state.makerSession.id);
@@ -3066,11 +3071,7 @@ export function createTurnRunner(
 
   function retainPendingSend(state: SessionState, item: QueuedSend, front = false): void {
     inputInbox.enqueue({
-      kind: 'volatile',
-      sessionId: item.rowId,
-      clientId: item.turn.turnId,
-      state,
-      item,
+      kind: 'volatile', sessionId: item.rowId, clientId: item.turn.turnId, state, item,
       isCurrent: () => sessionStates.get(item.rowId) === state,
     }, front);
   }
@@ -3078,7 +3079,11 @@ export function createTurnRunner(
   function startPendingSend(state: SessionState, item: QueuedSend): void {
     if (runtime.claimQueuedInput) {
       const current = runtime.claimQueuedInput();
-      if (!current) { retainPendingSend(state, item, true); inputInbox.wakeAfterDelay(state.makerSession.id); return; }
+      if (!current) {
+        retainPendingSend(state, item, true);
+        inputInbox.wakeAfterDelay(state.makerSession.id);
+        return;
+      }
       const claim = item.claim ??= { clientId: item.prePersistedUserMessage?.sessionId === item.rowId
         ? item.prePersistedUserMessage.clientId : item.turn.turnId, phase: 'claimed' };
       try {
@@ -3105,6 +3110,7 @@ export function createTurnRunner(
       };
     }
     void dispatchQueuedSend(state, item.turn.userId, item).catch((err) => {
+
       const msg = err instanceof Error ? err.message : String(err);
       if (claimedInputs.has(item)) settleClaim(item, normalizeSendError(err, 'session.send').reason);
       log.error(`dispatchQueuedSend threw (queued path): ${msg}`);
@@ -6146,6 +6152,7 @@ export function createTurnRunner(
     log.warn(`dropping ${dropped.length} queued message(s) on cleanup/detach`);
     for (const { item } of dropped) {
       if (retiring && item.queuedFor) { void rejectRetiredInput(item); continue; }
+
       endOutboundTurnFor(item.turn);
       releaseAttachedImTurnHeadless(item.turn);
       void cancelAckReaction(item.turn);

@@ -1,3 +1,5 @@
+import { execFileSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -7,8 +9,8 @@ import { afterEach, describe, expect, it } from 'vitest';
 import type { Schedule, ScheduleResidentConfig } from '@cindy/maker-scheduler';
 
 import type { ResidentLease, ResidentLeaseStore } from '../resident-lease-store';
-import { ResidentSupervisor } from '../resident-supervisor';
 import { ResidentScriptExecutor } from '../resident-script-runner';
+import { ResidentSupervisor } from '../resident-supervisor';
 import { posixScopeLauncher } from './posix-launcher-fixture';
 
 class MemoryLeaseStore implements ResidentLeaseStore {
@@ -120,8 +122,14 @@ describe('resident real cycle', () => {
       },
     } as unknown as Schedule;
     const leaseStore = new MemoryLeaseStore();
-    const supervisor = new ResidentSupervisor({ leaseStore, callCapability: async () => null,
-      createExecutor: options => new ResidentScriptExecutor({ ...options, posixScopeLauncher }),
+    const posixResidentOwner = process.platform === 'win32' ? undefined : join(dir, 'cindy-resident-owner');
+    if (posixResidentOwner) {
+      const build = fileURLToPath(new URL('../../../../native/posix-resident-owner/build.mjs', import.meta.url));
+      execFileSync(process.execPath, [build, posixResidentOwner]);
+    }
+    const supervisor = new ResidentSupervisor({
+      leaseStore, callCapability: async () => null,
+      createExecutor: options => new ResidentScriptExecutor({ ...options, posixResidentOwner, posixScopeLauncher }),
     });
     const signal = () => new AbortController().signal;
     const input = { schedule, config: schedule.residentConfig as Required<ScheduleResidentConfig>, signal: signal() };

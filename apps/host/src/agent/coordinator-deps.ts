@@ -14,8 +14,12 @@ import {
   TaskActionAuthorizationError,
 } from '../../../desktop/src/main/maker-ipc/taskActionAuthorization.ts';
 import { createRestoredLocalTaskActionDeliveryGuard } from '../../../desktop/src/main/maker-ipc/taskActionHost.ts';
-import { snapshotLoadedDbClient } from '../../../desktop/src/main/localDb/agentInputQueueSnapshots.ts';
+import { hasInputDeliveryCancellation, snapshotLoadedDbClient } from '../../../desktop/src/main/localDb/agentInputQueueSnapshots.ts';
 import { publishUiSessionIntervention } from '../../../desktop/src/main/maker-ipc/uiContinuationSignal.ts';
+import { activeOwnerScopeKey, isAppSessionBoundaryPending, ownerScopedUserDataPath } from '../../../desktop/src/main/appSessionState.ts';
+import { createHookRequestLedger } from '../../../desktop/src/main/hook-control/requestLedger.ts';
+import { reconcileHookQueueCancellations } from '../../../desktop/src/main/hook-control/queueCancellation.ts';
+import { createLogger } from '../../../desktop/src/main/logger.ts';
 import type { HostAutoResume } from './auto-resume.ts';
 import type { TurnNotificationRegistry } from '../../../desktop/src/main/maker-ipc/turnNotificationState.ts';
 import { sessionHostProjectKey } from '../../../desktop/src/main/projectNotificationMuteStore.ts';
@@ -120,6 +124,7 @@ export interface HostCoordinatorContext {
 }
 
 const makerKind = (kind: string | undefined) => kind === 'cc' ? 'claude-code' : kind;
+const hookLedgerLog = createLogger('host:hook-queue-recovery');
 
 type HostCoordinatorDeps = Omit<AgentInputCoordinatorDeps, 'abortSession'> & {
   abortSession(sessionId: string, assertAuthority?: () => void): Promise<void>;
@@ -230,7 +235,19 @@ export function hostCoordinatorDeps(ctx: HostCoordinatorContext): HostCoordinato
         },
       }),
     loadClearBoundary: deps.loadClearBoundary,
-    getPersistedClientIds: deps.getPersistedClientIds,
+    isInputDeliveryCancelled: hasInputDeliveryCancellation,
+    getPersistedClientIds: async (id, clientIds, batchRecoveryIds) => {
+      const scope = activeOwnerScopeKey();
+      const check = () => {
+        ctx.assertCurrent();
+        if (!scope || scope !== activeOwnerScopeKey() || isAppSessionBoundaryPending()) throw new Error('Account changed during queue recovery');
+      };
+      check();
+      const ledger = createHookRequestLedger({ filePath: ownerScopedUserDataPath('hook-request-ledger.json'), log: hookLedgerLog });
+      await reconcileHookQueueCancellations(id, clientIds, ledger, check);
+      check();
+      return deps.getPersistedClientIds ? deps.getPersistedClientIds(id, clientIds, batchRecoveryIds) : new Set();
+    },
     onUserMessagePersisting: (id, item) => ctx.attachmentOwnership.markPersistenceStarted(id, item.clientId),
     onUserMessagePersisted: (id, item) => { void ctx.attachmentOwnership.settleDurable(id, item.clientId); },
     onUserMessagePersistenceFailed: (id, item, options) => {

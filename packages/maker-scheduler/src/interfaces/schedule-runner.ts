@@ -34,6 +34,7 @@ export interface FireContext {
   canDispatch?: () => boolean;
   confirmDispatch?: () => Promise<boolean>;
   webhook?: { events: ScheduleWebhookEvent[]; omitted: number };
+  note?: string;
   expectedPreRunWorkingDir?: string;
   trigger?: ScheduleRunTrigger;
   signal: AbortSignal;
@@ -75,6 +76,7 @@ export interface ResidentExecutorEnsureInput {
 export interface ResidentExecutorReleaseInput {
   schedule: Schedule;
   signal: AbortSignal;
+  assertCurrent?: () => void;
 }
 
 export interface ScheduleRunner {
@@ -82,4 +84,5 @@ export interface ScheduleRunner {
   ensureResidentExecutor?(input: ResidentExecutorEnsureInput): Promise<void>;
   releaseResidentExecutor?(input: ResidentExecutorReleaseInput): Promise<void>;
   refreshResidentSchedule?(schedule: Schedule): void;
+  fenceResidentScheduleUpdate?(schedule: Schedule): Promise<() => void>;
 }

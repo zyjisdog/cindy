@@ -1193,6 +1193,7 @@ export function createMakerHookSessionRunner(
       let workspaceHandoff = req.worktreeContinuation?.handoff;
       if (access) {
         const check = () => {
+          req.assertInputCurrent?.();
           assertAccount?.();
           req.assertInputCurrent?.();
           access.assertCurrent();

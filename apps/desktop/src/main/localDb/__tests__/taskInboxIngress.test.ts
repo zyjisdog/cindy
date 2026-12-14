@@ -1,11 +1,16 @@
+import { admitResidentInput, resumeResidentInputs } from '../../maker-ipc/residentInputInbox.js';
+import { setSessionInputBoundaryCapture } from '../../maker-ipc/sessionInputBoundary.js';
+import type { AgentInputQueuedMessage } from '../../../shared/agentInputQueue.js';
 import { readFileSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import Database from 'better-sqlite3';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { makeTaskDispatch } from '@cindy/slack-hook-protocol';
-import { hookInboxTicket, readHookInput, reconcileClaimedHookInput, recoverUnstartedHookInput, serializeHookInput } from '../../hook-control/inbox.js';
-import { loadAllQueueSnapshotPayloads, readInputDeliveryReceipts } from '../agentInputQueueSnapshots.js';
+import { hookInboxTicket, readHookInput, reconcileClaimedHookInput, reconcileHookCancellation, recoverUnstartedHookInput, serializeHookInput } from '../../hook-control/inbox.js';
+import { createHookRequestLedger } from '../../hook-control/requestLedger.js';
+import { saveAgentInputQueueSnapshot, listResumableQueuedSessionIds, getPersistedInputClientIds, loadAllQueueSnapshotPayloads, readInputDeliveryReceipts } from '../agentInputQueueSnapshots.js';
+import { cachedHookQueueTarget, cancelHookQueueDelivery, reconcileHookQueueCancellations } from '../../hook-control/queueCancellation.js';
 import { createDurableImInbox, durableImBinding } from '../../im/shared/durableImInbox.js';
 import type { IMMessageEvent, TextChannelIM } from '@cindy/im';
 import { isKnownImQuestionQuote } from '../../im/shared/questionPresentation.js';
@@ -14,13 +19,16 @@ import { describe, expect, it, vi } from 'vitest';
 import type { DbClient } from '../client/DbClient.js';
 import { clearCurrentDbClient, setCurrentDbClient } from '../client/current.js';
 import { EXECUTION_TERMINAL_EVENT_TYPE, getTaskInboxIngress, WAIT_WAKE_SOURCE, type InboxExecutionTerminalOutcome, type InboxWaitCondition } from '../taskInboxIngress.js';
+import { createBackgroundCommandInbox } from '../../maker-ipc/backgroundCommandInbox.js';
+import { createTaskInboxWaitDispatcher } from '../../maker-ipc/taskInboxWaitDispatcher.js';
+import type { SchedulerQueuedPromptRequest } from '../../maker-ipc/schedulerQueueBridge.js';
+import { notifyTaskInboxAvailability } from '../../maker-ipc/task-event-inbox.js';
 
-const migration = [
-  '0179_task_inbox_ingress.sql',
-  '0180_task_inbox_waits.sql',
-  '0181_task_inbox_execution_terminals.sql',
-  '0182_task_inbox_target_cleanup.sql',
-].map(name => readFileSync(new URL(`../../../../drizzle/${name}`, import.meta.url), 'utf8')).join('\n');
+const ingressMigration = readFileSync(new URL('../../../../drizzle/0179_task_inbox_ingress.sql', import.meta.url), 'utf8');
+const waitMigration = readFileSync(new URL('../../../../drizzle/0180_task_inbox_waits.sql', import.meta.url), 'utf8');
+const terminalMigration = readFileSync(new URL('../../../../drizzle/0181_task_inbox_execution_terminals.sql', import.meta.url), 'utf8');
+const cleanupMigration = readFileSync(new URL('../../../../drizzle/0182_task_inbox_target_cleanup.sql', import.meta.url), 'utf8');
+const migration = [ingressMigration, waitMigration, terminalMigration, cleanupMigration].join('\n');
 function connect(file: string, initialize = false) {
   const sqlite = new Database(file);
   if (initialize) {
@@ -40,6 +48,144 @@ function connect(file: string, initialize = false) {
   setCurrentDbClient(db, 'test-account');
   return { sqlite, close() { clearCurrentDbClient(db); sqlite.close(); } };
 }
+
+it('upgrades an existing inbox and preserves its queued inputs when wait tables already exist', () => {
+  const db = new Database(':memory:');
+  try {
+    db.exec('CREATE TABLE sessions (id TEXT PRIMARY KEY, cleared_at INTEGER, status TEXT DEFAULT "active"); CREATE TABLE agent_input_queue_snapshots (session_id TEXT PRIMARY KEY REFERENCES sessions(id), payload TEXT NOT NULL, updated_at INTEGER NOT NULL);');
+    db.exec(ingressMigration);
+    db.exec("INSERT INTO sessions (id) VALUES ('existing'); INSERT INTO agent_input_queue_snapshots (session_id, payload, updated_at) VALUES ('existing', '[]', 1);");
+    db.exec(waitMigration);
+    db.exec(waitMigration);
+    db.exec(terminalMigration);
+    db.exec(terminalMigration);
+    expect(db.prepare("SELECT payload FROM agent_input_queue_snapshots WHERE session_id = 'existing'").get()).toEqual({ payload: '[]' });
+    expect(db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'task_inbox_waits'").get()).toEqual({ name: 'task_inbox_waits' });
+    expect(db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'task_inbox_execution_terminals'").get()).toEqual({ name: 'task_inbox_execution_terminals' });
+  } finally { db.close(); }
+});
+
+it('recovers distinct resident messages once across a generation change and a queue handoff', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'resident-delivery-'));
+  const file = path.join(dir, 'inbox.sqlite');
+  let db = connect(file, true);
+  const release = setSessionInputBoundaryCapture(() => () => {});
+  try {
+    db.sqlite.exec(`CREATE TABLE schedules (id TEXT PRIMARY KEY, resident_lease TEXT, status TEXT DEFAULT 'active', expire_at INTEGER);
+      INSERT INTO schedules (id, resident_lease) VALUES ('schedule', '{"generation":1,"state":"ready"}');
+      ALTER TABLE sessions ADD COLUMN archived_at INTEGER;
+      ALTER TABLE sessions ADD COLUMN active_turn_started_at INTEGER;
+      ALTER TABLE sessions ADD COLUMN last_turn_ended_at INTEGER;
+      INSERT INTO sessions (id) VALUES ('task');`);
+    const fence = { scheduleId: 'schedule', generation: 1 };
+    const current = () => true;
+    const input = (clientId: string, text = clientId) => ({
+      sessionId: 'task', clearedAt: null, item: {
+        clientId, text, persistedContent: text, chatMessage: { clientId, role: 'user', content: text },
+        createOpts: { agentKind: 'pi' }, origin: { kind: 'scheduler', scheduleId: 'schedule', scheduleName: 'resident' },
+        silent: true, quietArchiveOnSilentComplete: { startedAtMs: 1, createdForSilentDispatch: false, priorArchivedAt: 1 },
+      } as AgentInputQueuedMessage,
+    });
+    const crash = async () => { throw new Error('interrupted'); };
+    for (const id of ['one', 'two']) await expect(admitResidentInput(input(id), fence, current, crash)).rejects.toThrow('interrupted');
+    db.sqlite.exec('UPDATE schedules SET expire_at = 1');
+    await expect(admitResidentInput(input('late'), fence, current, crash)).rejects.toMatchObject({ code: 'PRECONDITION_FAILED' });
+    db.sqlite.exec("UPDATE schedules SET expire_at = NULL, status = 'paused'");
+    await expect(admitResidentInput(input('paused'), fence, current, crash)).rejects.toMatchObject({ code: 'PRECONDITION_FAILED' });
+    db.sqlite.exec(`UPDATE schedules SET resident_lease = '{"generation":2,"state":"ready"}', status = 'active'`);
+    await expect(admitResidentInput(input('stale'), fence, current, crash)).rejects.toMatchObject({ code: 'PRECONDITION_FAILED' });
+    db.close();
+    db = connect(file);
+    const queued: AgentInputQueuedMessage[] = [];
+    const errors: unknown[] = [];
+    const replay = () => resumeResidentInputs(current, async ({ sessionId, item }) => {
+      queued.push(item);
+      await saveAgentInputQueueSnapshot(sessionId, queued);
+    }, error => errors.push(error));
+    await Promise.all([replay(), replay()]);
+    expect(errors).toEqual([]);
+    expect(queued.map(item => item.clientId)).toEqual(['one', 'two']);
+    expect(queued[0]).toMatchObject({ silent: true, quietArchiveOnSilentComplete: { priorArchivedAt: 1 } });
+    expect(await getTaskInboxIngress().pending('resident-input', true)).toEqual([]);
+    await admitResidentInput(input('one'), fence, current, crash);
+    await expect(admitResidentInput(input('one', 'changed'), fence, current, crash)).rejects.toThrow('identity changed');
+    expect(await listResumableQueuedSessionIds()).toEqual(['task']);
+    await saveAgentInputQueueSnapshot('task', queued, false, true);
+    expect(await listResumableQueuedSessionIds()).toEqual([]);
+    await expect(admitResidentInput(input('cleared'), { ...fence, generation: 2 }, current, crash)).rejects.toThrow('interrupted');
+    db.sqlite.exec('UPDATE sessions SET cleared_at = 99');
+    await replay();
+    expect(errors).toEqual([]);
+    expect(queued).toHaveLength(2);
+    expect(await getTaskInboxIngress().pending('resident-input', true)).toEqual([]);
+  } finally {
+    release();
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+it('atomically admits resident input only for the ready generation and keeps accepted input after replacement', async () => {
+  const db = connect(':memory:', true);
+  try {
+    db.sqlite.exec("CREATE TABLE schedules (id TEXT PRIMARY KEY, resident_lease TEXT, status TEXT DEFAULT \'active\', expire_at INTEGER); INSERT INTO schedules (id, resident_lease) VALUES ('schedule', '{\"generation\":1,\"state\":\"ready\"}');");
+    const inbox = getTaskInboxIngress();
+    const fence = { scheduleId: 'schedule', generation: 1 };
+    const row = await inbox.retainResident('resident', 'first', 'owner', '{"text":"one"}', fence);
+    expect(row.phase).toBe('pending');
+    db.sqlite.prepare('UPDATE schedules SET resident_lease = ? WHERE id = ?').run('{"generation":2,"state":"ready"}', 'schedule');
+    await expect(inbox.retainResident('resident', 'stale', 'owner', '{"text":"two"}', fence)).rejects.toMatchObject({ code: 'PRECONDITION_FAILED' });
+    expect(await inbox.read('resident', 'stale')).toBeUndefined();
+    expect(await inbox.retainResident('resident', 'first', 'owner', '{"text":"one"}', fence)).toEqual(row);
+    await expect(inbox.retainResident('resident', 'first', 'owner', '{"text":"different"}', fence)).rejects.toThrow('identity changed');
+    expect((await inbox.pending('resident')).map(item => item.messageId)).toEqual(['first']);
+  } finally { db.close(); }
+});
+
+it.each(['replacement', 'deadline', 'cleared'] as const)('rejects a concurrent %s at the resident inbox commit', async change => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'resident-commit-'));
+  const file = path.join(dir, 'inbox.sqlite');
+  const db = connect(file, true);
+  const other = new Database(file);
+  try {
+    db.sqlite.exec(`CREATE TABLE schedules (id TEXT PRIMARY KEY, resident_lease TEXT, status TEXT, expire_at INTEGER);
+      INSERT INTO schedules VALUES ('schedule', '{"generation":1,"state":"ready"}', 'active', NULL);
+      INSERT INTO sessions (id) VALUES ('target');`);
+    const inbox = getTaskInboxIngress();
+    const mutate = vi.fn(() => {
+      if (change === 'replacement') other.exec(`UPDATE schedules SET resident_lease = '{"generation":2,"state":"ready"}'`);
+      if (change === 'deadline') other.exec("UPDATE schedules SET expire_at = CAST(unixepoch('subsec') * 1000 AS INTEGER)");
+      if (change === 'cleared') other.exec('UPDATE sessions SET cleared_at = 1');
+    });
+    await expect(inbox.retainResident('resident-input', 'client', 'owner', '{"text":"candidate"}',
+      { scheduleId: 'schedule', generation: 1 }, { sessionId: 'target', clearedAt: null, clientId: 'client' }, mutate))
+      .rejects.toMatchObject({ code: 'PRECONDITION_FAILED' });
+    expect(mutate).toHaveBeenCalledTimes(1);
+    expect(await inbox.read('resident-input', 'client')).toBeUndefined();
+    expect(db.sqlite.prepare('SELECT count(*) FROM agent_input_queue_snapshots').pluck().get()).toBe(0);
+  } finally {
+    other.close();
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+it('restores an accepted resident inbox record after database restart', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'resident-inbox-'));
+  const file = path.join(dir, 'inbox.sqlite');
+  let db = connect(file, true);
+  try {
+    db.sqlite.exec("CREATE TABLE schedules (id TEXT PRIMARY KEY, resident_lease TEXT, status TEXT DEFAULT \'active\', expire_at INTEGER); INSERT INTO schedules (id, resident_lease) VALUES ('schedule', '{\"generation\":1,\"state\":\"ready\"}');");
+    await getTaskInboxIngress().retainResident('resident', 'message', 'owner', '{"text":"accepted"}', { scheduleId: 'schedule', generation: 1 });
+    db.close();
+    db = connect(file);
+    db.sqlite.prepare('UPDATE schedules SET resident_lease = ? WHERE id = ?').run('{"generation":2,"state":"ready"}', 'schedule');
+    expect(await getTaskInboxIngress().pending('resident', true)).toMatchObject([{ messageId: 'message', payload: '{"text":"accepted"}', phase: 'pending' }]);
+  } finally {
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
 
 it('revalidates persisted IM authority using the transport host credential revisions', () => {
   let revision: string | undefined = 'first';
@@ -244,11 +390,259 @@ describe('conditional task inbox wakes', () => {
       expect(db.sqlite.prepare('SELECT * FROM task_inbox_observations').all()).toEqual([]);
     } finally { db.close(); }
   });
+
+  it.each([false, true])('dispatches a live matched wait exactly once (early=%s)', async early => {
+    const db = connect(':memory:', true);
+    const enqueue = vi.fn(async (request: SchedulerQueuedPromptRequest) => {
+      expect(await request.findDeliveredClientId?.()).toBeUndefined();
+      request.assertDispatchCurrent?.();
+      db.sqlite.prepare('INSERT INTO messages(id,session_id,client_id,role,created_at) VALUES (?,?,?,?,?)')
+        .run('message', request.sessionId, request.clientId, 'user', 1);
+      return { clientId: request.clientId! };
+    });
+    const dispatcher = createTaskInboxWaitDispatcher({
+      assertCurrent: () => {}, captureBoundary: () => () => {}, enqueue,
+      persist: async () => {}, restoreArchived: async () => {}, log: { warn: vi.fn() },
+    });
+    try {
+      db.sqlite.exec("INSERT INTO sessions(id,status) VALUES ('task','active')");
+      const inbox = getTaskInboxIngress();
+      if (early) await inbox.recordWaitObservation(observation);
+      else await inbox.declareWait(condition);
+      await dispatcher.scan();
+      expect(enqueue).not.toHaveBeenCalled();
+      if (early) await inbox.declareWait(condition);
+      else await inbox.recordWaitObservation(observation);
+      const messageId = JSON.stringify([condition.sessionId, condition.waitId]);
+      await vi.waitFor(async () => expect(await inbox.read(WAIT_WAKE_SOURCE, messageId)).toMatchObject({ phase: 'settled' }));
+      expect(enqueue).toHaveBeenCalledOnce();
+      expect(enqueue.mock.calls[0][0].text).toContain(JSON.stringify(observation.result));
+      await inbox.recordWaitObservation(observation);
+      await inbox.recordWaitObservation({ ...observation, eventId: 'late-result' });
+      await dispatcher.scan();
+      expect(await inbox.pendingWaitWakes()).toEqual([]);
+      expect(enqueue).toHaveBeenCalledOnce();
+    } finally { dispatcher.close(); db.close(); }
+  });
+
+  it('dispatches a committed early match even when the declaring caller becomes stale after the write', async () => {
+    const db = connect(':memory:', true);
+    const enqueue = vi.fn(async (request: SchedulerQueuedPromptRequest) => {
+      request.assertDispatchCurrent?.();
+      db.sqlite.prepare('INSERT INTO messages(id,session_id,client_id,role,created_at) VALUES (?,?,?,?,?)')
+        .run('message', request.sessionId, request.clientId, 'user', 1);
+      return { clientId: request.clientId! };
+    });
+    const dispatcher = createTaskInboxWaitDispatcher({
+      assertCurrent: () => {}, captureBoundary: () => () => {}, enqueue,
+      persist: async () => {}, restoreArchived: async () => {}, log: { warn: vi.fn() },
+    });
+    try {
+      db.sqlite.exec("INSERT INTO sessions(id,status) VALUES ('task','active')");
+      const inbox = getTaskInboxIngress();
+      await inbox.recordWaitObservation(observation);
+      await dispatcher.scan();
+      await expect(inbox.declareWait(condition, () => {
+        if (db.sqlite.prepare('SELECT 1 FROM task_inbox_waits').get()) throw new Error('stale caller');
+      })).rejects.toThrow('stale caller');
+      const messageId = JSON.stringify([condition.sessionId, condition.waitId]);
+      await vi.waitFor(async () => expect(await inbox.read(WAIT_WAKE_SOURCE, messageId)).toMatchObject({ phase: 'settled' }));
+      expect(enqueue).toHaveBeenCalledOnce();
+    } finally { dispatcher.close(); db.close(); }
+  });
+
+  it.each([false, true])('reconciles claimed wakes on startup (already delivered=%s)', async delivered => {
+    const folder = mkdtempSync(path.join(tmpdir(), 'task-inbox-wait-dispatch-'));
+    const file = path.join(folder, 'test.sqlite');
+    let db = connect(file, true);
+    let dispatcher: ReturnType<typeof createTaskInboxWaitDispatcher> | undefined;
+    try {
+      db.sqlite.exec("INSERT INTO sessions(id,status) VALUES ('task','active')");
+      await getTaskInboxIngress().declareWait(condition);
+      await getTaskInboxIngress().recordWaitObservation(observation);
+      const [wake] = await getTaskInboxIngress().pendingWaitWakes();
+      expect(await getTaskInboxIngress().claim(wake.row, () => {}, wake.row.payload, wake.target)).toBe(true);
+      const admit = () => db.sqlite.prepare('INSERT INTO messages(id,session_id,client_id,role,created_at) VALUES (?,?,?,?,?)')
+        .run('message', wake.target.sessionId, wake.target.clientId, 'user', 1);
+      if (delivered) admit();
+      db.close();
+      db = connect(file);
+      const enqueue = vi.fn(async (request: SchedulerQueuedPromptRequest) => {
+        request.assertDispatchCurrent?.();
+        expect(request.clientId).toBe(wake.target.clientId);
+        admit();
+        return { clientId: request.clientId! };
+      });
+      dispatcher = createTaskInboxWaitDispatcher({
+        assertCurrent: () => {}, captureBoundary: () => () => {}, enqueue,
+        persist: async () => {}, restoreArchived: async () => {}, log: { warn: vi.fn() },
+      });
+      await vi.waitFor(async () => expect(await getTaskInboxIngress().read(WAIT_WAKE_SOURCE, wake.row.messageId)).toMatchObject({ phase: 'settled' }));
+      expect(enqueue).toHaveBeenCalledTimes(delivered ? 0 : 1);
+      expect(db.sqlite.prepare('SELECT client_id FROM messages').pluck().all()).toEqual([wake.target.clientId]);
+    } finally { dispatcher?.close(); db.close(); rmSync(folder, { recursive: true, force: true }); }
+  });
+
+  it('defers a paused wait wake until the existing input queue is available', async () => {
+    const db = connect(':memory:', true);
+    let paused = true;
+    const enqueue = vi.fn(async (request: SchedulerQueuedPromptRequest) => {
+      if (paused) return { retry: true as const };
+      request.assertDispatchCurrent?.();
+      db.sqlite.prepare('INSERT INTO messages(id,session_id,client_id,role,created_at) VALUES (?,?,?,?,?)')
+        .run('message', request.sessionId, request.clientId, 'user', 1);
+      return { clientId: request.clientId! };
+    });
+    const dispatcher = createTaskInboxWaitDispatcher({
+      assertCurrent: () => {}, captureBoundary: () => () => {}, enqueue,
+      persist: async () => {}, restoreArchived: async () => {}, log: { warn: vi.fn() },
+    });
+    try {
+      db.sqlite.exec("INSERT INTO sessions(id,status) VALUES ('task','active')");
+      const inbox = getTaskInboxIngress();
+      await inbox.declareWait(condition);
+      await inbox.recordWaitObservation(observation);
+      await vi.waitFor(() => expect(enqueue).toHaveBeenCalledOnce());
+      const messageId = JSON.stringify([condition.sessionId, condition.waitId]);
+      expect(await inbox.read(WAIT_WAKE_SOURCE, messageId)).toMatchObject({ phase: 'claimed' });
+      paused = false;
+      notifyTaskInboxAvailability(condition.sessionId);
+      await vi.waitFor(async () => expect(await inbox.read(WAIT_WAKE_SOURCE, messageId)).toMatchObject({ phase: 'settled' }));
+      expect(enqueue).toHaveBeenCalledTimes(2);
+      expect(enqueue.mock.calls[0][0].clientId).toBe(enqueue.mock.calls[1][0].clientId);
+    } finally { dispatcher.close(); db.close(); }
+  });
+
+  it('drains multiple matched waits for the same session without a fallback delay', async () => {
+    const db = connect(':memory:', true);
+    let dispatcher: ReturnType<typeof createTaskInboxWaitDispatcher> | undefined;
+    const enqueue = vi.fn(async (request: SchedulerQueuedPromptRequest) => {
+      request.assertDispatchCurrent?.();
+      db.sqlite.prepare('INSERT INTO messages(id,session_id,client_id,role,created_at) VALUES (?,?,?,?,?)')
+        .run(request.clientId, request.sessionId, request.clientId, 'user', 1);
+      return { clientId: request.clientId! };
+    });
+    try {
+      db.sqlite.exec("INSERT INTO sessions(id,status) VALUES ('task','active')");
+      const inbox = getTaskInboxIngress();
+      for (const waitId of ['first', 'second']) {
+        await inbox.declareWait({ ...condition, waitId });
+        await inbox.recordWaitObservation({ ...observation, waitId });
+      }
+      dispatcher = createTaskInboxWaitDispatcher({
+        assertCurrent: () => {}, captureBoundary: () => () => {}, enqueue,
+        persist: async () => {}, restoreArchived: async () => {}, log: { warn: vi.fn() },
+      });
+      await vi.waitFor(async () => expect(await inbox.pendingWaitWakes()).toEqual([]));
+      expect(enqueue.mock.calls.map(([request]) => JSON.parse(request.text.split('\n')[1]).waitId)).toEqual(['first', 'second']);
+    } finally { dispatcher?.close(); db.close(); }
+  });
+
+  it.each(['cancel', 'cancel-after-lookup', 'clear'])('does not dispatch a matched wake invalidated by %s during queue admission', async invalidation => {
+    const db = connect(':memory:', true);
+    let generation = 0;
+    const admitted = vi.fn();
+    const inbox = getTaskInboxIngress();
+    const enqueue = vi.fn(async (request: SchedulerQueuedPromptRequest) => {
+      if (invalidation === 'cancel') {
+        await inbox.cancelWait(condition);
+        await request.findDeliveredClientId?.();
+      } else if (invalidation === 'cancel-after-lookup') {
+        await request.findDeliveredClientId?.();
+        await inbox.cancelWait(condition);
+      } else {
+        await request.findDeliveredClientId?.();
+        generation++;
+        db.sqlite.exec("UPDATE sessions SET cleared_at = 123 WHERE id = 'task'");
+      }
+      request.assertDispatchCurrent?.();
+      admitted();
+      return { clientId: request.clientId! };
+    });
+    const dispatcher = createTaskInboxWaitDispatcher({
+      assertCurrent: () => {},
+      captureBoundary: () => { const captured = generation; return () => { if (captured !== generation) throw new Error('cleared'); }; },
+      enqueue, persist: async () => {}, restoreArchived: async () => {}, log: { warn: vi.fn() },
+    });
+    try {
+      db.sqlite.exec("INSERT INTO sessions(id,status) VALUES ('task','active')");
+      await inbox.declareWait(condition);
+      await inbox.recordWaitObservation(observation);
+      await vi.waitFor(() => expect(enqueue).toHaveBeenCalledOnce());
+      await vi.waitFor(async () => expect(await inbox.pendingWaitWakes()).toEqual([]));
+      notifyTaskInboxAvailability(condition.sessionId);
+      expect(admitted).not.toHaveBeenCalled();
+    } finally { dispatcher.close(); db.close(); }
+  });
 });
 
 describe('execution terminal waits', () => {
   const condition = { sessionId: 'task', waitId: 'execution-result', clearedAt: null, executorId: 'build' };
   const outcomes: InboxExecutionTerminalOutcome[] = ['completed', 'failed', 'timeout', 'cancelled', 'abnormal-exit'];
+
+  it('matches an early durable terminal to independent waits and rejects conflicting duplicates', async () => {
+    const db = connect(':memory:', true);
+    try {
+      db.sqlite.exec("INSERT INTO sessions(id,status) VALUES ('task','active')");
+      const inbox = getTaskInboxIngress();
+      const fact = { sessionId: 'task', executorId: 'build', eventId: 'exit', clearedAt: null, outcome: 'completed' as const, result: 'done' };
+      expect(await inbox.recordExecutionTerminalFact(fact)).toBe(true);
+      expect(await inbox.recordExecutionTerminalFact(fact)).toBe(true);
+      await expect(inbox.recordExecutionTerminalFact({ ...fact, result: 'different' })).rejects.toThrow();
+      expect(await inbox.declareExecutionWait(condition)).toMatchObject({ state: 'matched', matchedEventId: 'exit' });
+      expect(await inbox.declareExecutionWait({ ...condition, waitId: 'independent' })).toMatchObject({ state: 'matched' });
+      expect(await inbox.pendingWaitWakes()).toHaveLength(2);
+      db.sqlite.exec("UPDATE sessions SET cleared_at = 123 WHERE id = 'task'");
+      expect(await inbox.pendingWaitWakes()).toHaveLength(0);
+      expect(await inbox.recordExecutionTerminalFact(fact)).toBe(false);
+    } finally { db.close(); }
+  });
+
+  it('matches a terminal arriving after the declaration only to the matching executor', async () => {
+    const db = connect(':memory:', true);
+    try {
+      db.sqlite.exec("INSERT INTO sessions(id,status) VALUES ('task','active')");
+      const inbox = getTaskInboxIngress();
+      await inbox.declareExecutionWait(condition);
+      await inbox.declareExecutionWait({ ...condition, waitId: 'other', executorId: 'other-build' });
+      const fact = { sessionId: 'task', executorId: 'build', eventId: 'exit', clearedAt: null, outcome: 'failed' as const, result: 'failed' };
+      await inbox.recordExecutionTerminalFact(fact);
+      await inbox.recordExecutionTerminalFact(fact);
+      expect((await inbox.pendingWaitWakes()).map(wake => wake.observation.waitId)).toEqual([condition.waitId]);
+      expect(await inbox.readWait({ ...condition, waitId: 'other' })).toMatchObject({ state: 'waiting' });
+    } finally { db.close(); }
+  });
+
+  it('retains an early execution terminal across database restart', async () => {
+    const folder = mkdtempSync(path.join(tmpdir(), 'task-inbox-terminal-'));
+    const file = path.join(folder, 'inbox.sqlite');
+    let db = connect(file, true);
+    try {
+      db.sqlite.exec("INSERT INTO sessions(id,status) VALUES ('task','active')");
+      await getTaskInboxIngress().recordExecutionTerminalFact({ sessionId: 'task', executorId: 'build', eventId: 'exit', clearedAt: null, outcome: 'completed', result: 'done' });
+      db.close();
+      db = connect(file);
+      expect(await getTaskInboxIngress().declareExecutionWait(condition)).toMatchObject({ state: 'matched', matchedEventId: 'exit' });
+      expect(await getTaskInboxIngress().pendingWaitWakes()).toHaveLength(1);
+    } finally { db.close(); rmSync(folder, { recursive: true, force: true }); }
+  });
+
+  it.each(['deleted', 'hard-delete'])('removes terminal facts when the task is %s', async mode => {
+    const db = connect(':memory:', true);
+    try {
+      db.sqlite.exec(`ALTER TABLE sessions ADD COLUMN title TEXT; ALTER TABLE sessions ADD COLUMN summary TEXT;
+        ALTER TABLE sessions ADD COLUMN list_preview TEXT; ALTER TABLE sessions ADD COLUMN list_preview_role TEXT;
+        ALTER TABLE sessions ADD COLUMN list_message_count INTEGER; ALTER TABLE sessions ADD COLUMN codex_plan_json TEXT;
+        ALTER TABLE sessions ADD COLUMN sdk_session_id TEXT; CREATE TABLE deleted_chat_vector_rows (rowid INTEGER);
+        CREATE TABLE embedding_jobs (source TEXT, source_id TEXT); CREATE TABLE auto_review_projections (session_id TEXT, lead_id TEXT);
+        CREATE TABLE mcp_app_view_states (session_id TEXT); CREATE TABLE subagent_runs (session_id TEXT); CREATE TABLE session_goals (session_id TEXT);`);
+      db.sqlite.exec("INSERT INTO sessions(id,status) VALUES ('task','active')");
+      await getTaskInboxIngress().recordExecutionTerminalFact({ sessionId: 'task', executorId: 'build', eventId: 'exit', clearedAt: null, outcome: 'completed', result: 'done' });
+      if (mode === 'deleted') db.sqlite.exec("UPDATE sessions SET status = 'deleted' WHERE id = 'task'");
+      else db.sqlite.exec("DELETE FROM sessions WHERE id = 'task'");
+      expect(db.sqlite.prepare('SELECT * FROM task_inbox_execution_terminals').all()).toEqual([]);
+    } finally { db.close(); }
+  });
 
   it.each(outcomes)('wakes a result waiter on %s, not just successful completion', async outcome => {
     const db = connect(':memory:', true);
@@ -323,6 +717,241 @@ describe('execution terminal waits', () => {
 });
 
 describe('persistent task inbox ingress', () => {
+  it('uses the background report as the only wake for waits declared before or after its terminal', async () => {
+    const db = connect(':memory:', true);
+    try {
+      db.sqlite.exec("INSERT INTO sessions(id,status) VALUES ('task','active')");
+      const inbox = getTaskInboxIngress();
+      const condition = { sessionId: 'task', executorId: 'run', waitId: 'first', clearedAt: null };
+      expect(await inbox.declareExecutionWait(condition)).toMatchObject({ state: 'waiting' });
+      const body = JSON.stringify({ sessionId: 'task', text: 'done', sessionClearedAt: null, terminalOutcome: 'completed' });
+      await inbox.retain('background-command', 'bgcmd:run', 'owner', body);
+      expect(await inbox.readWait(condition)).toMatchObject({ state: 'matched' });
+      expect(await inbox.pendingWaitWakes()).toEqual([]);
+      expect(await inbox.declareExecutionWait({ ...condition, waitId: 'second' })).toMatchObject({ state: 'matched' });
+      expect(await inbox.pendingWaitWakes()).toEqual([]);
+      expect(await inbox.read('background-command', 'bgcmd:run')).toMatchObject({ phase: 'pending' });
+    } finally { db.close(); }
+  });
+
+  it('settles an interrupted observation without asserting that the process exited', async () => {
+    const db = connect(':memory:', true);
+    try {
+      db.sqlite.exec("INSERT INTO sessions(id,status) VALUES ('task','active')");
+      const inbox = getTaskInboxIngress();
+      const condition = { sessionId: 'task', executorId: 'run', waitId: 'wait', clearedAt: null };
+      await inbox.declareExecutionWait(condition);
+      await inbox.retain('background-command', 'bgcmd:run', 'owner', JSON.stringify({
+        sessionId: 'task', text: 'detailed interrupted report', persistedContent: '结果未知', sessionClearedAt: null,
+        terminalOutcome: 'observation-lost',
+      }));
+      expect(await inbox.readWait(condition)).toMatchObject({ state: 'matched', matchedEventId: 'terminal' });
+      expect(await inbox.readExecutionTerminal(condition, 'terminal')).toMatchObject({ outcome: 'observation-lost', result: '结果未知' });
+      expect(await inbox.pendingWaitWakes()).toEqual([]);
+    } finally { db.close(); }
+  });
+
+  it('retries a background report as soon as the input boundary becomes available', async () => {
+    const db = connect(':memory:', true);
+    db.sqlite.exec("INSERT INTO sessions(id,status) VALUES ('task','active')");
+    let ready = false;
+    let onReady: (() => void) | undefined;
+    const enqueue = vi.fn(async () => {
+      db.sqlite.prepare('INSERT INTO messages(id,session_id,client_id,role,created_at) VALUES (?,?,?,?,?)')
+        .run('message', 'task', 'bgcmd:run', 'user', 1);
+      return { clientId: 'bgcmd:run' };
+    });
+    const adapter = createBackgroundCommandInbox({ authority: 'owner', assertCurrent: () => {}, enqueue,
+      captureBoundary: () => { if (!ready) throw new Error('not ready'); return () => {}; },
+      subscribeBoundaryReady: listener => { onReady = listener; return () => { onReady = undefined; }; },
+      persist: async () => {}, restoreArchived: async () => {}, log: { warn: vi.fn() } });
+    try {
+      await adapter.retain({ sessionId: 'task', text: 'done', persistedContent: 'done', sessionClearedAt: null,
+        terminalOutcome: 'completed', origin: { kind: 'scheduler', scheduleId: 'bgcmd:run', scheduleName: 'command' }, onAccepted: () => {} });
+      await vi.waitFor(() => expect(adapter.status()).toMatchObject([{ state: 'failed' }]));
+      expect(enqueue).not.toHaveBeenCalled();
+      ready = true;
+      onReady?.();
+      await vi.waitFor(async () => expect(await getTaskInboxIngress().read('background-command', 'bgcmd:run')).toMatchObject({ phase: 'settled' }));
+      expect(enqueue).toHaveBeenCalledOnce();
+    } finally { adapter.close(); db.close(); }
+    expect(onReady).toBeUndefined();
+  });
+
+  it('fences a clear between background report lookup and queue admission', async () => {
+    const db = connect(':memory:', true);
+    db.sqlite.exec("INSERT INTO sessions(id,status) VALUES ('task','active')");
+    let generation = 0;
+    const admitted = vi.fn();
+    const enqueue = vi.fn(async (request: { assertDispatchCurrent?: () => void }) => {
+      generation++;
+      request.assertDispatchCurrent?.();
+      admitted();
+      return { clientId: 'bgcmd:run' };
+    });
+    const adapter = createBackgroundCommandInbox({ authority: 'owner', assertCurrent: () => {}, enqueue,
+      captureBoundary: () => { const captured = generation; return () => { if (captured !== generation) throw new Error('cleared'); }; },
+      persist: async () => {}, restoreArchived: async () => {}, log: { warn: vi.fn() } });
+    try {
+      await adapter.retain({ sessionId: 'task', text: 'done', persistedContent: 'done', sessionClearedAt: null,
+        terminalOutcome: 'completed', origin: { kind: 'scheduler', scheduleId: 'bgcmd:run', scheduleName: 'command' }, onAccepted: () => {} });
+      await vi.waitFor(() => expect(adapter.status()).toMatchObject([{ state: 'failed' }]));
+      expect(admitted).not.toHaveBeenCalled();
+      db.sqlite.exec("UPDATE sessions SET cleared_at = 123 WHERE id = 'task'");
+      notifyTaskInboxAvailability('task');
+      await vi.waitFor(async () => expect(await getTaskInboxIngress().read('background-command', 'bgcmd:run')).toMatchObject({ phase: 'settled' }));
+      expect(enqueue).toHaveBeenCalledTimes(1);
+      expect(admitted).not.toHaveBeenCalled();
+    } finally { adapter.close(); db.close(); }
+  });
+
+  it('rejects a background report whose terminal ID conflicts with an existing fact', async () => {
+    const db = connect(':memory:', true);
+    try {
+      db.sqlite.exec("INSERT INTO sessions(id,status) VALUES ('task','active')");
+      const inbox = getTaskInboxIngress();
+      await inbox.recordExecutionTerminalFact({ sessionId: 'task', executorId: 'run', eventId: 'terminal', clearedAt: null, outcome: 'failed', result: 'old' });
+      const report = JSON.stringify({ sessionId: 'task', text: 'new', sessionClearedAt: null, terminalOutcome: 'completed' });
+      await expect(inbox.retain('background-command', 'bgcmd:run', 'owner', report)).rejects.toThrow('Execution terminal ID already bound');
+      expect(await inbox.read('background-command', 'bgcmd:run')).toBeUndefined();
+    } finally { db.close(); }
+  });
+
+  it('does not associate an old background report with a cleared session', async () => {
+    const db = connect(':memory:', true);
+    const enqueue = vi.fn(async () => ({ clientId: 'unexpected' }));
+    const adapter = createBackgroundCommandInbox({ authority: 'owner', assertCurrent: () => {}, enqueue,
+      persist: async () => {}, restoreArchived: async () => {}, log: { warn: vi.fn() } });
+    try {
+      db.sqlite.exec("INSERT INTO sessions(id,status,cleared_at) VALUES ('task','active',123)");
+      const inbox = getTaskInboxIngress();
+      await adapter.retain({ sessionId: 'task', text: 'done', persistedContent: 'done', sessionClearedAt: null,
+        terminalOutcome: 'completed', origin: { kind: 'scheduler', scheduleId: 'bgcmd:run', scheduleName: 'command' }, onAccepted: () => {} });
+      expect(db.sqlite.prepare('SELECT * FROM task_inbox_execution_terminals').all()).toEqual([]);
+      expect(await inbox.declareExecutionWait({ sessionId: 'task', waitId: 'new', executorId: 'run', clearedAt: 123 })).toMatchObject({ state: 'waiting' });
+      await vi.waitFor(async () => expect(await inbox.read('background-command', 'bgcmd:run')).toMatchObject({ phase: 'settled' }));
+      expect(enqueue).not.toHaveBeenCalled();
+    } finally { adapter.close(); db.close(); }
+  });
+
+  it('rolls back the background report if its terminal fact cannot be persisted', async () => {
+    const db = connect(':memory:', true);
+    db.sqlite.exec("INSERT INTO sessions(id,status) VALUES ('task','active'); CREATE TRIGGER fail_terminal BEFORE INSERT ON task_inbox_execution_terminals BEGIN SELECT RAISE(ABORT, 'terminal write failed'); END;");
+    const persisted = vi.fn();
+    const adapter = createBackgroundCommandInbox({ authority: 'owner', assertCurrent: () => {},
+      enqueue: async () => ({ retry: true as const }), persist: async () => {}, restoreArchived: async () => {}, log: { warn: vi.fn() } });
+    try {
+      await expect(adapter.retain({ sessionId: 'task', text: 'done', persistedContent: 'done', sessionClearedAt: null,
+        terminalOutcome: 'completed', origin: { kind: 'scheduler', scheduleId: 'bgcmd:run', scheduleName: 'command' },
+        onAccepted: () => {}, onSnapshotPersisted: persisted })).rejects.toThrow('terminal write failed');
+      expect(persisted).not.toHaveBeenCalled();
+      expect(await getTaskInboxIngress().read('background-command', 'bgcmd:run')).toBeUndefined();
+    } finally { adapter.close(); db.close(); }
+  });
+
+  it('restores after a transient read failure and recognizes legacy report identity without replay', async () => {
+    const db = connect(':memory:', true);
+    const enqueue = vi.fn(async () => ({ clientId: 'unexpected' }));
+    const options = { authority: 'owner', assertCurrent: () => {}, enqueue, persist: async () => {}, restoreArchived: vi.fn(async () => {}), log: { warn: vi.fn() } };
+    const ingress = getTaskInboxIngress();
+    const pending = vi.spyOn(Object.getPrototypeOf(ingress), 'pending').mockRejectedValueOnce(new Error('temporary read failure'));
+    let adapter: ReturnType<typeof createBackgroundCommandInbox> | undefined;
+    try {
+      db.sqlite.exec("INSERT INTO sessions(id,status) VALUES ('task','archived')");
+      const origin = { kind: 'scheduler', scheduleId: 'bgcmd:legacy', scheduleName: 'command' };
+      db.sqlite.prepare('INSERT INTO messages(id,session_id,client_id,role,agent_meta,created_at) VALUES (?,?,?,?,?,?)')
+        .run('history', 'task', 'old-random-id', 'user', JSON.stringify({ origin }), 1);
+      await ingress.retain('background-command', origin.scheduleId, 'owner', JSON.stringify({ sessionId: 'task', text: 'result', persistedContent: 'summary', origin }));
+      await ingress.retain('background-command', 'bgcmd:deleted', 'owner', JSON.stringify({ sessionId: 'removed', text: 'result', persistedContent: 'summary', origin: { ...origin, scheduleId: 'bgcmd:deleted' } }));
+      adapter = createBackgroundCommandInbox(options);
+      await vi.waitFor(async () => {
+        expect(await ingress.read('background-command', origin.scheduleId)).toMatchObject({ phase: 'settled' });
+        expect(await ingress.read('background-command', 'bgcmd:deleted')).toMatchObject({ phase: 'settled' });
+      }, { timeout: 5_000 });
+      expect(enqueue).not.toHaveBeenCalled();
+      expect(options.restoreArchived).not.toHaveBeenCalled();
+      expect(options.log.warn).toHaveBeenCalledWith('Background command inbox restoration failed');
+    } finally { adapter?.close(); pending.mockRestore(); db.close(); }
+  });
+
+  it('restores an archived report target before delivering and retains a failed restoration for retry', async () => {
+    const db = connect(':memory:', true);
+    db.sqlite.exec(`
+      ALTER TABLE sessions ADD COLUMN title TEXT;
+      ALTER TABLE sessions ADD COLUMN summary TEXT;
+      ALTER TABLE sessions ADD COLUMN list_preview TEXT;
+      ALTER TABLE sessions ADD COLUMN list_preview_role TEXT;
+      ALTER TABLE sessions ADD COLUMN list_message_count INTEGER;
+      ALTER TABLE sessions ADD COLUMN codex_plan_json TEXT;
+      ALTER TABLE sessions ADD COLUMN sdk_session_id TEXT;
+      CREATE TABLE embedding_jobs (source TEXT, source_id TEXT);
+      CREATE TABLE deleted_chat_vector_rows (rowid INTEGER);
+      CREATE TABLE auto_review_projections (session_id TEXT, lead_id TEXT);
+      CREATE TABLE mcp_app_view_states (session_id TEXT);
+      CREATE TABLE subagent_runs (session_id TEXT);
+      CREATE TABLE session_goals (session_id TEXT);
+    `);
+    const source = 'background-command', clientId = 'bgcmd:archived';
+    const restoreArchived = vi.fn(async (sessionId: string, beforeWrite: () => void) => {
+      beforeWrite();
+      db.sqlite.prepare("UPDATE sessions SET status = 'active' WHERE id = ?").run(sessionId);
+    }).mockRejectedValueOnce(new Error('temporary restoration failure'));
+    const enqueue = vi.fn(async () => {
+      expect(db.sqlite.prepare('SELECT status FROM sessions WHERE id = ?').pluck().get('task')).toBe('active');
+      db.sqlite.prepare('INSERT INTO messages(id,session_id,client_id,role,created_at) VALUES (?,?,?,?,?)').run('message', 'task', clientId, 'user', 1);
+      return { clientId };
+    });
+    const adapter = createBackgroundCommandInbox({ authority: 'owner', assertCurrent: () => {}, enqueue,
+      persist: async () => {}, restoreArchived, log: { warn: vi.fn() } });
+    try {
+      db.sqlite.exec("INSERT INTO sessions(id,status) VALUES ('task','archived')");
+      const origin = { kind: 'scheduler' as const, scheduleId: clientId, scheduleName: 'command' };
+      await adapter.retain({ sessionId: 'task', text: 'result', persistedContent: 'summary', origin, onAccepted: () => {} });
+      await vi.waitFor(() => expect(adapter.status()).toMatchObject([{ state: 'failed' }]));
+      expect(restoreArchived).toHaveBeenCalledOnce();
+      expect(enqueue).not.toHaveBeenCalled();
+      expect(await getTaskInboxIngress().read(source, clientId)).toMatchObject({ phase: 'claimed' });
+      notifyTaskInboxAvailability('task');
+      await vi.waitFor(async () => expect(await getTaskInboxIngress().read(source, clientId)).toMatchObject({ phase: 'settled' }));
+      expect(restoreArchived).toHaveBeenCalledTimes(2);
+      expect(enqueue).toHaveBeenCalledOnce();
+    } finally { adapter.close(); db.close(); }
+  });
+
+  it('hands off background reports durably while paused and restores with the same delivery identity', async () => {
+    const db = connect(':memory:', true);
+    const source = 'background-command', clientId = 'bgcmd:run';
+    let paused = true;
+    const enqueue = vi.fn(async (request: { clientId?: string; sessionId: string }) => {
+      expect(request).toMatchObject({ clientId, sessionId: 'task', terminalOutcome: 'completed' });
+      if (paused) return { retry: true as const };
+      db.sqlite.prepare('INSERT INTO messages(id,session_id,client_id,role,created_at) VALUES (?, ?, ?, ?, ?)').run('message', 'task', clientId, 'user', 1);
+      return { clientId };
+    });
+    const options = { authority: 'owner', assertCurrent: () => {}, enqueue, persist: async () => {}, restoreArchived: vi.fn(async () => {}), log: { warn: vi.fn() } };
+    let adapter = createBackgroundCommandInbox(options);
+    try {
+      db.sqlite.exec("INSERT INTO sessions(id) VALUES ('task')");
+      const persisted = vi.fn();
+      const request = { sessionId: 'task', text: 'result', persistedContent: 'summary', sessionClearedAt: null, terminalOutcome: 'completed' as const, origin: { kind: 'scheduler' as const, scheduleId: clientId, scheduleName: 'command' }, onAccepted: () => {}, onSnapshotPersisted: persisted };
+      await adapter.retain(request);
+      expect(persisted).toHaveBeenCalledOnce();
+      expect(await getTaskInboxIngress().declareExecutionWait({ sessionId: 'task', executorId: 'run', waitId: 'wait-run', clearedAt: null })).toMatchObject({ state: 'matched' });
+      await vi.waitFor(() => expect(enqueue).toHaveBeenCalledOnce());
+      expect(await getTaskInboxIngress().read(source, clientId)).toMatchObject({ phase: 'claimed' });
+      expect(JSON.parse((await getTaskInboxIngress().read(source, clientId))!.payload)).toMatchObject({ terminalOutcome: 'completed' });
+      expect(adapter.status()).toEqual([expect.objectContaining({ runId: 'run', sessionId: 'task', state: 'retrying', attempts: 1 })]);
+      adapter.close();
+      paused = false;
+      adapter = createBackgroundCommandInbox(options);
+      notifyTaskInboxAvailability('task');
+      await vi.waitFor(async () => expect(await getTaskInboxIngress().read(source, clientId)).toMatchObject({ phase: 'settled' }));
+      expect(enqueue).toHaveBeenCalledTimes(2);
+      await vi.waitFor(() => expect(adapter.status()).toEqual([]));
+      await adapter.retain(request);
+      expect(enqueue).toHaveBeenCalledTimes(2);
+    } finally { adapter.close(); db.close(); }
+  });
   it('cancels in-flight and queued inputs only in the selected lane across restart', async () => {
     const folder = mkdtempSync(path.join(tmpdir(), 'durable-im-cancel-'));
     const file = path.join(folder, 'test.sqlite');
@@ -575,6 +1204,97 @@ describe('persistent task inbox ingress', () => {
     } finally { db.close(); rmSync(folder, { recursive: true, force: true }); }
   });
 
+  it.each(['pending', 'claimed'] as const)('recovers a persisted cancellation before %s input can replay', async phase => {
+    const folder = mkdtempSync(path.join(tmpdir(), 'hook-cancel-restart-'));
+    const file = path.join(folder, 'test.sqlite');
+    const ledgerFile = path.join(folder, 'ledger.json');
+    const openLedger = () => createHookRequestLedger({ filePath: ledgerFile, log: { warn: () => {} } });
+    let db = connect(file, true);
+    try {
+      const inbox = getTaskInboxIngress();
+      const frame = makeTaskDispatch({ requestId: 'cancelled', externalKey: 'telegram:dm:bot:user:g0', workspace: 'chat', prompt: 'private' });
+      const row = await inbox.retain('hook:channel', frame.payload.requestId, 'binding', serializeHookInput(frame));
+      if (phase === 'claimed') {
+        const ticket = hookInboxTicket(inbox, row, readHookInput(row.payload), () => {}, 'old-host');
+        expect(await ticket.bindTarget('task', true)).toBe(true);
+        expect(await ticket.claim()).toBe(true);
+      }
+      expect(openLedger().recordCancellation!(row.source, row.messageId)).toBe(true);
+      db.close(); db = connect(file);
+      const restored = getTaskInboxIngress();
+      const [saved] = await restored.pending(row.source, true);
+      const ledger = openLedger();
+      const status = () => ledger.cancellationStatus!(saved.source, saved.messageId);
+      expect(await reconcileHookCancellation(restored, saved, status, () => true, () => {}, () => true)).toBe(true);
+      expect((await restored.read(row.source, row.messageId))?.phase).toBe(phase);
+      expect(await reconcileHookCancellation(restored, saved, status, () => false, () => {})).toBe(true);
+      expect((await restored.read(row.source, row.messageId))?.phase).toBe(phase);
+      expect(await reconcileHookCancellation(restored, saved, status, () => false, () => {}, () => true)).toBe(true);
+      db.close(); db = connect(file);
+      expect(await getTaskInboxIngress().read(row.source, row.messageId)).toMatchObject({ phase: 'settled', payload: '' });
+      expect(openLedger().cancellationStatus!(row.source, row.messageId)).toBe('cancelled');
+      expect(openLedger().cancellationStatus!('other-account', row.messageId)).toBe('clear');
+    } finally { db.close(); rmSync(folder, { recursive: true, force: true }); }
+  });
+
+  it('seals the queued input after the admission trigger removed its Hook payload and the process restarted', async () => {
+    const folder = mkdtempSync(path.join(tmpdir(), 'hook-queue-cancel-'));
+    const file = path.join(folder, 'test.sqlite');
+    const ledgerFile = path.join(folder, 'ledger.json');
+    const openLedger = () => createHookRequestLedger({ filePath: ledgerFile, log: { warn: () => {} } });
+    let db = connect(file, true);
+    try {
+      db.sqlite.exec("INSERT INTO sessions(id) VALUES ('task')");
+      const inbox = getTaskInboxIngress();
+      const frame = makeTaskDispatch({ requestId: 'queue-cancel', externalKey: 'telegram:dm:bot:user:g0', workspace: 'chat', prompt: 'private' });
+      const row = await inbox.retain('hook:channel', frame.payload.requestId, 'binding', serializeHookInput(frame));
+      const ticket = hookInboxTicket(inbox, row, readHookInput(row.payload), () => {}, 'old-host');
+      expect(await ticket.bindTarget('task', false)).toBe(true);
+      const clientId = ticket.inputClientId!;
+      expect(await ticket.claim()).toBe(true);
+      const queued = { clientId, text: 'private', persistedContent: 'private', chatMessage: {}, createOpts: { agentKind: 'pi' } };
+      db.sqlite.prepare('INSERT INTO agent_input_queue_snapshots(session_id,payload,updated_at) VALUES (?,?,?)').run('task', JSON.stringify([queued]), 1);
+      expect(await inbox.read(row.source, row.messageId)).toMatchObject({ phase: 'settled', payload: '' });
+      expect(openLedger().recordCancellation!(row.source, row.messageId)).toBe(true);
+      db.close(); db = connect(file);
+      expect(await getPersistedInputClientIds('task', [clientId])).toEqual(new Set());
+      await reconcileHookQueueCancellations('task', [clientId], openLedger(), () => {});
+      db.close(); db = connect(file);
+      expect(await getPersistedInputClientIds('task', [clientId])).toEqual(new Set([clientId]));
+      expect(db.sqlite.prepare('SELECT role FROM messages WHERE session_id = ? AND client_id = ?').get('task', clientId)).toEqual({ role: 'message_tombstone' });
+    } finally { db.close(); rmSync(folder, { recursive: true, force: true }); }
+  });
+
+  it('removes a restored queued input immediately and persists its cancellation across restart', async () => {
+    const folder = mkdtempSync(path.join(tmpdir(), 'hook-live-queue-cancel-'));
+    const file = path.join(folder, 'test.sqlite');
+    const ledgerFile = path.join(folder, 'ledger.json');
+    const openLedger = () => createHookRequestLedger({ filePath: ledgerFile, log: { warn: () => {} } });
+    let db = connect(file, true);
+    try {
+      db.sqlite.exec("INSERT INTO sessions(id) VALUES ('task')");
+      const inbox = getTaskInboxIngress();
+      const frame = makeTaskDispatch({ requestId: 'live-cancel', externalKey: 'telegram:dm:bot:user:g0', workspace: 'chat', prompt: 'private' });
+      const row = await inbox.retain('hook:channel', frame.payload.requestId, 'binding', serializeHookInput(frame));
+      const ticket = hookInboxTicket(inbox, row, readHookInput(row.payload), () => {}, 'old-host');
+      expect(await ticket.bindTarget('task', false)).toBe(true);
+      const clientId = ticket.inputClientId!;
+      expect(await ticket.claim()).toBe(true);
+      const queued = { clientId, text: 'private', persistedContent: 'private', chatMessage: {}, createOpts: { agentKind: 'pi' } };
+      db.sqlite.prepare('INSERT INTO agent_input_queue_snapshots(session_id,payload,updated_at) VALUES (?,?,?)').run('task', JSON.stringify([queued]), 1);
+      await reconcileHookQueueCancellations('task', [clientId], openLedger(), () => {});
+      expect(cachedHookQueueTarget(row.source, row.messageId)).toEqual({ sessionId: 'task', clientId });
+      expect(openLedger().recordCancellation!(row.source, row.messageId)).toBe(true);
+      const live = [clientId];
+      const cancel = cancelHookQueueDelivery('task', clientId, () => {}, () => { live.splice(0, 1); }, async () => {});
+      expect(live).toEqual([]);
+      await cancel;
+      db.close(); db = connect(file);
+      expect(cachedHookQueueTarget(row.source, row.messageId)).toBeUndefined();
+      expect(await getPersistedInputClientIds('task', [clientId])).toEqual(new Set([clientId]));
+    } finally { db.close(); rmSync(folder, { recursive: true, force: true }); }
+  });
+
   it('reclaims only an unstarted reservation and fences the old provider attempt', async () => {
     const db = connect(':memory:', true);
     try {
@@ -603,6 +1323,68 @@ describe('persistent task inbox ingress', () => {
       expect(await next.sealClaim!()).toBe(true);
       authorized = false;
       await expect(next.sealClaim!()).rejects.toThrow('revoked');
+    } finally { db.close(); }
+  });
+
+  it.each(['bind', 'claim', 'seal'] as const)('settles a persisted %s with a lost response before restart', async (operation) => {
+    const folder = mkdtempSync(path.join(tmpdir(), 'hook-settle-'));
+    const file = path.join(folder, 'test.sqlite');
+    let db = connect(file, true);
+    try {
+      const inbox = getTaskInboxIngress();
+      const frame = makeTaskDispatch({ requestId: operation, externalKey: 'telegram:dm:bot:user:g0', workspace: 'chat', prompt: 'hello' });
+      const row = await inbox.retain('hook:channel', operation, 'binding', serializeHookInput(frame));
+      const ticket = hookInboxTicket(inbox, row, readHookInput(row.payload), () => {}, 'host');
+      if (operation === 'bind') {
+        const update = inbox.updatePayload.bind(inbox);
+        vi.spyOn(inbox, 'updatePayload').mockImplementationOnce(async (...args) => { await update(...args); throw new Error('lost'); });
+        await expect(ticket.bindTarget('task', true)).rejects.toThrow('lost');
+      } else {
+        expect(await ticket.bindTarget('task', true)).toBe(true);
+        if (operation === 'claim') {
+          const claim = inbox.claim.bind(inbox);
+          vi.spyOn(inbox, 'claim').mockImplementationOnce(async (...args) => { await claim(...args); throw new Error('lost'); });
+          await expect(ticket.claim()).rejects.toThrow('lost');
+        } else {
+          expect(await ticket.claim()).toBe(true);
+          const update = inbox.updateClaim.bind(inbox);
+          vi.spyOn(inbox, 'updateClaim').mockImplementationOnce(async (...args) => { await update(...args); throw new Error('lost'); });
+          await expect(ticket.sealClaim!()).rejects.toThrow('lost');
+        }
+      }
+      expect(await ticket.settle()).toBe(true);
+      db.close(); db = connect(file);
+      const reopened = getTaskInboxIngress();
+      expect(await reopened.pending(row.source, true)).toEqual([]);
+      expect(await reopened.read(row.source, row.messageId)).toMatchObject({ phase: 'settled', payload: '' });
+    } finally { db.close(); rmSync(folder, { recursive: true, force: true }); }
+  });
+
+  it('recognizes its own committed Hook claim after a lost response but rejects other tickets', async () => {
+    const db = connect(':memory:', true);
+    try {
+      const inbox = getTaskInboxIngress();
+      const frame = makeTaskDispatch({ requestId: 'lost-claim-response', externalKey: 'telegram:dm:bot:user:g0', workspace: 'chat', prompt: 'hello' });
+      const row = await inbox.retain('hook:channel', frame.payload.requestId, 'binding', serializeHookInput(frame));
+      const ticket = hookInboxTicket(inbox, row, readHookInput(row.payload), () => {}, 'host');
+      expect(await ticket.bindTarget('task', true)).toBe(true);
+      const bound = (await inbox.read(row.source, row.messageId))!;
+      const competitor = hookInboxTicket(inbox, bound, readHookInput(bound.payload), () => {}, 'host');
+      const claim = inbox.claim.bind(inbox);
+      vi.spyOn(inbox, 'claim').mockImplementationOnce(async (...args) => {
+        expect(await claim(...args)).toBe(true);
+        throw new Error('claim response lost');
+      });
+      await expect(ticket.claim()).rejects.toThrow('claim response lost');
+      const current = (await inbox.read(row.source, row.messageId))!;
+      expect(current.phase).toBe('claimed');
+      expect(await competitor.claim()).toBe(false);
+      expect(await ticket.claim()).toBe(true);
+      expect(await inbox.read(row.source, row.messageId)).toEqual(current);
+      const recovered = hookInboxTicket(inbox, current, readHookInput(current.payload), () => {}, 'host');
+      expect(await recovered.claim()).toBe(false);
+      expect(await ticket.sealClaim!()).toBe(true);
+      expect(await ticket.settle()).toBe(true);
     } finally { db.close(); }
   });
 

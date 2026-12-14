@@ -23,6 +23,9 @@ function seed(dir: string) {
       db.prepare('INSERT INTO agent_input_queue_snapshots(session_id, payload, updated_at) VALUES (?, ?, ?)').run(id, JSON.stringify([item]), Date.now());
     }
     db.exec(readFileSync(new URL('../../../desktop/drizzle/0179_task_inbox_ingress.sql', import.meta.url), 'utf8'));
+    db.exec(readFileSync(new URL('../../../desktop/drizzle/0180_task_inbox_waits.sql', import.meta.url), 'utf8'));
+    db.exec(readFileSync(new URL('../../../desktop/drizzle/0181_task_inbox_execution_terminals.sql', import.meta.url), 'utf8'));
+    db.exec(readFileSync(new URL('../../../desktop/drizzle/0182_task_inbox_target_cleanup.sql', import.meta.url), 'utf8'));
   } finally { db.close(); }
 }
 

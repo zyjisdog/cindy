@@ -507,6 +507,7 @@ export const MOBILE_REMOTE_INVOKE_CHANNELS = [
   'maker:schedule:update',
   'maker:schedule:list-runs',
   'maker:schedule:run-now',
+  'maker:schedule:run-now:v2',
   'maker:schedule:pause',
   'maker:schedule:resume',
   'maker:schedule:delete',

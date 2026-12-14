@@ -7672,5 +7672,6 @@ describe('on-demand official project runner', () => {
     expect(cleanup).toHaveBeenCalledOnce();
     expect(projectAccess.activated).not.toHaveBeenCalled();
     expect(fakeMaker.createSession).toHaveBeenCalledTimes(1);
+    expect(h.createMessage).toHaveBeenCalledTimes(1);
   });
 });
