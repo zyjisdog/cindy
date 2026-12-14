@@ -1,4 +1,5 @@
 import { createInlineImagePreprocessor } from './inlineImagePreprocessor.js';
+import { bindHttpModelRequest, captureModelResponse, takeHttpModelRequest, WebSocketModelUsage } from './model-request-usage.js';
 import { withCopilotForwardHeaders } from './copilot-account-url.js';
 
 import {
@@ -412,13 +413,27 @@ const MAX_RECENT_RESPONSE_TURNS = 8;
 const responsesAttemptsByThread = new Map<string, Map<string, ResponsesAttempt>>();
 const responsesAttemptByHeaders = new WeakMap<RequestTransformCtx['headers'], ResponsesAttempt>();
 
+function codexRequestTurn(threadId: string, headers: RequestTransformCtx['headers'], frame?: unknown) {
+  const client = isPlainObject(frame) && isPlainObject(frame.client_metadata) ? frame.client_metadata : undefined;
+  const value = client?.['x-codex-turn-metadata'] ?? headerValue(headers, 'x-codex-turn-metadata');
+  const metadata = typeof value === 'string' ? parseJsonObject(value) : undefined;
+  return metadata?.thread_id === threadId && metadata.request_kind === 'turn'
+    && typeof metadata.turn_id === 'string'
+    ? metadata.turn_id : null;
+}
+
+function modelRequestScope(sessionId: string, headers: RequestTransformCtx['headers'], frame?: unknown) {
+  const threadId = selectedThreadIdFromHeaders(headers);
+  if (threadToSession.get(threadId) !== sessionId) return;
+  if (sessionToThread.get(sessionId) === threadId && headerValue(headers, 'x-openai-subagent')) return;
+  const turnId = codexRequestTurn(threadId, headers, frame);
+  return turnId ? { threadId, turnId } : undefined;
+}
+
 function beginResponsesAttempt(threadId: string, headers: RequestTransformCtx['headers']): (() => void) | undefined {
   const sessionId = threadToSession.get(threadId);
   if (!sessionId || sessionToThread.get(sessionId) !== threadId) return;
-  const metadata = parseJsonObject(headerValue(headers, 'x-codex-turn-metadata'));
-  const turnId = metadata?.thread_id === threadId && metadata.request_kind === 'turn'
-    && !headerValue(headers, 'x-openai-subagent') && typeof metadata.turn_id === 'string'
-    ? metadata.turn_id : null;
+  const turnId = headerValue(headers, 'x-openai-subagent') ? null : codexRequestTurn(threadId, headers);
   const active = activeResponsesByThread.get(threadId) ?? new Set<ResponsesAttempt>();
   const attempt: ResponsesAttempt = { sessionId, turnId, ambiguous: false };
   for (const other of active) {
@@ -529,14 +544,18 @@ function observeInboundWebSocketUsage(
   headers: Readonly<Record<string, string>>,
   fallbackThreadId: string,
   message: Buffer,
+  links: WebSocketModelUsage,
 ): void {
   if (message.length === 0 || message.length > CODEX_USAGE_WS_INSPECT_MAX_BYTES) return;
-  if (!message.includes('"usage"')) return;
+  const hasUsage = message.includes('"usage"');
+  if (!hasUsage && !links.expects(message)) return;
   if (guardianParentThreadIdFromHeaders(headers)) return;
   const sessionId = sessionIdFromHeaders(headers);
   if (!sessionId) return;
   const parsed = parseJsonObject(message.toString('utf8'));
   if (!parsed) return;
+  links.receive(parsed);
+  if (!hasUsage) return;
   const threadId = fallbackThreadId || selectedThreadIdFromHeaders(headers) || undefined;
   captureUsagePricing(sessionId, undefined, threadId)(parsed);
 }
@@ -4117,10 +4136,17 @@ async function createCodexProxyHandle(
         return { ...decision, headerOverride: { ...decision?.headerOverride, 'accept-encoding': 'identity' } };
       };
       const policy = ports.withRuntimeModelRequestPolicy;
-      if (!policy || !context.sessionId || guestProviderId) return finishForward(decision);
-      const identity = requestIdentity(ctx.headers, context.sessionId, customProviderId ?? context.providerId, !!context.subagentRoute);
+      const sessionId = context.sessionId;
+      if (!policy || !sessionId || guestProviderId) return finishForward(decision);
+      const identity = requestIdentity(ctx.headers, sessionId, customProviderId ?? context.providerId, !!context.subagentRoute);
       const apply = (target?: RequestIdentity) => {
-        const adjusted = target ? policy(decision, target, ctx) : decision;
+        const adjusted = target ? policy(decision, {
+          ...target,
+          onRequestIdentity: identity => {
+            const scope = modelRequestScope(sessionId, ctx.headers);
+            if (scope) bindHttpModelRequest(ctx.headers, sessionId, identity, scope);
+          },
+        }, ctx) : decision;
         return adjusted instanceof Promise ? adjusted.then(finishForward) : finishForward(adjusted);
       };
       return identity instanceof Promise ? identity.then(apply) : apply(identity);
@@ -4139,6 +4165,7 @@ async function createCodexProxyHandle(
     fullReplay: boolean,
     ctx: { url: string; headers: Readonly<Record<string, string>> },
     signal: AbortSignal,
+    onUsage: (record: (body: unknown) => void) => void,
   ): Promise<Buffer> => {
     if (ports.transformWebSocketModelRequest && !guestProviderId && !isCollabSpawnRequest(ctx.headers)) {
       const sessionId = sessionIdFromHeaders(ctx.headers);
@@ -4147,7 +4174,20 @@ async function createCodexProxyHandle(
         const route = providerContextForRequest(ctx.headers, model);
         const identity = await requestIdentity(ctx.headers, sessionId, route.providerId, !!route.subagentRoute);
         if (identity) {
-          const next = await ports.transformWebSocketModelRequest(request, parsed, identity, signal);
+          const next = await ports.transformWebSocketModelRequest(
+            request,
+            parsed,
+            {
+              ...identity,
+              onRequestIdentity: identity => {
+                const scope = modelRequestScope(sessionId, ctx.headers, parsed);
+                if (!scope) return;
+                const record = captureModelResponse(sessionId, identity, scope);
+                if (record) onUsage(record);
+              },
+            },
+            signal,
+          );
           if (next !== request) {
             request = next;
             try { parsed = JSON.parse(request.toString('utf8')); } catch { }
@@ -4280,6 +4320,7 @@ async function createCodexProxyHandle(
     bound?: BoundWebSocketAccess,
   ) => {
     const wsThreadId = selectedThreadIdFromHeaders(ctx.headers);
+    const links = new WebSocketModelUsage();
     const pendingGuestUsageRecorders: Array<{ responseId?: string; record: (value: unknown) => void }> = [];
     return codexTextOnlyWebSocketTransforms(
       () => isCodexTextOnly(wsThreadId),
@@ -4403,7 +4444,8 @@ async function createCodexProxyHandle(
         const next = shortenCodexCallIds(sanitizedReasoning ?? body) ?? sanitizedReasoning;
         const request = next ? Buffer.from(JSON.stringify(next)) : message;
         const fullReplay = isFullCodexWebSocketReplay(body);
-        let fitted = await fitWebSocketRequest(request, next ?? body, fullReplay, ctx, signal);
+        let recordUsage: ((body: unknown) => void) | undefined;
+        let fitted = await fitWebSocketRequest(request, next ?? body, fullReplay, ctx, signal, record => { recordUsage = record; });
         if (revalidateAfterFit && !await revalidateAfterFit()) {
           markWebSocketAccessFallback(ctx.headers, Boolean(guestProviderId), fallbackSessionId);
           throw new Error('CODEX_WEBSOCKET_ACCESS_REVOKED');
@@ -4420,11 +4462,12 @@ async function createCodexProxyHandle(
             pendingGuestUsageRecorders.push({ record: recorder });
           }
         }
+        if (isPlainObject(body) && body.type === 'response.create') links.begin(recordUsage);
         return fitted;
       },
       (message) => {
         observeInboundWebSocketCapacity(wsThreadId, message);
-        observeInboundWebSocketUsage(ctx.headers, wsThreadId, message);
+        observeInboundWebSocketUsage(ctx.headers, wsThreadId, message, links);
         if (guestSessionId && pendingGuestUsageRecorders.length > 0
           && message.length > 0 && message.length <= CODEX_USAGE_WS_INSPECT_MAX_BYTES
           && (message.includes('"response.created"')
@@ -4674,10 +4717,11 @@ async function createCodexProxyHandle(
             }
           }
         }
-        return record
+        const link = takeHttpModelRequest(ctx.requestHeaders);
+        return record || link
           ? createUsagePricingObserver(
               ctx.responseHeaders['content-type'] ?? '',
-              record,
+              value => { record?.(value); link?.(value); },
               ctx.responseHeaders['content-encoding'] ?? '',
             )
           : null;
