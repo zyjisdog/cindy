@@ -36,6 +36,7 @@ export type DualDeliveryDecision =
       abandonUnpairedFlat?: () => void;
       commitTopic?: () => boolean;
       abandonTopic?: () => void;
+      retryAdmission?: () => void;
     }
   | { kind: 'suppress-main-copy' };
 
@@ -57,9 +58,9 @@ function createDualState() {
 }
 const S = () => scopeSlot(dual_SLOT, createDualState);
 
-type LogicalSendIdentity = Omit<DualDeliveryInput, 'messageId' | 'threadId'>;
+export type LogicalSendIdentity = Omit<DualDeliveryInput, 'messageId' | 'threadId'>;
 
-function logicalSendKey(input: LogicalSendIdentity): string | null {
+export function logicalSendKey(input: LogicalSendIdentity): string | null {
   if (!input.createTime) return null;
   return createHash('sha256')
     .update(input.appId)
@@ -187,10 +188,18 @@ function abandonTopicRoute(key: string, rec: RecentFlatRecord): void {
   }
 }
 
+function retryAdmission(key: string, lease: RecentFlatRecord): void {
+  if (S().topicLeases.get(key) !== lease && S().recentFlats.get(key) !== lease) return;
+  if (S().topicLeases.get(key) === lease) S().topicLeases.delete(key);
+  if (S().recentFlats.get(key) === lease) S().recentFlats.delete(key);
+  S().confirmed.delete(key);
+  S().recentThreads.delete(key);
+}
+
 function topicRouteCallbacks(
   key: string,
   existingLease?: RecentFlatRecord,
-): { commitTopic: () => boolean; abandonTopic: () => void } {
+): { commitTopic: () => boolean; abandonTopic: () => void; retryAdmission: () => void } {
   const existing = existingLease ?? S().topicLeases.get(key);
   const lease =
     existing?.state === 'pending' || existing?.state === 'committed'
@@ -199,6 +208,7 @@ function topicRouteCallbacks(
   return {
     commitTopic: () => commitTopicRoute(key, lease),
     abandonTopic: () => abandonTopicRoute(key, lease),
+    retryAdmission: () => retryAdmission(key, lease),
   };
 }
 
@@ -366,6 +376,7 @@ export async function coordinateDualDelivery(
         commitUnpairedFlat: () => commitUnpairedFlatRoute(key, lease),
         isUnpairedFlatTakenOver: () => isUnpairedFlatTakenOver(lease),
         abandonUnpairedFlat: () => abandonUnpairedFlatRoute(key, lease),
+        retryAdmission: () => retryAdmission(key, lease),
       })
     : dispatchRoute();
 }

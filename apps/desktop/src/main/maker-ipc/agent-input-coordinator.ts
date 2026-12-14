@@ -1,3 +1,5 @@
+import { notifyTaskInboxAvailability } from './task-event-inbox.js';
+import { createQueuedDispatchReceipts } from './queuedDispatchReceipts.js';
 import { cancelSessionUsageWait, editQueueText, finalizeQueueContent, hasQueuedCompactBarrier, nextSessionClearBoundary, toggleQueueLock, updateInteractionLock } from './sessionControlCore.js';
 import { bindRemoteRunResume, type RemoteRunResumePin } from '../remote-agent/controller/readRecovery';
 import { compactDispatchReceipt, compactDispatchException, isSessionRunningError } from './compactDispatchReceiptCore.js';
@@ -603,6 +605,7 @@ export interface AgentInputCoordinatorDeps {
   ) => void | Promise<void>;
   loadClearBoundary?: (sessionId: string) => Promise<unknown>;
   loadQueueSnapshot?: (sessionId: string) => Promise<AgentInputQueuedMessage[] | AgentInputQueueSnapshotState>;
+  discardTransientInbox?: () => void;
   getPersistedClientIds?: (sessionId: string, clientIds: string[], batchRecoveryIds?: ReadonlySet<string>) => Promise<Set<string>>;
   getQueueAttachmentReceipts?: (sessionId: string, clientId: string) => QueuedAttachmentReceipt[];
   restoreQueueAttachments?: (sessionId: string, clientId: string, receipts: QueuedAttachmentReceipt[]) => void;
@@ -1117,6 +1120,18 @@ function isSchedulerManagedInput(item: AgentInputQueuedMessage | null | undefine
   return isSchedulerOriginItem(item) && !isIndependentSchedulerOrigin(item?.origin);
 }
 
+function isQueueSnapshotOwnedInput(item: AgentInputQueuedMessage): boolean {
+  return !isSchedulerManagedInput(item) && !isRemoteExecBackgroundWakeupClientId(item.clientId);
+}
+
+export function isRestartRecoverableInput(item: AgentInputQueuedMessage): boolean {
+  return isQueueSnapshotOwnedInput(item)
+    && !isUnrestorableLegacyBotQueueClientId(item.clientId)
+    && !isBotGroupClientId(item.clientId)
+    && !Object.hasOwn(item, MCP_APP_MESSAGE_GUARD)
+    && !isUnrestorableMcpAppMessage(item);
+}
+
 function isScheduledQuotaRecovery(
   item: AgentInputQueuedMessage | null | undefined,
   message?: string,
@@ -1268,6 +1283,7 @@ type DirectInputReceipt = {
 export type DirectInputRecoveryReceipt = (() => void) & { confirm?: () => void };
 
 export class AgentInputCoordinator {
+  private dispatchReceipts?: ReturnType<typeof createQueuedDispatchReceipts>;
   private readonly projectionHost = crypto.randomUUID();
   private readonly editLeases = new WeakMap<QueueEditHolder, string>();
   private projectionSequence = 0;
@@ -1590,6 +1606,7 @@ export class AgentInputCoordinator {
   private emitProjection(sessionId: string, projection = this.getProjection(sessionId)): void {
     this.emittedTailRecoveries.set(this.getState(sessionId), tailRecoveryKey(projection.tailRecovery));
     this.deps.emitProjection(projection);
+    notifyTaskInboxAvailability(sessionId);
   }
 
   private hasPotentialTailError(state: SessionInputState): boolean {
@@ -1819,7 +1836,7 @@ export class AgentInputCoordinator {
           this.restoredQueueSessions.add(sessionId);
           this.queueRestorePromises.delete(sessionId);
           for (const item of items) {
-            this.deps.onDiscardedQueuedMessage?.(sessionId, item,
+            this.notifyDiscardedQueuedMessage(sessionId, item,
               (item as SnapshotQueueItem).unsentGeneration ? { sealDelivery: true } : undefined);
           }
           this.maybePersistQueueSnapshot(sessionId);
@@ -1872,8 +1889,7 @@ export class AgentInputCoordinator {
     const staleGroupItems = restorable.filter((item) => isBotGroupClientId(item.clientId));
     const staleAppItems = restorable.filter((item) =>
       !isSchedulerManagedInput(item) && !isBotGroupClientId(item.clientId) && isUnrestorableMcpAppMessage(item));
-    const restored = restorable.filter((item) =>
-      !isSchedulerManagedInput(item) && !isBotGroupClientId(item.clientId) && !isUnrestorableMcpAppMessage(item));
+    const restored = restorable.filter(isRestartRecoverableInput);
     const restoredTaskActionGuards = new Map<SnapshotQueueItem, TaskActionDeliveryGuard>();
     if (this.deps.restoreLocalTaskActionGuard) {
       try {
@@ -1923,7 +1939,7 @@ export class AgentInputCoordinator {
     }
     if (staleClearItems.length > 0) {
       for (const item of staleClearItems) {
-        this.deps.onDiscardedQueuedMessage?.(sessionId, item,
+        this.notifyDiscardedQueuedMessage(sessionId, item,
           (item as SnapshotQueueItem).unsentGeneration ? { sealDelivery: true } : undefined);
       }
       log.info('dropped pre-clear queue item(s) from crash snapshot', {
@@ -1937,9 +1953,7 @@ export class AgentInputCoordinator {
     } else {
       this.lastQueueSnapshotJson.delete(sessionId);
     }
-    for (const item of staleLegacyItems) {
-      this.deps.onDiscardedQueuedMessage?.(sessionId, item);
-    }
+    for (const item of staleLegacyItems) { this.notifyDiscardedQueuedMessage(sessionId, item); }
     const restoredQueue: AgentInputQueuedMessage[] = [];
     let hasRestoredUnsent = false;
     for (const entry of restored as SnapshotQueueItem[]) {
@@ -1970,14 +1984,14 @@ export class AgentInputCoordinator {
       }
     }
     for (const item of staleAppItems) {
-      this.deps.onDiscardedQueuedMessage?.(sessionId, item);
+      this.notifyDiscardedQueuedMessage(sessionId, item);
     }
     for (const item of staleGroupItems) {
-      if (!isSchedulerManagedInput(item)) this.deps.onDiscardedQueuedMessage?.(sessionId, item);
+      if (!isSchedulerManagedInput(item)) this.notifyDiscardedQueuedMessage(sessionId, item);
     }
     if (staleSchedulerItems.length > 0) {
       for (const item of staleSchedulerItems) {
-        this.deps.onDiscardedQueuedMessage?.(sessionId, item);
+        this.notifyDiscardedQueuedMessage(sessionId, item);
       }
       log.info('dropped stale scheduler heartbeat item(s) from crash snapshot', {
         sessionId,
@@ -2252,33 +2266,90 @@ export class AgentInputCoordinator {
     }
   }
 
+  enqueueForDispatch(
+    sessionId: string,
+    item: AgentInputQueuedMessage,
+    opts?: Parameters<AgentInputCoordinator['enqueue']>[2],
+    beforeEnqueue?: () => void,
+    welcome = false,
+  ): Promise<boolean> {
+    const receipts = this.dispatchReceipts ??= createQueuedDispatchReceipts();
+    return receipts.dispatch(sessionId, item.clientId, () => {
+      beforeEnqueue?.();
+      this.enqueue(sessionId, item, { ...opts, onDuplicate: () => {
+        receipts.settle(sessionId, item.clientId, false);
+        opts?.onDuplicate?.();
+      } });
+    }, welcome);
+  }
+
+  hasWelcomeDispatchReceipt(sessionId: string, clientId: string): boolean {
+    return this.dispatchReceipts?.hasWelcome(sessionId, clientId) === true;
+  }
+
+  async enqueueAndFlushSnapshot(
+    sessionId: string,
+    item: AgentInputQueuedMessage,
+    opts?: Parameters<AgentInputCoordinator['enqueue']>[2],
+    sharedReconnectTarget?: Session,
+    onEnqueued?: () => void,
+  ): Promise<AgentInputProjection> {
+    if (!this.deps.awaitQueuePersistence) throw new Error('Durable input is unavailable');
+    const projection = this.enqueue(sessionId, item, opts, sharedReconnectTarget);
+    onEnqueued?.();
+    await this.flushQueueSnapshot(sessionId);
+    return projection;
+  }
+
+  async flushQueueSnapshot(sessionId: string): Promise<void> {
+    if (!this.deps.awaitQueuePersistence) throw new Error('Durable input is unavailable');
+    this.maybePersistQueueSnapshot(sessionId);
+    await this.deps.awaitQueuePersistence(sessionId);
+  }
+
   async enqueueDurably(
     sessionId: string,
     item: AgentInputQueuedMessage,
     ownerIsCurrent: () => boolean = () => true,
     onQueueOwned?: () => void,
-    options?: { beforeNewInput?: () => void; inputIsCurrent?: () => boolean },
+    options?: {
+      enqueueOptions?: Parameters<AgentInputCoordinator['enqueue']>[2];
+      sharedReconnectTarget?: Session;
+      beforeEnqueue?: () => void;
+      beforeNewInput?: () => void;
+      inputIsCurrent?: () => boolean;
+    },
   ): Promise<void> {
+    if (!isRestartRecoverableInput(item)) throw new Error('Input source owns recovery; no durable queue receipt');
     const state = this.getState(sessionId);
     const generation = state.generation;
     await this.ensureQueueRestored(sessionId);
     const current = () => ownerIsCurrent() && this.states.get(sessionId) === state;
     if (!current() || state.generation !== generation || !this.deps.awaitQueuePersistence
       || options?.inputIsCurrent?.() === false) throw new Error('Durable input is unavailable');
-    const lock = `durable-input:${item.clientId}`;
+    const baseLock = `durable-input:${item.clientId}`;
+    const lock = state.queueInteractionLocks.includes(baseLock) ? `${baseLock}:${crypto.randomUUID()}` : baseLock;
     this.setInteractionLock(sessionId, lock, true);
     let admitted: AgentInputQueuedMessage | undefined;
+    let owned: AgentInputQueuedMessage | undefined;
     try {
       let duplicate = false;
-      this.enqueue(sessionId, item, { beforeNewInput: options?.beforeNewInput, onDuplicate: () => { duplicate = true; } });
-      const queued = state.pendingQueue.find(entry => entry.clientId === item.clientId);
-      if (queued) {
-        if (!duplicate) admitted = queued;
-        onQueueOwned?.();
-      }
-      await this.deps.awaitQueuePersistence(sessionId);
-      if (!current() || options?.inputIsCurrent?.() === false
-        || !state.pendingQueue.some(queued => queued.clientId === item.clientId)) {
+      options?.beforeEnqueue?.();
+      if (!current() || state.generation !== generation) throw new Error('Durable input was cancelled');
+      await this.enqueueAndFlushSnapshot(sessionId, item, {
+        ...options?.enqueueOptions,
+        ...(options?.beforeNewInput ? { beforeNewInput: options.beforeNewInput } : {}),
+        onDuplicate: () => { duplicate = true; options?.enqueueOptions?.onDuplicate?.(); },
+      }, options?.sharedReconnectTarget, () => {
+        owned = state.pendingQueue.find(entry => entry.clientId === item.clientId);
+        if (owned) {
+          if (!duplicate) admitted = owned;
+          onQueueOwned?.();
+        }
+      });
+      if (!current() || options?.inputIsCurrent?.() === false || !owned || !state.pendingQueue.some(queued =>
+        queued.clientId === item.clientId && isRestartRecoverableInput(queued)
+        && (state.generation === generation || queued === owned))) {
         throw new Error('Durable input was cancelled');
       }
     } catch (error) {
@@ -2934,7 +3005,7 @@ export class AgentInputCoordinator {
         observation.policyBlocked = true;
         this.deps.onUserMessageBlocked?.(sessionId, item, verdict);
         this.notifyRejectedUserTurn(sessionId, item);
-        this.deps.onDiscardedQueuedMessage?.(sessionId, item);
+        this.notifyDiscardedQueuedMessage(sessionId, item);
         this.emit(sessionId);
         this.scheduleDrain(sessionId, 'steer-ghost-blocked');
         return finishSteerRequest(opts?.fallbackToTurn === false ? false : true);
@@ -3150,7 +3221,7 @@ export class AgentInputCoordinator {
           sessionId, clientId: item.clientId, reason: queuedSteerRevocation, errorCode: queuedSteerRevocation,
         });
         this.notifyRejectedUserTurn(sessionId, item);
-        this.deps.onDiscardedQueuedMessage?.(sessionId, item);
+        this.notifyDiscardedQueuedMessage(sessionId, item);
         this.emit(sessionId);
         this.scheduleDrain(sessionId, 'queued-steer-revoked');
         this.deps.onQueueEmptied?.(sessionId);
@@ -3514,7 +3585,7 @@ export class AgentInputCoordinator {
             senderLabel: item.origin.senderLabel,
           });
         }
-        this.deps.onDiscardedQueuedMessage?.(sessionId, item);
+        this.notifyDiscardedQueuedMessage(sessionId, item);
       }
       const droppedIds = new Set(droppedQueue.map((q) => q.clientId));
       state.recentEnqueuedClientIds = state.recentEnqueuedClientIds.filter(
@@ -3532,7 +3603,7 @@ export class AgentInputCoordinator {
         const droppedIds = new Set(droppedWakeups.map((q) => q.clientId));
         state.recentEnqueuedClientIds = state.recentEnqueuedClientIds.filter((id) => !droppedIds.has(id));
         for (const item of droppedWakeups) {
-          this.deps.onDiscardedQueuedMessage?.(sessionId, item);
+          this.notifyDiscardedQueuedMessage(sessionId, item);
         }
       }
       const queuedIds = new Set(state.pendingQueue.map((q) => q.clientId));
@@ -4297,7 +4368,7 @@ export class AgentInputCoordinator {
       if (canKeepUnsentInput(failed)) {
         this.keepUnsentInput(sessionId, state, { generation: crypto.randomUUID(), item: failed });
       } else {
-        this.deps.onDiscardedQueuedMessage?.(sessionId, failed);
+        this.notifyDiscardedQueuedMessage(sessionId, failed);
         this.discardReplayFollowers(sessionId, failed);
       }
     }
@@ -4314,7 +4385,7 @@ export class AgentInputCoordinator {
   private discardUnsentInput(sessionId: string, state: SessionInputState, item: AgentInputQueuedMessage): void {
     state.unsentInputs.delete(item.clientId);
     this.rememberQueueWithdrawal(state, item.clientId);
-    this.deps.onDiscardedQueuedMessage?.(sessionId, item, { sealDelivery: true });
+    this.notifyDiscardedQueuedMessage(sessionId, item, { sealDelivery: true });
   }
 
   private rememberQueueWithdrawal(state: SessionInputState, clientId: string): void {
@@ -4395,9 +4466,9 @@ export class AgentInputCoordinator {
       if (next) next.held = true;
     }
     if (removed) {
-      if (admissionFailed) this.deps.onDiscardedQueuedMessage?.(sessionId, removed, { admissionFailed: true });
-      else if (expired) this.deps.onDiscardedQueuedMessage?.(sessionId, removed, { expired: true });
-      else this.deps.onDiscardedQueuedMessage?.(sessionId, removed);
+      if (admissionFailed) this.notifyDiscardedQueuedMessage(sessionId, removed, { admissionFailed: true });
+      else if (expired) this.notifyDiscardedQueuedMessage(sessionId, removed, { expired: true });
+      else this.notifyDiscardedQueuedMessage(sessionId, removed);
     }
     if (removed) {
       state.recentEnqueuedClientIds = state.recentEnqueuedClientIds.filter((id) => id !== clientId);
@@ -4669,8 +4740,8 @@ export class AgentInputCoordinator {
       if (transferAttachments) this.deps.transferQueueAttachments?.(sessionId, item.clientId, survivor.clientId);
       this.removePendingCompactWaitClientId(state, item.clientId);
       if (replacement.mergedDeliveryClientIds?.length) {
-        this.deps.onDiscardedQueuedMessage?.(sessionId, item, { mergedInto: replacement.clientId });
-      } else this.deps.onDiscardedQueuedMessage?.(sessionId, item);
+        this.notifyDiscardedQueuedMessage(sessionId, item, { mergedInto: replacement.clientId });
+      } else this.notifyDiscardedQueuedMessage(sessionId, item);
     }
     this.emit(sessionId);
     this.scheduleDrain(sessionId, 'merge-queued-messages');
@@ -4935,7 +5006,7 @@ export class AgentInputCoordinator {
     this.abortInputBoundary(sessionId);
     this.abortSteerTransactions(sessionId);
     for (const item of prev.pendingQueue) {
-      this.deps.onDiscardedQueuedMessage?.(sessionId, item);
+      this.notifyDiscardedQueuedMessage(sessionId, item);
     }
     for (const { item } of prev.unsentInputs.values()) this.discardUnsentInput(sessionId, prev, item);
     this.cancelPreSendActiveTurn(sessionId, prev, false);
@@ -5637,7 +5708,7 @@ export class AgentInputCoordinator {
       return receipts?.length ? { ...sanitized, ownedAttachmentReceipts: receipts } : sanitized;
     };
     return [...queued, ...steeringReports]
-      .filter((item) => !isSchedulerManagedInput(item) && !isRemoteExecBackgroundWakeupClientId(item.clientId))
+      .filter(isQueueSnapshotOwnedInput)
       .map((item) => {
         const sanitized = snapshotItem(item);
         const edit = state.pendingEdits.get(item.clientId)?.snapshot;
@@ -6306,7 +6377,7 @@ export class AgentInputCoordinator {
     this.requeueBatchMembers(sessionId, state, active, items.filter(item => item !== revoked));
     this.notifyRejectedUserTurn(sessionId, revoked);
     if (this.mayHoldStoredRow(active, revoked)) this.notifyUndispatchedUserTurn(sessionId, revoked, 'cancelled');
-    this.deps.onDiscardedQueuedMessage?.(sessionId, revoked);
+    this.notifyDiscardedQueuedMessage(sessionId, revoked);
     state.error = null;
     state.recovery = null;
     this.emit(sessionId);
@@ -6522,7 +6593,7 @@ export class AgentInputCoordinator {
           this.cancelRemoteStartupLease(revokedState, { clearProjection: true });
         }
         this.notifyRejectedUserTurn(sessionId, item);
-        this.deps.onDiscardedQueuedMessage?.(sessionId, item);
+        this.notifyDiscardedQueuedMessage(sessionId, item);
         this.emit(sessionId);
       }
       for (const item of [...items]) {
@@ -6543,7 +6614,7 @@ export class AgentInputCoordinator {
             }
             this.deps.onUserMessageBlocked?.(sessionId, item, verdict);
             this.notifyRejectedUserTurn(sessionId, item);
-            this.deps.onDiscardedQueuedMessage?.(sessionId, item);
+            this.notifyDiscardedQueuedMessage(sessionId, item);
             if (items.length === 0) {
               this.getState(sessionId).activeTurn = null;
               this.emit(sessionId);
@@ -6926,6 +6997,7 @@ export class AgentInputCoordinator {
       this.clearCredentialSwitchWait(dispatchedState);
       this.cancelRemoteStartupLease(dispatchedState);
       for (const item of items) {
+        this.dispatchReceipts?.settle(sessionId, item.clientId, true);
         try {
           await this.deps.onDispatchedUserTurn?.(sessionId, item, preVendorDispatchAt);
         } catch (err) {
@@ -7012,7 +7084,7 @@ export class AgentInputCoordinator {
           this.clearCredentialSwitchWait(latest);
           this.notifyRejectedUserTurn(sessionId, head);
           if (moveBlock) this.notifyPersistedSendRejected(sessionId, moveBlock.message, head);
-          this.deps.onDiscardedQueuedMessage?.(sessionId, head);
+          this.notifyDiscardedQueuedMessage(sessionId, head);
           this.emit(sessionId);
           this.scheduleDrain(sessionId, 'scheduler-preparation-failed');
           this.deps.onQueueEmptied?.(sessionId);
@@ -7210,7 +7282,7 @@ export class AgentInputCoordinator {
     if (active.persisted) {
       this.notifyUndispatchedUserTurn(sessionId, item, 'failed');
     } else {
-      this.deps.onDiscardedQueuedMessage?.(sessionId, item);
+      this.notifyDiscardedQueuedMessage(sessionId, item);
     }
     this.emit(sessionId);
     this.scheduleDrain(sessionId, 'mcp-app-grant-revoked');
@@ -7281,7 +7353,7 @@ export class AgentInputCoordinator {
       }
       this.notifyRejectedUserTurn(sessionId, item);
       if (active.persisted) this.notifyUndispatchedUserTurn(sessionId, item, 'cancelled');
-      else this.deps.onDiscardedQueuedMessage?.(sessionId, item);
+      else this.notifyDiscardedQueuedMessage(sessionId, item);
       this.emit(sessionId);
       this.scheduleDrain(sessionId, 'runtime-plugin-skipped');
       this.deps.onQueueEmptied?.(sessionId);
@@ -7308,7 +7380,7 @@ export class AgentInputCoordinator {
               ? { byokBindingRemoved: true as const } : {}),
           });
         } else {
-          this.deps.onDiscardedQueuedMessage?.(sessionId, item);
+          this.notifyDiscardedQueuedMessage(sessionId, item);
           this.discardReplayFollowers(sessionId, item);
         }
       }
@@ -7709,6 +7781,7 @@ export class AgentInputCoordinator {
 
   wakeSession(sessionId: string, reason: string): void {
     this.scheduleDrain(sessionId, reason);
+    notifyTaskInboxAvailability(sessionId);
   }
 
   private deferQueueHeadForBotCapabilityRefresh(
@@ -7863,6 +7936,7 @@ export class AgentInputCoordinator {
   }
 
   disposeRemoteStartupRecoveries(): void {
+    this.deps.discardTransientInbox?.();
     for (const state of this.states.values()) {
       this.cancelRemoteStartupLease(state, { clearProjection: true });
     }
@@ -8408,7 +8482,7 @@ export class AgentInputCoordinator {
         for (const member of active.batchItems) {
           if (active.batchPersistedClientIds?.has(member.clientId)) {
             this.notifyUndispatchedUserTurn(sessionId, member, 'cancelled');
-          } else this.deps.onDiscardedQueuedMessage?.(sessionId, member);
+          } else this.notifyDiscardedQueuedMessage(sessionId, member);
         }
         return;
       }
@@ -8427,7 +8501,7 @@ export class AgentInputCoordinator {
       return;
     }
     if (!preserveQueue) {
-      for (const member of active.batchItems ?? [item]) this.deps.onDiscardedQueuedMessage?.(sessionId, member);
+      for (const member of active.batchItems ?? [item]) this.notifyDiscardedQueuedMessage(sessionId, member);
       return;
     }
     this.restoreBatchRows(state, active.batchItems ?? [item]);
@@ -8493,7 +8567,7 @@ export class AgentInputCoordinator {
   private discardAutoResumeBeforeDispatch(sessionId: string, item: AgentInputQueuedMessage): void {
     this.safetyRefusalRetryMeta.delete(item);
     this.autoResumeDispatchAttempts.delete(item.clientId);
-    this.deps.onDiscardedQueuedMessage?.(sessionId, item);
+    this.notifyDiscardedQueuedMessage(sessionId, item);
     this.discardReplayFollowers(sessionId, item);
   }
 
@@ -8521,7 +8595,7 @@ export class AgentInputCoordinator {
     for (const follower of replay.followers) {
       this.removePendingCompactWaitClientId(state, follower.clientId);
       this.autoResumeDispatchAttempts.delete(follower.clientId);
-      this.deps.onDiscardedQueuedMessage?.(sessionId, follower);
+      this.notifyDiscardedQueuedMessage(sessionId, follower);
     }
   }
 
@@ -10352,6 +10426,7 @@ export class AgentInputCoordinator {
     error?: string,
     confirmedNotDispatched?: true,
   ): void {
+    this.dispatchReceipts?.settle(sessionId, item.clientId, false);
     try {
       if (confirmedNotDispatched) this.deps.onRecordedDispatchRejected?.(item);
       if (error === undefined) this.deps.onUndispatchedUserTurn?.(sessionId, item, disposition);
@@ -10417,7 +10492,14 @@ export class AgentInputCoordinator {
     }
   }
 
+  private notifyDiscardedQueuedMessage(...args: Parameters<NonNullable<AgentInputCoordinatorDeps['onDiscardedQueuedMessage']>>): void {
+    const [sessionId, item] = args;
+    this.dispatchReceipts?.settle(sessionId, item.clientId, false);
+    this.deps.onDiscardedQueuedMessage?.(...args);
+  }
+
   private notifyRejectedUserTurn(sessionId: string, item: AgentInputQueuedMessage): void {
+    this.dispatchReceipts?.settle(sessionId, item.clientId, false);
     try {
       this.deps.onRejectedUserTurn?.(sessionId, item);
     } catch (err) {

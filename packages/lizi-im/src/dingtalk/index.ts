@@ -115,6 +115,7 @@ export class DingTalkIM extends BaseIM implements ChannelIM {
   private readonly targetByUserId = new Map<string, DingTalkOutboundTarget>();
   private readonly drain = new TransportDrain();
   private readonly laneQueues = new Map<string, Promise<void>>();
+  private readonly pendingAdmissions = new Map<string, Promise<void>>();
   private readonly seenMessageIds = new Map<string, number>();
   private readonly pendingReplies = new Map<string, PendingReply>();
 
@@ -631,8 +632,10 @@ export class DingTalkIM extends BaseIM implements ChannelIM {
     client.registerCallbackListener(TOPIC_ROBOT, (message) => {
       try { lease?.assertCurrent(); } catch { return; }
       if (version !== this.connectionVersion || this.client !== client || !this.accountCurrent(accountToken)) return;
-      this.ackDownstream(client, message);
-      void this.drain.track(this.acceptDownstream(message, version, accountToken));
+      const acknowledge = () => this.ackDownstream(client, message);
+      void this.drain.track(this.acceptDownstream(message, version, accountToken, acknowledge)).catch(() => {
+        this.log.warn("dingtalk durable admission failed; callback not acknowledged");
+      });
     });
     try {
       lease?.assertCurrent();
@@ -729,17 +732,27 @@ export class DingTalkIM extends BaseIM implements ChannelIM {
     message: DWClientDownStream,
     connectionVersion: number,
     accountToken: unknown,
+    acknowledge: () => void,
   ): Promise<void> {
     let raw: unknown;
     try {
       raw = JSON.parse(message.data);
     } catch {
       this.log.warn("dingtalk callback contained invalid JSON");
+      acknowledge();
       return;
     }
     const envelope = parseInboundEnvelope(raw);
-    if (!envelope || envelope.robotCode !== this.appKey) return;
-    if (this.isDuplicate(envelope.messageId)) return;
+    if (!envelope || envelope.robotCode !== this.appKey) { acknowledge(); return; }
+    const durableCandidate = this.hasInboundAdmission && (envelope.conversationType !== "1" || envelope.senderId === this.ownerUserId || !this.ownerUserId);
+    if (!durableCandidate) acknowledge();
+    if (this.isDuplicate(envelope.messageId)) {
+      if (durableCandidate) {
+        await this.pendingAdmissions.get(envelope.messageId);
+        acknowledge();
+      }
+      return;
+    }
 
     const userId =
       envelope.conversationType === "2"
@@ -758,13 +771,20 @@ export class DingTalkIM extends BaseIM implements ChannelIM {
         this.log.warn(
           `dingtalk inbound processing failed: ${error instanceof Error ? error.message : String(error)}`,
         );
+        if (durableCandidate) { this.seenMessageIds.delete(envelope.messageId); throw error; }
       })
       .finally(() => {
         if (this.laneQueues.get(userId) === next)
           this.laneQueues.delete(userId);
       });
     this.laneQueues.set(userId, next);
-    await next;
+    if (durableCandidate) this.pendingAdmissions.set(envelope.messageId, next);
+    try {
+      await next;
+      if (durableCandidate && connectionVersion === this.connectionVersion && this.accountCurrent(accountToken)) acknowledge();
+    } finally {
+      if (this.pendingAdmissions.get(envelope.messageId) === next) this.pendingAdmissions.delete(envelope.messageId);
+    }
   }
 
   private async processEnvelope(
@@ -830,6 +850,7 @@ export class DingTalkIM extends BaseIM implements ChannelIM {
       attachments,
       unsupported,
     };
+    if (this.hasInboundAdmission && await this.admitInbound(event)) return;
     for (const handler of this.messageHandlers) {
       try {
         handler(event);

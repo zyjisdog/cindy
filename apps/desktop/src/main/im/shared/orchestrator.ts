@@ -347,8 +347,11 @@ export function createImOrchestrator(
   );
   const slash = createSlashHandlers(adapter, repo, cards, turnRunner);
   const attachMessageHandler = createMessageHandler(adapter, slash, turnRunner, {
+    instanceKey,
     runInbound: runtime.runInbound,
-    guestGate: chatChannel ? createPersonalGuestGate(chatChannel, () => imText('imBot.text.shared.membersPaused')) : undefined,
+    ...(chatChannel
+      ? { guestGate: createPersonalGuestGate(chatChannel, () => imText('imBot.text.shared.membersPaused')) }
+      : {}),
   });
 
   const offMessage = attachMessageHandler(adapter.im);

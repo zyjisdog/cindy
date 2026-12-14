@@ -870,6 +870,21 @@ test('removing a scheduled queue row notifies the runner once and never starts t
   assert.equal(h.persisted.some(row => row.clientId === result.clientId), false);
 });
 
+test('scheduler admission does not duplicate the scheduler run in the ordinary queue snapshot', async t => {
+  t = lifoCleanup(t);
+  const snapshots = [];
+  const h = createHarness({ persistQueueSnapshot: async (_id, items) => { snapshots.push(items); } });
+  t.after(() => h.queue.dispose());
+  await enqueue(h, 'scheduled-task', { clientId: 'user', text: 'user input' });
+  const accepted = t.mock.fn();
+  const receipt = await h.queue.schedulerQueue().enqueuePrompt(scheduledInput({ onAccepted: accepted }));
+  assert.ok(receipt.clientId);
+  assert.equal(h.queue.projection('scheduled-task').pendingQueue.some(item => item.clientId === receipt.clientId), true);
+  assert.ok(snapshots.length);
+  assert.equal(snapshots.flat().some(item => item.clientId === receipt.clientId), false);
+  assert.equal(accepted.mock.callCount(), 0);
+});
+
 test('scheduler preparation failure reaches the runner before any model or user-row write', async t => {
   t = lifoCleanup(t);
   const h = createHarness(); t.after(() => h.queue.dispose());
@@ -11686,6 +11701,37 @@ test('maintenance refuses an input prepared before the fence even if admission r
   await assert.rejects(late, /MAINTENANCE_RETRY/);
   assert.equal(h.persisted.length, 0);
   assert.equal(h.queue.hasQueuedItems('maintenance-preparing'), false);
+});
+
+test('Orca durable admission keeps its maintenance epoch across queue restoration', { timeout: 10000 }, async t => {
+  const reading = Promise.withResolvers();
+  const resume = Promise.withResolvers();
+  const gate = createMaintenanceDrain(idleMaintenanceSources(), () => {});
+  const h = createHarness({ maintenance: gate, persistQueueSnapshot: async () => {} });
+  t.after(async () => { resume.resolve(); await h.queue.dispose(); });
+  const coordinator = h.queue.orcaCoordinator();
+  const restore = coordinator.ensureQueueRestored.bind(coordinator);
+  let restores = 0;
+  coordinator.ensureQueueRestored = async id => {
+    await restore(id);
+    if (++restores === 2) { reading.resolve(); await resume.promise; }
+  };
+  const id = 'maintenance-orca-report';
+  const item = { clientId: 'report', text: 'report', persistedContent: 'report',
+    chatMessage: { clientId: 'report', role: 'user', content: 'report' },
+    createOpts: { agentKind: 'claude-code', model: 'stored-model', workingDir: '/tmp' } };
+  let owned = false;
+  const late = h.queue.enqueueOrca(id, item, () => { owned = true; }, () => {});
+  await reading.promise;
+  const scope = new AbortController();
+  const fence = gate.prepare(scope.signal);
+  assert.equal(await fence.result, 'drained');
+  scope.abort();
+  resume.resolve();
+  await assert.rejects(late, /MAINTENANCE_RETRY/);
+  assert.equal(owned, false);
+  assert.equal(h.queue.hasQueuedItems(id), false);
+  assert.equal(h.persisted.length, 0);
 });
 
 test('handoff with delivery="steer" steers an active Host turn and falls back to queue when unsupported', { timeout: 10000 }, async t => {

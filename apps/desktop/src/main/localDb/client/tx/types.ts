@@ -396,6 +396,7 @@ export interface MessageInsertArgs {
   guarded: boolean;
   expectedClearBoundaryMs?: number | null;
   requireNoUserMessage?: boolean;
+  acceptInboxInput?: boolean;
   publication?: 'stage' | 'publish' | 'discard' | 'rollback';
   publicationGuard?: MessagePublicationGuard;
 }
