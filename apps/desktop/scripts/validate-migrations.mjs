@@ -73,7 +73,7 @@ for (let i = 0; i < sqlFiles.length; i++) {
   }
 }
 const maxSeq = sqlFiles[sqlFiles.length - 1].seq;
-info(`step 1/6 ok — ${sqlFiles.length} sql file(s), seq 0000..${String(maxSeq).padStart(4, '0')}`);
+info(`step 1/8 ok — ${sqlFiles.length} sql file(s), seq 0000..${String(maxSeq).padStart(4, '0')}`);
 
 if (!fs.existsSync(JOURNAL_PATH)) {
   fail(`drizzle/meta/_journal.json 不存在（请跑 pnpm db:generate 重新生成）`);
@@ -149,7 +149,7 @@ for (let i = 0; i < entries.length; i++) {
   }
   prevSnapshotId = snap.id;
 }
-info(`step 2/6 ok — _journal.json entries 与 sql 文件、snapshot 全部对齐，snapshot 链 id/prevId 连续`);
+info(`step 2/8 ok — _journal.json entries 与 sql 文件、snapshot 全部对齐，snapshot 链 id/prevId 连续`);
 
 function resolveDrizzleKitBin() {
   for (const baseDir of [DESKTOP_ROOT, REPO_ROOT]) {
@@ -194,7 +194,7 @@ function runDrizzleKitCheck() {
   });
 }
 
-info(`step 3/6 running — drizzle-kit check ...`);
+info(`step 3/8 running — drizzle-kit check ...`);
 const checkResult = runDrizzleKitCheck();
 
 if (checkResult.status !== 0) {
@@ -208,7 +208,7 @@ if (checkResult.status !== 0) {
     `drizzle-kit check 返回 ${checkResult.status}；通常意味着 schema.ts 改动后忘了跑 pnpm db:generate`,
   );
 }
-info(`step 3/6 ok — drizzle-kit check 通过（无 schema drift）`);
+info(`step 3/8 ok — drizzle-kit check 通过（无 schema drift）`);
 
 const metaFiles = fs.readdirSync(META_DIR);
 const snapshotFiles = metaFiles.filter((f) => /^\d{4}_snapshot\.json$/.test(f));
@@ -218,7 +218,7 @@ if (snapshotFiles.length !== entries.length) {
       `（可能有孤儿 snapshot 或丢失 snapshot，请跑 pnpm db:generate 重新生成）`,
   );
 }
-info(`step 4/6 ok — ${snapshotFiles.length} snapshot file(s) 与 journal entries 数量一致`);
+info(`step 4/8 ok — ${snapshotFiles.length} snapshot file(s) 与 journal entries 数量一致`);
 
 const SCRIPTS_DIR = path.join(DRIZZLE_DIR, 'scripts');
 const ESM_EXPORT_RE = /^[ \t]*export\b/m;
@@ -244,9 +244,9 @@ if (fs.existsSync(SCRIPTS_DIR)) {
       );
     }
   }
-  info(`step 5/6 ok — ${scriptFiles.length} 个配套迁移脚本均为 CommonJS（无顶层 ESM export/import）`);
+  info(`step 5/8 ok — ${scriptFiles.length} 个配套迁移脚本均为 CommonJS（无顶层 ESM export/import）`);
 } else {
-  info(`step 5/6 ok — 无 drizzle/scripts/ 目录，跳过`);
+  info(`step 5/8 ok — 无 drizzle/scripts/ 目录，跳过`);
 }
 
 let freezeResult;
@@ -283,7 +283,7 @@ const mainSummary = freezeResult.mainCheck
     `${freezeResult.mainCheck.runtimeScriptCount} 条 runtime script`
   : '；新仓尚无 main commit，跳过增量 Git 基线';
 info(
-  `step 6/6 ok — 固定 SHA256 基线冻结 ${freezeResult.fixedCheck.migrationCount} 条 migration SQL + ` +
+  `step 6/8 ok — 固定 SHA256 基线冻结 ${freezeResult.fixedCheck.migrationCount} 条 migration SQL + ` +
     `${freezeResult.fixedCheck.runtimeScriptCount} 条 runtime script${mainSummary}`,
 );
 
@@ -351,8 +351,15 @@ if (commentViolations.length > 0) {
   fail(commentViolations.map((v) => `${v.file}: ${v.reason}`).join('; '));
 }
 info(
-  `step 7/7 ok — companion 基名对齐 + 持久 DDL 无连接级 UDF + 新增 migration 零注释`,
+  `step 7/8 ok — companion 基名对齐 + 持久 DDL 无连接级 UDF + 新增 migration 零注释`,
 );
+
+const replayResult = spawnSync(process.execPath, ['--import', 'tsx', 'scripts/migration-schema.mts'], {
+  cwd: DESKTOP_ROOT,
+  stdio: 'inherit',
+});
+if (replayResult.status !== 0) fail('migration replay / schema consistency check failed');
+info('step 8/8 ok — migration replay matches schema');
 
 const maxSeqTag = String(maxSeq).padStart(4, '0');
 console.log(
