@@ -1251,8 +1251,43 @@
     {
       "idx": 178,
       "version": "6",
-      "when": 1796861162762,
-      "tag": "0178_video_settlements",
+      "when": 1796834918662,
+      "tag": "0178_schedule_resident_lifecycle",
+      "breakpoints": true
+    },
+    {
+      "idx": 179,
+      "version": "6",
+      "when": 1796889621771,
+      "tag": "0179_task_inbox_ingress",
+      "breakpoints": true
+    },
+    {
+      "idx": 180,
+      "version": "6",
+      "when": 1796889621772,
+      "tag": "0180_task_inbox_waits",
+      "breakpoints": true
+    },
+    {
+      "idx": 181,
+      "version": "6",
+      "when": 1796889621774,
+      "tag": "0181_task_inbox_execution_terminals",
+      "breakpoints": true
+    },
+    {
+      "idx": 182,
+      "version": "6",
+      "when": 1796889621775,
+      "tag": "0182_task_inbox_target_cleanup",
+      "breakpoints": true
+    },
+    {
+      "idx": 183,
+      "version": "6",
+      "when": 1796889621776,
+      "tag": "0183_video_settlements",
       "breakpoints": true
     }
   ]
