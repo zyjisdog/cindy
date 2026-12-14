@@ -101,7 +101,7 @@ it('proves the registered Codex root thread before allowing companion payload sc
     expect(eligible).toHaveLength(0);
     await send('root-thread');
     await send('child-thread');
-    expect(eligible.map(check => check())).toEqual([true, false]);
+    expect(eligible.map(check => check())).toEqual([true]);
     host.unregister('buddy-main');
     expect(eligible[0]!()).toBe(false);
   } finally {
@@ -110,6 +110,73 @@ it('proves the registered Codex root thread before allowing companion payload sc
   }
 });
 
+
+it('keeps unverified children out of the request policy even when collab headers bind a route', async () => {
+  const policy = vi.fn<NonNullable<CodexProxyHostPorts['withRuntimeModelRequestPolicy']>>(decision => decision);
+  const host = createCodexProxyHost({ ...ports(), withRuntimeModelRequestPolicy: policy });
+  current.kind = 'collab-payload-policy';
+  host.registerComposed('collab-session', 'collab-root', '');
+  try {
+    await host.ensureCodexProxyReady();
+    const route = captured.find(entry => entry.kind === current.kind)!.options.routingTransform as RoutingTransform;
+    const send = (threadId: string, kind: string, parent: string) => route({ model: 'gpt-5', input: 'body' }, {
+      reqId: 1, method: 'POST', url: '/v1/responses', headers: {
+        'thread-id': threadId, 'x-openai-subagent': kind, 'x-codex-parent-thread-id': parent,
+      },
+    });
+    await send('collab-child', 'collab_spawn', 'collab-root');
+    await send('unknown-child', 'collab_spawn', 'unknown-root');
+    await send('review-child', 'review', 'collab-root');
+    await send('guardian-child', 'guardian', 'collab-root');
+    expect(policy).not.toHaveBeenCalled();
+  } finally {
+    host.unregister('collab-session');
+    await host.disposeCodexProxy();
+  }
+});
+
+it.each(['collab_spawn', 'future-kind', 'guardian', ''])('checks MCP context and readback for a registered child with kind "%s"', async kind => {
+  const identities: Array<Parameters<NonNullable<CodexProxyHostPorts['withRuntimeModelRequestPolicy']>>[1]> = [];
+  let allowed = true;
+  const host = createCodexProxyHost({ ...ports(),
+    hasAttestedCodexDescendantMcpContext: (thread, root, session) => allowed && thread === 'verified-child' && root === 'verified-root' && session === 'verified-session',
+    canCodexDescendantCallGhost: async () => allowed,
+    canCodexDescendantReadback: async (_thread, _root, _session, instance, tool) => allowed && instance === 'folder' && tool === 'read_original',
+    isCodexDescendantReadbackCurrent: (_thread, _root, _session, instance, tool) => allowed && instance === 'folder' && tool === 'read_original',
+    withRuntimeModelRequestPolicy: (decision, identity) => { identities.push(identity); return decision; },
+  });
+  current.kind = `verified-child-policy-${kind}`;
+  host.registerComposed('verified-session', 'verified-root', '');
+  host.registerChildThread('verified-root', 'verified-child');
+  try {
+    await host.ensureCodexProxyReady();
+    const route = captured.find(entry => entry.kind === current.kind)!.options.routingTransform as RoutingTransform;
+    const send = (thread: string, tools: unknown[]) => route({ model: 'gpt-5', input: [], tools }, {
+      reqId: 1, method: 'POST', url: '/v1/responses', headers: {
+        'thread-id': thread, ...(kind ? { 'x-openai-subagent': kind } : {}), 'x-codex-parent-thread-id': 'verified-root',
+      },
+    });
+    const tools = [{ type: 'function', name: 'mcp__cindy__ghost_call' }];
+    await send('verified-child', tools);
+    await send('verified-child', []);
+    expect(identities).toHaveLength(2);
+    for (const child of identities) {
+      expect(child).toMatchObject({ sessionId: 'verified-session', independentTurnBudget: true });
+      expect(child.companionEligible!()).toBe(false);
+      expect(await child.isReadbackAvailable!('other-folder', 'read_original')).toBe(false);
+      expect(await child.isReadbackAvailable!('folder', 'read_original')).toBe(true);
+      expect(child.requestEligible!()).toBe(true);
+    }
+    await send('other-child', tools);
+    allowed = false;
+    expect(identities[0]!.requestEligible!()).toBe(false);
+    await send('verified-child', tools);
+    expect(identities).toHaveLength(2);
+  } finally {
+    host.unregister('verified-session');
+    await host.disposeCodexProxy();
+  }
+});
 
 it.each(['codex', 'claude-code'] as const)('passes the selected provider to image compression for %s without Pi headers', async engine => {
   const recovery = createAttachmentRecoveryService({
