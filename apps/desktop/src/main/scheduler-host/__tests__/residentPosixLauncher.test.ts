@@ -22,14 +22,14 @@ it('uses the scoped launcher with shell command and preserves its termination ha
   const scoped = handle();
   spawnScoped.mockReturnValue(scoped);
   const env = { TEST: 'yes' };
-  expect(spawnResidentProcess('echo hi', '/work', env, undefined, '/launcher')).toBe(scoped);
+  expect(spawnResidentProcess('echo hi', '/work', env, undefined, undefined, undefined, '/launcher')).toBe(scoped);
   expect(spawnScoped).toHaveBeenCalledWith({ file: '/bin/sh', args: ['-c', 'echo hi'], cwd: '/work', env, launcher: '/launcher' });
   vi.unstubAllGlobals();
 });
 
-it('fails closed when no launcher path is supplied', () => {
+it('fails closed when no owner or launcher path is supplied', () => {
   vi.stubGlobal('process', Object.defineProperty(Object.create(process), 'platform', { value: 'linux' }));
-  expect(() => spawnResidentProcess('echo hi', undefined, {}, undefined)).toThrow('POSIX scope launcher path is required');
+  expect(() => spawnResidentProcess('echo hi', undefined, {}, undefined)).toThrow('Absolute POSIX resident owner path is required');
   expect(spawnScoped).not.toHaveBeenCalled();
   vi.unstubAllGlobals();
 });

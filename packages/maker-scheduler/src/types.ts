@@ -106,6 +106,7 @@ export interface ScriptExecutionConfig {
 export type ScheduleLifecycle = 'oneshot' | 'resident';
 
 export const SCHEDULER_SUSPEND_GAP_MS = 30_000;
+export const RESIDENT_FORCE_STOP_CONFIRMATION_MS = 5_000;
 
 export interface ScheduleResidentConfig {
   heartbeatIntervalMs?: number;

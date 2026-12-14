@@ -32,6 +32,7 @@ import {
   normalizeScheduleResidentConfig,
   resolveResidentConfig,
   residentConfigEquals,
+  RESIDENT_FORCE_STOP_CONFIRMATION_MS,
   SCRIPT_CAPABILITIES,
   SCHEDULER_SUSPEND_GAP_MS,
   WORKTREE_HIBERNATING_DEFER_REASON,
@@ -910,7 +911,7 @@ export class Scheduler extends EventEmitter {
   private async releaseResidentExecutor(schedule: Schedule, bestEffort = false, assertCurrent?: () => void, retirement?: object): Promise<void> {
     const controller = new AbortController();
     const graceMs = resolveResidentConfig(schedule.residentConfig).stopGraceMs;
-    const capMs = bestEffort ? graceMs : graceMs + Math.min(graceMs, 2_000) + 2_000;
+    const capMs = bestEffort ? graceMs : graceMs + Math.min(graceMs, 2_000) + RESIDENT_FORCE_STOP_CONFIRMATION_MS + 1_000;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const timeoutPromise = new Promise<never>((_resolve, reject) => {
       timer = setTimeout(() => {
@@ -1083,7 +1084,7 @@ export class Scheduler extends EventEmitter {
     for (const [holderId, holder] of this.residentExecutorHolders) residentById.set(holderId, holder);
     for (const pendingId of this.residentEnsureControllers.keys()) this.abortResidentEnsure(pendingId);
     const residentReleases = await Promise.allSettled(
-      [...residentById.values()].map(schedule => this.releaseResidentExecutor(schedule, true)),
+      [...residentById.values()].map(schedule => this.releaseResidentExecutor(schedule)),
     );
     if (options?.interrupted) {
       for (const attempt of [...this.inflightAttempts.values()]) {

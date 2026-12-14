@@ -7,6 +7,7 @@ import { join } from 'node:path';
 
 import {
   resolveResidentConfig,
+  RESIDENT_FORCE_STOP_CONFIRMATION_MS,
   SCHEDULER_SUSPEND_GAP_MS,
   type FireContext,
   type FireResult,
@@ -431,7 +432,7 @@ export class ResidentSupervisor {
       this.clearBackoff(inst);
       const budget = Math.max(1, Math.min(budgetMs, inst.config.stopGraceMs));
       const grace = Math.max(1, budget - 1_000);
-      await this.stopInstance(inst, new AbortController().signal, grace);
+      await this.stopInstance(inst, new AbortController().signal, grace, 1_000);
     })).then(results => {
       const failure = results.find(result => result.status === 'rejected');
       if (failure) {
@@ -1292,16 +1293,16 @@ export class ResidentSupervisor {
     });
   }
 
-  private stopInstance(inst: Instance, signal: AbortSignal, graceMs: number): Promise<void> {
+  private stopInstance(inst: Instance, signal: AbortSignal, graceMs: number, forceMs = RESIDENT_FORCE_STOP_CONFIRMATION_MS): Promise<void> {
     if (inst.stopJob) return inst.stopJob;
-    const job = this.performStop(inst, signal, graceMs).finally(() => {
+    const job = this.performStop(inst, signal, graceMs, forceMs).finally(() => {
       if (inst.stopJob === job) inst.stopJob = null;
     });
     inst.stopJob = job;
     return job;
   }
 
-  private async performStop(inst: Instance, signal: AbortSignal, graceMs: number): Promise<void> {
+  private async performStop(inst: Instance, signal: AbortSignal, graceMs: number, forceMs: number): Promise<void> {
     this.clearBackoff(inst);
     this.clearStartDeadline(inst);
     this.settleReady(inst, abortError());
@@ -1331,7 +1332,7 @@ export class ResidentSupervisor {
     executor.sendStop('release');
     const exited = await this.raceRelease(inst, signal, graceMs);
     if (!exited) {
-      const killed = await this.killAndWait(executor, 1_000);
+      const killed = await this.killAndWait(executor, forceMs);
       if (!killed) {
         this.deps.logger?.warn?.('[resident-supervisor] executor tree did not exit after kill', {
           scheduleId: inst.schedule.id,

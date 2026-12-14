@@ -450,6 +450,32 @@ describe('ResidentSupervisor lifecycle', () => {
     supervisor.dispose();
   });
 
+  it('waits for a delayed forced-exit confirmation before releasing the lease', async () => {
+    const { supervisor, leaseStore, fakes } = harness({ fake: { exitOnStop: false, exitOnKill: false } });
+    const input = schedule();
+    await supervisor.ensure({ schedule: input, config: config(), signal: signal() });
+    let confirmExit!: () => void;
+    vi.spyOn(fakes[0]!.executor, 'waitForExit').mockImplementation(timeoutMs => new Promise(resolve => {
+      const timer = setTimeout(() => resolve(null), timeoutMs);
+      confirmExit = () => {
+        clearTimeout(timer);
+        fakes[0]!.confirmExit();
+        resolve({ code: null, signal: 'SIGKILL' });
+      };
+    }));
+    const release = supervisor.release({ schedule: input, signal: signal() });
+    const settled = vi.fn();
+    void release.then(settled, settled);
+    await vi.advanceTimersByTimeAsync(2_100);
+    expect(fakes[0]!.state.killCalls).toBe(1);
+    expect(settled).not.toHaveBeenCalled();
+    expect(canTakeoverLease((await leaseStore.read(input.id))!)).toBe(false);
+    confirmExit();
+    await expect(release).resolves.toBeUndefined();
+    expect(await leaseStore.read(input.id)).toMatchObject({ state: 'stopped', pid: null });
+    supervisor.dispose();
+  });
+
   it('does not restart when exit is confirmed but the stopped lease write fails', async () => {
     const { supervisor, leaseStore, fakes } = harness({ fake: { exitOnStop: false } });
     const input = schedule();
@@ -1636,6 +1662,21 @@ describe('ResidentSupervisor lifecycle', () => {
     expect(Date.now() - started).toBeLessThanOrEqual(QUIT_RESWEEP_BUDGET_MS + 50);
     expect(fakes[0]!.state.killCalls).toBe(1);
     expect(supervisor.statusFor(input.id).state).toBe('stopped');
+  });
+
+  it.each([2_000, 2_500])('keeps the lease when shutdown exceeds its %i ms budget', async budget => {
+    const { supervisor, leaseStore, fakes } = harness({ fake: { exitOnStop: false, exitOnKill: false } });
+    const input = schedule({ residentConfig: config({ stopGraceMs: 60_000 }) });
+    await supervisor.ensure({ schedule: input, config: input.residentConfig as Required<ScheduleResidentConfig>, signal: signal() });
+    vi.spyOn(fakes[0]!.executor, 'waitForExit').mockImplementation(timeoutMs =>
+      new Promise(resolve => setTimeout(() => resolve(null), timeoutMs)),
+    );
+    const stopping = expect(supervisor.shutdown(budget)).rejects.toMatchObject({ code: 'RESIDENT_STOP_UNCONFIRMED' });
+    await vi.advanceTimersByTimeAsync(budget);
+    await stopping;
+    expect(fakes[0]!.state.killCalls).toBe(1);
+    expect(canTakeoverLease((await leaseStore.read(input.id))!)).toBe(false);
+    supervisor.dispose();
   });
 
   it('coalesces concurrent ensures for the same schedule into one executor', async () => {

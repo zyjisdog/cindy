@@ -13084,6 +13084,8 @@ describe('resident lifecycle (持续运行)', () => {
       await vi.advanceTimersByTimeAsync(4_000);
       expect(releaseSignal!.aborted).toBe(false);
       await vi.advanceTimersByTimeAsync(4_000);
+      expect(releaseSignal!.aborted).toBe(false);
+      await vi.advanceTimersByTimeAsync(4_000);
       await pausing;
       expect(releaseSignal!.aborted).toBe(true);
       expect((await h.scheduler.get(s.id))?.status).toBe('paused');
@@ -14275,31 +14277,52 @@ describe('resident lifecycle (持续运行)', () => {
       ensure.mockClear();
       const pause = h.scheduler.pause(s.id);
       const pauseRejected = expect(pause).rejects.toThrow('stop unconfirmed');
-      await vi.advanceTimersByTimeAsync(14_000);
+      await vi.advanceTimersByTimeAsync(18_000);
       await pauseRejected;
       expect(release).toHaveBeenCalledTimes(1);
       const resume = h.scheduler.resume(s.id);
       const resumeRejected = expect(resume).rejects.toThrow('stop unconfirmed');
-      await vi.advanceTimersByTimeAsync(14_000);
+      await vi.advanceTimersByTimeAsync(18_000);
       await resumeRejected;
       expect((await h.storage.get(s.id))?.status).toBe('paused');
       await expect(h.scheduler.runNow(s.id)).rejects.toThrow('release is pending');
       const updating = h.scheduler.update(s.id, { name: 'updated' });
       const updateRejected = expect(updating).rejects.toThrow('stop unconfirmed');
-      await vi.advanceTimersByTimeAsync(14_000);
+      await vi.advanceTimersByTimeAsync(18_000);
       await updateRejected;
       const deleting = h.scheduler.delete(s.id);
       const deleteRejected = expect(deleting).rejects.toThrow('stop unconfirmed');
-      await vi.advanceTimersByTimeAsync(14_000);
+      await vi.advanceTimersByTimeAsync(18_000);
       await deleteRejected;
       expect((await h.storage.get(s.id))?.status).toBe('paused');
       expect(ensure).not.toHaveBeenCalled();
       const stopping = h.scheduler.stop();
       const stopRejected = expect(stopping).rejects.toThrow('release was not confirmed');
-      await vi.advanceTimersByTimeAsync(10_000);
+      await vi.advanceTimersByTimeAsync(18_000);
       await stopRejected;
       expect(release).toHaveBeenCalledTimes(1);
       expect(ensure).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('waits for confirmed resident shutdown beyond the graceful stop period', async () => {
+    vi.useFakeTimers();
+    let confirmRelease!: () => void;
+    const release = vi.fn(() => new Promise<void>(resolve => { confirmRelease = resolve; }));
+    const h = makeHarness({ ensureResidentExecutor: async () => {}, releaseResidentExecutor: release });
+    try {
+      await h.scheduler.start();
+      await h.scheduler.create(residentInput);
+      const stopped = vi.fn();
+      const stopping = h.scheduler.stop().then(stopped);
+      await vi.advanceTimersByTimeAsync(15_000);
+      expect(release).toHaveBeenCalledTimes(1);
+      expect(stopped).not.toHaveBeenCalled();
+      confirmRelease();
+      await expect(stopping).resolves.toBeUndefined();
+      expect(stopped).toHaveBeenCalledTimes(1);
     } finally {
       vi.useRealTimers();
     }

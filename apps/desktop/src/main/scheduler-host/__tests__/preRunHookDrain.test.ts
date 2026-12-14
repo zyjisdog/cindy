@@ -54,10 +54,29 @@ it('checks both fire authority and process scope before spawning a hook', async 
   expect(assertRevoked).toHaveBeenCalledTimes(2);
   await scope.shutdown();
   const assertCurrent = vi.fn();
-  await expect(scope.run(() => executePreRunHook({ ...input, assertCurrent }))).resolves.toMatchObject({
-    status: 'failed', decision: 'block', spawnError: 'Scheduler process scope is closed',
-  });
+  await expect(scope.run(() => executePreRunHook({ ...input, assertCurrent })))
+    .rejects.toThrow('Scheduler process scope is closed');
   expect(assertCurrent).toHaveBeenCalledTimes(2);
   expect(spawner).not.toHaveBeenCalled();
   expect(scope.hasChildren).toBe(false);
+});
+
+it('checks fire authority again immediately before spawning a hook', async () => {
+  const spawner = vi.fn(() => { throw new Error('unexpected spawn'); });
+  configurePreRunNodeScriptSpawner(spawner);
+  const scope = new SchedulerProcessScope();
+  const revoked = new Error('owner changed before spawn');
+  const assertCurrent = vi.fn()
+    .mockImplementationOnce(() => undefined)
+    .mockImplementationOnce(() => undefined)
+    .mockImplementationOnce(() => { throw revoked; });
+  await expect(scope.run(() => executePreRunHook({
+    command: 'cindy-node-script "check.cjs"',
+    stdinPayload: { event: 'schedule-pre-run', runId: 'run', scheduleId: 'id', scheduleName: 'name', firedAt: 0 },
+    assertCurrent,
+  }))).rejects.toBe(revoked);
+  expect(assertCurrent).toHaveBeenCalledTimes(3);
+  expect(spawner).not.toHaveBeenCalled();
+  expect(scope.hasChildren).toBe(false);
+  await scope.shutdown();
 });

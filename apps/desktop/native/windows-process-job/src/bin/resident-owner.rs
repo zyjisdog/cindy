@@ -78,9 +78,9 @@ fn stream(path: Option<&str>, input: bool) -> io::Result<OwnedHandle> {
     }
 }
 
-fn exit_code(process: &OwnedHandle) -> io::Result<Option<u32>> {
+fn exit_code(process: &OwnedHandle, timeout_ms: u32) -> io::Result<Option<u32>> {
     unsafe {
-        match WaitForSingleObject(process.as_raw_handle(), 0) {
+        match WaitForSingleObject(process.as_raw_handle(), timeout_ms) {
             WAIT_TIMEOUT => Ok(None),
             WAIT_OBJECT_0 => {
                 let mut code = 0;
@@ -171,7 +171,7 @@ fn run() -> io::Result<()> {
                 emit(json!({"type": "started", "pid": pid}))?;
             }
             "status" if scope.is_some() && process.is_some() => {
-                emit(json!({"type": "status", "exitCode": exit_code(process.as_ref().unwrap())?, "activeProcesses": scope.as_ref().unwrap().active_processes()?}))?;
+                emit(json!({"type": "status", "exitCode": exit_code(process.as_ref().unwrap(), 0)?, "activeProcesses": scope.as_ref().unwrap().active_processes()?}))?;
             }
             "release" if identity.is_some() => break,
             _ => return Err(invalid("unexpected control frame")),
@@ -181,7 +181,10 @@ fn run() -> io::Result<()> {
         job.terminate(1)?;
         while job.active_processes()? != 0 { thread::sleep(Duration::from_millis(20)); }
     }
-    let observed_exit = process.as_ref().map(exit_code).transpose()?.flatten();
+    let observed_exit = match process.as_ref() {
+        Some(root) => Some(exit_code(root, 2_000)?.ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "Resident root exit unconfirmed"))?),
+        None => None,
+    };
     drop(process);
     drop(scope);
     if let (Some(identity), Some(path)) = (identity, receipt) {
@@ -201,6 +204,22 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn confirms_root_exit_after_job_termination() -> io::Result<()> {
+        let shell = std::env::var("COMSPEC").map_err(io::Error::other)?;
+        let command = SpawnCommand::new(&shell, &format!("\"{}\" /d /c ping -n 20 127.0.0.1 >NUL", shell), None, None)?;
+        let job = JobScope::new()?;
+        let input = stream(None, true)?;
+        let output = stream(None, false)?;
+        let error = stream(None, false)?;
+        let (process, _) = job.spawn_suspended(command, [input.as_raw_handle(), output.as_raw_handle(), error.as_raw_handle()])?.resume()?;
+        assert!(exit_code(&process, 10)?.is_none());
+        job.terminate(42)?;
+        while job.active_processes()? != 0 { thread::sleep(Duration::from_millis(10)); }
+        assert_eq!(exit_code(&process, 2_000)?, Some(42));
+        Ok(())
+    }
 
     #[test]
     fn expired_while_process_is_suspended_never_runs_script() -> io::Result<()> {
