@@ -165,7 +165,11 @@ async function sha256OfUrl(url) {
 export async function verifyPinnedVendors({ platforms, log = defaultLog }) {
   const sdk = JSON.parse(fs.readFileSync(path.join(root, 'node_modules', SDK, 'package.json'), 'utf8')).version;
   if (sdk !== pinnedVersion('claude-sdk')) throw new Error(`claude-sdk: node_modules has ${sdk}, pin is ${pinnedVersion('claude-sdk')}; run pnpm install`);
-  const checks = platforms.flatMap((platform) => shippedKinds(platform).map((kind) => ({ kind, platform })));
+  const onlyKinds = (process.env.CINDY_VENDOR_VERIFY ?? '').split(',').map((s) => s.trim()).filter(Boolean);
+  const checks = platforms
+    .flatMap((platform) => shippedKinds(platform).map((kind) => ({ kind, platform })))
+    .filter(({ kind }) => onlyKinds.length === 0 || onlyKinds.includes(kind));
+  if (onlyKinds.length) log(`CINDY_VENDOR_VERIFY=${onlyKinds.join(',')}: 只校验进包的运行时,其余按 pin 记录`);
   const results = await Promise.all(checks.map(async ({ kind, platform }) => {
     const asset = readJson(PIN[kind]).runtimeAssets?.[platform];
     const name = `${kind} ${pinnedVersion(kind)} ${platform}`;
