@@ -5278,6 +5278,601 @@ export default async function cindyBridge(piApi: any) {
     registerCindyQuestionTool(pi);
     if (!localHostToolsOnly) registerCindyPlanTool(pi);
   }
+
+  const REJECTED_TOOL_CALL_TEXT = 'Validation failed for tool "';
+  const GOOGLE_THOUGHT_SIGNATURE_PLACEHOLDER = 'skip_thought_signature_validator';
+  const rejectedToolCallIds = new Set<string>();
+  const rejectedToolCallHashes = new Map<string, Set<string>>();
+  const toolCallStatuses = new Map<string, boolean[]>();
+  const rejectedToolCallText = (content: any): string => (Array.isArray(content) ? content : [])
+    .filter((block: any) => block && block.type === 'text' && typeof block.text === 'string')
+    .map((block: any) => block.text)
+    .join('\n')
+    .trim();
+  function shortToolCallHash(value: string): string {
+    let h1 = 0xdeadbeef;
+    let h2 = 0x41c6ce57;
+    for (let i = 0; i < value.length; i++) {
+      const ch = value.charCodeAt(i);
+      h1 = Math.imul(h1 ^ ch, 2654435761);
+      h2 = Math.imul(h2 ^ ch, 1597334677);
+    }
+    h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
+    h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
+    return (h2 >>> 0).toString(36) + (h1 >>> 0).toString(36);
+  }
+  const rejectedToolCallIdVariants = (id: string): string[] => {
+    const variants = new Set<string>();
+    const add = (value: string): void => { if (value) variants.add(value); };
+    const sanitize = (value: string): string => value.replace(/[^a-zA-Z0-9_-]/g, '_');
+    const responsesPart = (value: string): string => sanitize(value).slice(0, 64).replace(/_+$/, '');
+    const googlePart = (value: string): string => sanitize(value).slice(0, 64);
+    const parts = id.split('|');
+    add(id);
+    for (const part of parts) {
+      add(part);
+      add(responsesPart(part));
+      add(googlePart(part));
+    }
+    add(sanitize(id));
+    add(sanitize(id).slice(0, 64));
+    add(responsesPart(id));
+    add(googlePart(id));
+    if (parts.length > 1) {
+      const callId = parts[0];
+      const itemId = parts.slice(1).join('|');
+      const call = sanitize(callId);
+      const item = sanitize(itemId);
+      const combined = call + '_' + item;
+      add(combined);
+      if (combined.length > 40) {
+        const hash = shortToolCallHash(id).slice(0, 8);
+        const prefix = call.slice(0, Math.max(1, 40 - hash.length - 1));
+        add(prefix + '_' + hash);
+      }
+      add(responsesPart(callId) + '|' + responsesPart(itemId));
+      add(responsesPart(callId) + '|fc_' + shortToolCallHash(itemId));
+    }
+    return [...variants];
+  };
+  const rejectedToolCallRecoveryText = (name: unknown, detail?: string): string => {
+    const label = typeof name === 'string' && name ? 'The previous ' + name + ' call' : 'A previous tool call';
+    const raw = typeof detail === 'string' ? detail.trim() : '';
+    const normalized = raw
+      .replace(/Validation failed for tool "([^"]+)":/g, 'The validator rejected tool "$1":')
+      .slice(0, 4000);
+    return label + ' was rejected by client-side argument validation and removed from this request.'
+      + (normalized ? '\n\n' + normalized : '')
+      + '\n\nRetry the call with arguments that satisfy the tool schema.';
+  };
+  const appendRejectedToolCallRecovery = (payload: any, key: string, note: string): any => {
+    const list = payload[key];
+    if (!Array.isArray(list)) return payload;
+    const last = list[list.length - 1];
+    if (key === 'contents') {
+      if (last?.role === 'user' && Array.isArray(last.parts)) {
+        return { ...payload, [key]: [...list.slice(0, -1), { ...last, parts: [...last.parts, { text: note }] }] };
+      }
+      return { ...payload, [key]: [...list, { role: 'user', parts: [{ text: note }] }] };
+    }
+    if (key === 'input') {
+      if (last?.type === 'message' && last.role === 'user') {
+        const content = Array.isArray(last.content)
+          ? [...last.content, { type: 'input_text', text: note }]
+          : [
+            ...(typeof last.content === 'string' && last.content
+              ? [{ type: 'input_text', text: last.content }] : []),
+            { type: 'input_text', text: note },
+          ];
+        return { ...payload, [key]: [...list.slice(0, -1), { ...last, content }] };
+      }
+      return { ...payload, [key]: [...list, {
+        type: 'message', role: 'user', content: [{ type: 'input_text', text: note }],
+      }] };
+    }
+    if (last?.role === 'user') {
+      const content = typeof last.content === 'string'
+        ? last.content + '\n\n' + note
+        : Array.isArray(last.content)
+          ? [...last.content, { type: 'text', text: note }]
+          : note;
+      return { ...payload, [key]: [...list.slice(0, -1), { ...last, content }] };
+    }
+    return { ...payload, [key]: [...list, { role: 'user', content: note }] };
+  };
+  const isValidatorRejectionText = (text: string, toolName: unknown): boolean => {
+    if (typeof text !== 'string' || !text || typeof toolName !== 'string') return false;
+    if (!text.startsWith('Validation failed for tool "' + toolName + '":')) return false;
+    const tailAt = text.indexOf('\n\nReceived arguments:\n');
+    if (tailAt < 0) return false;
+    try {
+      JSON.parse(text.slice(tailAt + '\n\nReceived arguments:\n'.length));
+    } catch {
+      return false;
+    }
+    return true;
+  };
+  const rememberToolCallHash = (target: Map<string, Set<string>>, id: unknown, detail?: string): void => {
+    if (typeof id !== 'string' || !id || typeof detail !== 'string' || !detail.trim()) return;
+    let hashes = target.get(id);
+    if (!hashes) target.set(id, hashes = new Set());
+    hashes.add(shortToolCallHash(detail.trim()));
+  };
+  const rememberToolCallOutcome = (id: unknown, rejected: boolean): void => {
+    if (typeof id !== 'string' || !id) return;
+    let statuses = toolCallStatuses.get(id);
+    if (!statuses) toolCallStatuses.set(id, statuses = []);
+    statuses.push(rejected);
+  };
+  const rememberRejectedToolCall = (id: unknown, detail?: string): void => {
+    if (typeof id !== 'string' || !id) return;
+    rejectedToolCallIds.add(id);
+    rememberToolCallHash(rejectedToolCallHashes, id, detail);
+  };
+  const replayRejectedToolCalls = (ctx: any): void => {
+    let entries: any;
+    try { entries = ctx?.sessionManager?.getBranch?.(); } catch { return; }
+    if (!Array.isArray(entries)) return;
+    rejectedToolCallIds.clear();
+    rejectedToolCallHashes.clear();
+    toolCallStatuses.clear();
+    for (const entry of entries) {
+      const message = entry?.message;
+      if (entry?.type !== 'message' || message?.role !== 'toolResult') continue;
+      const text = rejectedToolCallText(message.content);
+      const rejected = message.isError === true && isValidatorRejectionText(text, message.toolName);
+      rememberToolCallOutcome(message.toolCallId, rejected);
+      if (rejected) rememberRejectedToolCall(message.toolCallId, text);
+    }
+  };
+
+  function dropRejectedToolCalls(
+    payload: any,
+    rejectedIds: Set<string>,
+    joinTextBlocks: (content: any) => string,
+    rejectedHashes?: Map<string, Set<string>>,
+    statuses?: Map<string, boolean[]>,
+  ): any {
+    if (!rejectedIds || !rejectedIds.size || !payload || typeof payload !== 'object') return payload;
+    const key = Array.isArray(payload.messages) ? 'messages'
+      : Array.isArray(payload.input) ? 'input'
+      : Array.isArray(payload.contents) ? 'contents' : null;
+    if (!key) return payload;
+    const rejectedAliases = new Set<string>();
+    for (const id of rejectedIds) for (const alias of rejectedToolCallIdVariants(id)) rejectedAliases.add(alias);
+    const resultText = (entry: any): { text: string; evidenceField?: boolean } | undefined => {
+      if (typeof entry?.content === 'string') return { text: entry.content };
+      if (typeof entry?.output === 'string') return { text: entry.output };
+      if (Array.isArray(entry?.output)) {
+        const text = entry.output
+          .filter((part: any) => typeof part?.text === 'string')
+          .map((part: any) => part.text)
+          .join('\n');
+        return { text, evidenceField: false };
+      }
+      const response = entry?.functionResponse?.response;
+      if (typeof response === 'string') return { text: response };
+      if (response && typeof response === 'object') {
+        if (typeof response.error === 'string') return { text: response.error, evidenceField: true };
+        if (typeof response.output === 'string') return { text: response.output, evidenceField: false };
+        return undefined;
+      }
+      return Array.isArray(entry?.content) ? { text: joinTextBlocks(entry.content) } : undefined;
+    };
+    const pendingCalls = new Map<string, Array<{
+      array: any[]; index: number; drop: boolean; name?: unknown; topIndex: number; batchKey: number;
+    }>>();
+    const removals = new Map<any[], Set<number>>();
+    const recoveryBatches = new Map<number, {
+      notes: Set<string>; firstCall: number; lastRemoval: number;
+    }>();
+    const markRemoval = (array: any[], index: number): void => {
+      let set = removals.get(array);
+      if (!set) removals.set(array, set = new Set());
+      set.add(index);
+    };
+    const noteRecovery = (batchKey: number, callIndex: number, removalIndex: number, note: string): void => {
+      let batch = recoveryBatches.get(batchKey);
+      if (!batch) {
+        recoveryBatches.set(batchKey, batch = {
+          notes: new Set(), firstCall: callIndex, lastRemoval: removalIndex,
+        });
+      }
+      batch.notes.add(note);
+      batch.firstCall = Math.min(batch.firstCall, callIndex);
+      batch.lastRemoval = Math.max(batch.lastRemoval, removalIndex);
+    };
+    const comparableToolCallId = (value: string): string => value.replace(/[^a-zA-Z0-9_-]/g, '_');
+    const sharesTruncatedId = (left: string, right: string): boolean => {
+      const a = comparableToolCallId(left);
+      const b = comparableToolCallId(right);
+      if (a === b) return true;
+      const shorter = a.length <= b.length ? a : b;
+      const longer = a.length <= b.length ? b : a;
+      return shorter.length >= 24 && longer.startsWith(shorter);
+    };
+    const matchesRejectedId = (id: string): boolean => {
+      if (rejectedAliases.has(id)) return true;
+      for (const alias of rejectedToolCallIdVariants(id)) if (rejectedAliases.has(alias)) return true;
+      for (const recorded of rejectedIds) if (sharesTruncatedId(recorded, id)) return true;
+      return false;
+    };
+    const hashesForId = (source: Map<string, Set<string>> | undefined, id: string): Set<string> | undefined => {
+      if (!source || !source.size) return undefined;
+      const idVariants = new Set(rejectedToolCallIdVariants(id));
+      const hashes = new Set<string>();
+      for (const recorded of rejectedIds) {
+        const sameId = recorded === id || sharesTruncatedId(recorded, id)
+          || rejectedToolCallIdVariants(recorded).some((alias) => idVariants.has(alias));
+        if (!sameId) continue;
+        for (const hash of source.get(recorded) ?? []) hashes.add(hash);
+      }
+      return hashes.size ? hashes : undefined;
+    };
+    const responsesItems = new Map<string, string[]>();
+    if (key === 'input') {
+      for (const message of payload.input) {
+        if (!message || typeof message !== 'object') continue;
+        if ((message.type === 'function_call' || message.type === 'custom_tool_call')
+          && typeof message.call_id === 'string') {
+          let items = responsesItems.get(message.call_id);
+          if (!items) responsesItems.set(message.call_id, items = []);
+          items.push(typeof message.id === 'string' ? message.call_id + '|' + message.id : message.call_id);
+        }
+      }
+    }
+    const responsesOutputIdentities: string[] = [];
+    const collectResultIds = (): string[] => {
+      const ids: string[] = [];
+      const responseQueues = new Map([...responsesItems].map(([callId, items]) => [callId, [...items]]));
+      const responseIdentity = (callId: string): string => responseQueues.get(callId)?.shift() ?? callId;
+      for (const message of payload[key]) {
+        if (!message || typeof message !== 'object') continue;
+        if (Array.isArray(message.parts)) {
+          for (const part of message.parts) {
+            if (typeof part?.functionResponse?.id === 'string') ids.push(part.functionResponse.id);
+          }
+          continue;
+        }
+        if (typeof message.tool_call_id === 'string') { ids.push(message.tool_call_id); continue; }
+        if ((message.type === 'function_call_output' || message.type === 'custom_tool_call_output')
+          && typeof message.call_id === 'string') {
+          const identity = responseIdentity(message.call_id);
+          responsesOutputIdentities.push(identity);
+          ids.push(identity);
+          continue;
+        }
+        if (Array.isArray(message.content)) {
+          for (const block of message.content) {
+            if (block?.type === 'tool_result' && typeof block.tool_use_id === 'string') ids.push(block.tool_use_id);
+          }
+        }
+      }
+      return ids;
+    };
+    const statusAliasOwners = new Map<string, Set<string>>();
+    for (const nativeId of statuses?.keys() ?? []) {
+      for (const alias of rejectedToolCallIdVariants(nativeId)) {
+        let owners = statusAliasOwners.get(alias);
+        if (!owners) statusAliasOwners.set(alias, owners = new Set());
+        owners.add(nativeId);
+      }
+    }
+    const statusOwner = (id: string): string | undefined => {
+      if (!statuses) return undefined;
+      if (statuses.has(id)) return id;
+      const owners = statusAliasOwners.get(id);
+      if (owners) return owners.size === 1 ? [...owners][0] : undefined;
+      const candidates = [...statuses.keys()].filter((nativeId) => sharesTruncatedId(nativeId, id));
+      return candidates.length === 1 ? candidates[0] : undefined;
+    };
+    const resultTotals = new Map<string, number>();
+    for (const id of collectResultIds()) {
+      const owner = statusOwner(id);
+      if (owner) resultTotals.set(owner, (resultTotals.get(owner) ?? 0) + 1);
+    }
+    const resultOrdinals = new Map<string, number>();
+    const nextResultStatus = (id: string): boolean | undefined => {
+      const owner = statusOwner(id);
+      if (!owner || !statuses) return undefined;
+      const queue = statuses.get(owner);
+      if (!queue || !queue.length) return undefined;
+      const ordinal = resultOrdinals.get(owner) ?? 0;
+      resultOrdinals.set(owner, ordinal + 1);
+      const total = resultTotals.get(owner) ?? 0;
+      if (queue.length === total) return queue[ordinal];
+      if (queue.length > total) return queue[queue.length - total + ordinal];
+      return undefined;
+    };
+    const pushCall = (id: string, array: any[], index: number, topIndex: number, batchKey: number, name?: unknown): void => {
+      if (!matchesRejectedId(id)) return;
+      let queue = pendingCalls.get(id);
+      if (!queue) pendingCalls.set(id, queue = []);
+      queue.push({ array, index, drop: false, name, topIndex, batchKey });
+    };
+    let responsesOutputIndex = 0;
+    const consumeResult = (id: string, entry: any, topIndex: number, identity?: string): boolean => {
+      const status = nextResultStatus(identity ?? id);
+      if (!matchesRejectedId(id)) return false;
+      const queue = pendingCalls.get(id);
+      const front = queue && queue.length ? queue.shift() : undefined;
+      if (!front) return true;
+      const info = resultText(entry);
+      const resultHash = info === undefined ? '' : shortToolCallHash(info.text.trim());
+      const recordedHashes = hashesForId(rejectedHashes, id);
+      const rejectionEvidence = info === undefined
+        || (info.evidenceField === false ? false
+          : recordedHashes ? recordedHashes.has(resultHash)
+          : isValidatorRejectionText(info.text, front.name));
+      front.drop = status ?? rejectionEvidence;
+      if (front.drop) {
+        markRemoval(front.array, front.index);
+        noteRecovery(front.batchKey, front.topIndex, topIndex, rejectedToolCallRecoveryText(front.name, info?.text));
+      }
+      return front.drop;
+    };
+    let responsesBatch = -1;
+    let responsesBatchOpen = false;
+    for (let j = 0; j < payload[key].length; j++) {
+      const message = payload[key][j];
+      if (!message || typeof message !== 'object') continue;
+      let batchKey = j;
+      if (key === 'input') {
+        if (message.type === 'function_call' || message.type === 'custom_tool_call') {
+          if (!responsesBatchOpen) {
+            responsesBatch += 1;
+            responsesBatchOpen = true;
+          }
+          batchKey = responsesBatch;
+        } else if (message.type === 'function_call_output' || message.type === 'custom_tool_call_output') {
+          responsesBatchOpen = false;
+        } else if (message.type === 'message' && message.role !== 'assistant') {
+          responsesBatchOpen = false;
+        }
+      }
+      if (Array.isArray(message.parts)) {
+        for (let i = 0; i < message.parts.length; i++) {
+          const part = message.parts[i];
+          if (!part || typeof part !== 'object') continue;
+          if (part.functionCall && typeof part.functionCall.id === 'string') {
+            pushCall(part.functionCall.id, message.parts, i, j, j, part.functionCall.name);
+          } else if (part.functionResponse && typeof part.functionResponse.id === 'string'
+            && consumeResult(part.functionResponse.id, part, j)) {
+            markRemoval(message.parts, i);
+          }
+        }
+        continue;
+      }
+      if (typeof message.tool_call_id === 'string' && consumeResult(message.tool_call_id, message, j)) {
+        markRemoval(payload[key], j);
+        continue;
+      }
+      if ((message.type === 'function_call_output' || message.type === 'custom_tool_call_output')
+        && typeof message.call_id === 'string' && consumeResult(message.call_id, message, j,
+          responsesOutputIdentities[responsesOutputIndex++])) {
+        markRemoval(payload[key], j);
+        continue;
+      }
+      if ((message.type === 'function_call' || message.type === 'custom_tool_call')
+        && typeof message.call_id === 'string') {
+        pushCall(message.call_id, payload[key], j, j, batchKey, message.name);
+        continue;
+      }
+      if (Array.isArray(message.content)) {
+        for (let i = 0; i < message.content.length; i++) {
+          const block = message.content[i];
+          if (!block || typeof block !== 'object') continue;
+          if (block.type === 'tool_use' || block.type === 'function_call') {
+            const id = block.id ?? block.call_id;
+            if (typeof id === 'string') pushCall(id, message.content, i, j, j, block.name);
+          } else if (block.type === 'tool_result' && typeof block.tool_use_id === 'string'
+            && consumeResult(block.tool_use_id, block, j)) {
+            markRemoval(message.content, i);
+          }
+        }
+      }
+      if (Array.isArray(message.tool_calls)) {
+        for (let i = 0; i < message.tool_calls.length; i++) {
+          const call = message.tool_calls[i];
+          if (call && typeof call === 'object' && typeof call.id === 'string') {
+            pushCall(call.id, message.tool_calls, i, j, j, call.function?.name ?? call.name);
+          }
+        }
+      }
+    }
+    for (const queue of pendingCalls.values()) {
+      for (const call of queue) {
+        markRemoval(call.array, call.index);
+        noteRecovery(call.batchKey, call.topIndex, call.topIndex, rejectedToolCallRecoveryText(call.name));
+      }
+    }
+    if (!removals.size) return payload;
+    const topLevel = removals.get(payload[key]);
+    const keptEntries = (array: any[]): any[] => {
+      const removed = removals.get(array);
+      return removed ? array.filter((_, i) => !removed.has(i)) : array;
+    };
+    const hasKeptContent = (message: any): boolean => {
+      if (!message || typeof message !== 'object') return true;
+      let sawArray = false;
+      for (const field of ['parts', 'content', 'tool_calls'] as const) {
+        const array = message[field];
+        if (!Array.isArray(array)) continue;
+        sawArray = true;
+        if (keptEntries(array).length) return true;
+      }
+      if (typeof message.content === 'string' && message.content.trim().length > 0) return true;
+      return sawArray ? false : true;
+    };
+    const onlyToolResults = (message: any): boolean => {
+      if (!Array.isArray(message.content)) return false;
+      const kept = keptEntries(message.content);
+      return kept.length > 0 && kept.every((block: any) => block?.type === 'tool_result');
+    };
+    const onlyGoogleResults = (message: any): boolean => {
+      if (!Array.isArray(message.parts)) return false;
+      const kept = keptEntries(message.parts);
+      return kept.length > 0 && kept.every((part: any) => part?.functionResponse);
+    };
+    const hasResolvingUserContentInEntry = (index: number): boolean => {
+      if (topLevel?.has(index)) return false;
+      const message = payload[key][index];
+      if (!message || typeof message !== 'object') return false;
+      if (key === 'contents') {
+        if (message.role !== 'user' || !Array.isArray(message.parts)) return false;
+        return keptEntries(message.parts).some((part: any) =>
+          !part?.functionResponse && !part?.inlineData && !part?.fileData
+          && typeof part?.text === 'string' && part.text.trim().length > 0);
+      }
+      if (key === 'messages') {
+        if (message.role !== 'user') return false;
+        if (typeof message.content === 'string') return message.content.trim().length > 0;
+        if (!Array.isArray(message.content)) return false;
+        return keptEntries(message.content).some((block: any) => block?.type !== 'tool_result');
+      }
+      return false;
+    };
+    const hasResolvingContentAfter = (index: number): boolean => {
+      if (hasResolvingUserContentInEntry(index)) return true;
+      for (let j = index + 1; j < payload[key].length; j++) {
+        if (topLevel?.has(j)) continue;
+        const message = payload[key][j];
+        if (!message || typeof message !== 'object') return true;
+        if (!hasKeptContent(message)) continue;
+        if (key === 'input') {
+          if (message.type === 'function_call_output' || message.type === 'custom_tool_call_output') continue;
+          return true;
+        }
+        if (key === 'contents') {
+          if (message.role === 'user' && onlyGoogleResults(message)) continue;
+          return true;
+        }
+        if (message.role === 'tool') continue;
+        if (message.role === 'user' && onlyToolResults(message)) continue;
+        return true;
+      }
+      return false;
+    };
+    const latestBatch = [...recoveryBatches.values()].reduce<{
+      notes: Set<string>; firstCall: number; lastRemoval: number;
+    } | undefined>((latest, batch) => {
+      if (!latest) return batch;
+      if (batch.firstCall !== latest.firstCall) return batch.firstCall > latest.firstCall ? batch : latest;
+      return batch.lastRemoval > latest.lastRemoval ? batch : latest;
+    }, undefined);
+    const recoveryNotes = new Set<string>();
+    if (latestBatch && !hasResolvingContentAfter(latestBatch.lastRemoval)) {
+      for (const note of latestBatch.notes) recoveryNotes.add(note);
+    }
+    const rebuild = (array: any[]): any[] => {
+      const set = removals.get(array);
+      return set ? array.filter((_, i) => !set.has(i)) : array;
+    };
+    const messages: any[] = [];
+    const droppedToolTurns = new Set<number>();
+    for (let j = 0; j < payload[key].length; j++) {
+      if (topLevel?.has(j)) continue;
+      let message: any = payload[key][j];
+      if (!message || typeof message !== 'object') { messages.push(message); continue; }
+      const toolCalls = Array.isArray(message.tool_calls) ? message.tool_calls : undefined;
+      if (toolCalls && removals.get(toolCalls)) {
+        const keptCalls = rebuild(toolCalls);
+        const hasContent = typeof message.content === 'string'
+          ? message.content.trim().length > 0
+          : Array.isArray(message.content) && message.content.length > 0;
+        if (!keptCalls.length) {
+          if (!hasContent) continue;
+          message = { ...message };
+          delete message.tool_calls;
+        } else {
+          message = { ...message, tool_calls: keptCalls };
+        }
+      }
+      let lostToolCallTurn = false;
+      for (const field of ['parts', 'content'] as const) {
+        const array = message?.[field];
+        if (Array.isArray(array) && removals.get(array)) {
+          const hadToolCall = field === 'content' && message.role === 'assistant'
+            && array.some((block: any) =>
+              block && (block.type === 'tool_use' || block.type === 'function_call'));
+          let kept = rebuild(array);
+          if (field === 'parts' && message.role === 'model') {
+            const removedParts = removals.get(array);
+            const lostSignature = removedParts
+              ? [...removedParts].some((index) => typeof array[index]?.thoughtSignature === 'string'
+                && array[index].thoughtSignature.length > 0)
+              : false;
+            const firstCall = kept.findIndex((part: any) => part?.functionCall);
+            if (lostSignature && firstCall >= 0 && !kept[firstCall].thoughtSignature) {
+              kept = kept.slice();
+              kept[firstCall] = { ...kept[firstCall], thoughtSignature: GOOGLE_THOUGHT_SIGNATURE_PLACEHOLDER };
+            }
+          }
+          if (!kept.length) { message = null; break; }
+          message = { ...message, [field]: kept };
+          if (hadToolCall && !kept.some((block: any) =>
+            block && (block.type === 'tool_use' || block.type === 'function_call'))) {
+            lostToolCallTurn = true;
+          }
+        }
+      }
+      if (!message) continue;
+      if (lostToolCallTurn) droppedToolTurns.add(messages.length);
+      messages.push(message);
+    }
+    const keptMessages = droppedToolTurns.size
+      ? messages.filter((entry, index) => {
+        if (!droppedToolTurns.has(index)) return true;
+        const next = messages[index + 1];
+        return Boolean(next) && next.role !== 'assistant';
+      })
+      : messages;
+    const dropOrphanedReasoning = (entries: any[], source: any[]): any[] => {
+      const orphaned = new Set<any>();
+      const isAssistantOutput = (entry: any): boolean => entry?.type === 'reasoning'
+        || entry?.type === 'function_call'
+        || entry?.type === 'custom_tool_call'
+        || (entry?.type === 'message' && entry.role === 'assistant');
+      const removed = removals.get(source);
+      for (let start = 0; start < source.length; ) {
+        if (!isAssistantOutput(source[start])) { start++; continue; }
+        let end = start;
+        while (end < source.length && isAssistantOutput(source[end])) end++;
+        for (let i = start; i < end; ) {
+          if (source[i]?.type !== 'reasoning') { i++; continue; }
+          let runEnd = i;
+          while (runEnd < end && source[runEnd]?.type === 'reasoning') runEnd++;
+          let hasFollowingOutput = false;
+          for (let j = runEnd; j < end; j++) {
+            if (source[j]?.type === 'reasoning') continue;
+            if (!removed?.has(j)) { hasFollowingOutput = true; break; }
+          }
+          if (!hasFollowingOutput) for (let j = i; j < runEnd; j++) orphaned.add(source[j]);
+          i = runEnd;
+        }
+        start = end;
+      }
+      return orphaned.size ? entries.filter((entry) => !orphaned.has(entry)) : entries;
+    };
+    const finalMessages = key === 'input' ? dropOrphanedReasoning(keptMessages, payload[key]) : keptMessages;
+    const withRecovery = (entries: any[]): any => {
+      const nextPayload = { ...payload, [key]: entries };
+      return recoveryNotes.size
+        ? appendRejectedToolCallRecovery(nextPayload, key, [...recoveryNotes].join('\n\n'))
+        : nextPayload;
+    };
+    if (key === 'contents') {
+      const merged: any[] = [];
+      for (const entry of finalMessages) {
+        const last = merged[merged.length - 1];
+        if (last && last?.role === entry?.role && Array.isArray(last.parts) && Array.isArray(entry.parts)) {
+          merged[merged.length - 1] = { ...last, parts: [...last.parts, ...entry.parts] };
+        } else merged.push(entry);
+      }
+      return withRecovery(merged);
+    }
+    return withRecovery(finalMessages);
+  }
   pi.on('before_provider_request', async (event, ctx) => {
     const preparationStarted = performance.now();
     const runtimeRequest = runtimeRequestModel();
@@ -5298,6 +5893,8 @@ export default async function cindyBridge(piApi: any) {
       }
     }
     next = completeChatToolHistory(next, model);
+    next = dropRejectedToolCalls(next, rejectedToolCallIds, rejectedToolCallText,
+      rejectedToolCallHashes, toolCallStatuses);
     next = boundedChatToolIds(next, model);
     // A one-way native notification adds no host round trip. This is the payload
     // preparation hook, not proof that HTTP was sent or accepted upstream.
@@ -5317,6 +5914,17 @@ export default async function cindyBridge(piApi: any) {
     }
     return next;
   });
+  pi.on('tool_execution_end', (evt: any) => {
+    if (!evt) return;
+    const result = evt.result;
+    const content = Array.isArray(result) ? result
+      : result && Array.isArray(result.content) ? result.content : [];
+    const text = rejectedToolCallText(content);
+    const rejected = evt.isError === true && isValidatorRejectionText(text, evt.toolName);
+    rememberToolCallOutcome(evt.toolCallId, rejected);
+    if (rejected) rememberRejectedToolCall(evt.toolCallId, text);
+  });
+  pi.on('session_start', (_event: any, ctx: any) => replayRejectedToolCalls(ctx));
   let syncMcpGateway: ((payload: { token?: string; servers?: McpServerRef[] }, env?: Record<string, string>) => Promise<{ failedServers: string[] }>) | null = null;
   const mcpGateway = new CindyMcpGateway();
   const cacheRecovery = installCindyCacheRecovery(pi);
@@ -5666,6 +6274,7 @@ export default async function cindyBridge(piApi: any) {
         ...(customInstructions ? { customInstructions } : {}),
         ...(label ? { label } : {}),
       });
+      replayRejectedToolCalls(ctx);
     },
   });
 
