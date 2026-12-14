@@ -58,6 +58,11 @@ import {
   readBuiltInSkillDescriptorsInRequestScope,
   runWithManagedSkillsRequestScope,
 } from '../maker-host/managed-skills.js';
+import {
+  notifyUserPromptMutation,
+  whenColdCodexMarkerSweepSettled,
+  whenUserPromptInvalidationSettled,
+} from '../maker-host/user-prompt-runtime-invalidation.js';
 import { canSwitchSubscriptionAccount, captureLocalAccountSwitchGuard, isLocalSubscriptionMultiAccountTurn, prepareSubscriptionAccountFailover, readSubscriptionAccountSwitch, type AccountFailoverDeps } from '../subscription-accounts/failover.js';
 import { isLocalAccountPoolTurn, readPoolExecutionRoute, readSessionSubscriptionAccountBinding } from '../subscription-accounts/session.js';
 import { readTaskPoolAccount } from '../subscription-accounts/taskAccount.js';
@@ -84,6 +89,7 @@ import { readTaskRuntimePluginSettings, writeRuntimePluginSettings } from '../ma
 import { resolveGhostControlPointPlugin, getGhostRuntimePluginControl, composeGhostRuntimeContext, ghostTaskSystemPrompt, isPluginModelRouteAvailableNow, getGhostNodeRuntimeBroker, getGhostRuntimeStates } from '../cindy-brain/index.js';
 import { getToolResultRetention } from '../cindy-brain/toolResultRetention.js';
 import { registerPreferenceControlIpc } from '../app-settings/preferences.js';
+import { applyStartupUserPrompt, readWindowUserPrompt } from '../maker-host/userPromptWindowRead.js';
 import { configureModelSettingsActions } from '../app-settings/models.js';
 import { McpSetupBridge } from './mcpSetupBridge.js';
 import type { McpSetupProposal, McpSetupRequest } from '../../shared/mcpSetup.js';
@@ -96,6 +102,7 @@ import { callPluginAttachmentProvider, callPluginAttachmentTool } from '../mcp-a
 import { captureMediaRefCompensationScope } from '../cindy-media/refCompensationJournal.desktop.js';
 import { removeRefById } from '../cindy-media/ledger.js';
 import { ghostToolDeclaresHandoff } from '../../shared/ghost.js';
+import { USER_PROMPT_MUTATED } from '../../shared/userPromptRuntime.js';
 import { getCindyGhostsMcpDeps } from '../mcp-integrations/ghost.desktop.js';
 import { pluginAppResult } from '../mcp-apps/pluginCards.js';
 import { restorePluginPageSession } from '../mcp-apps/pluginPageCall.js';
@@ -1161,6 +1168,8 @@ import {
   readSessionWorkingDirFromDb,
   readSessionWorkingDirRow,
   listVisibleActiveSessionDirectoryGrants,
+  readCodexHistoryHasProductPrompt,
+  writeCodexHistoryHasProductPrompt,
 } from '../maker-host/session-storage.js';
 import { createLibraryExtraDirSyncCoalescer, libraryExtraDirSyncTargets } from './libraryExtraDirSyncTargets.js';
 import {
@@ -9122,6 +9131,17 @@ export function registerMakerIpc(maker: Maker, options: RegisterMakerIpcOptions)
 
   const documents = registerMakerDocuments(setProviderModelMemoryCache, broadcastNewMakerDraftChanged);
 
+  ipcMain.handle(USER_PROMPT_MUTATED, async (event) => {
+    assertTrustedAppRendererEvent(event as Parameters<typeof assertTrustedAppRendererEvent>[0]);
+    if (isAppSessionBoundaryPending()) return { requested: 0, deferred: 0, failed: 0 };
+    const scope = captureDataOwnerBroadcastScope();
+    return notifyUserPromptMutation(maker, () => {
+      if (isAppSessionBoundaryPending() || !isDataOwnerBroadcastScopeCurrent(scope)) {
+        throwIpcError('OWNER_CHANGED', 'The task owner changed');
+      }
+    });
+  });
+
   ipcMain.handle(MAKER_INVOKE.LIST_AVAILABLE_AGENTS, () => {
     return maker.listAvailableAgents();
   });
@@ -11227,7 +11247,9 @@ export function registerMakerIpc(maker: Maker, options: RegisterMakerIpcOptions)
       makerMemoryEnabled: o.makerMemoryEnabled,
       displayReasoning: o.displayReasoning,
     };
-    if (getInstanceConfig()) await captureHostPersonalization(o);
+    if (!o.remoteHostId && !o.agentDeviceId) {
+      o.startupUserPromptGeneration ??= maker.readLocalStartupUserPromptGeneration();
+    }
     startTimer.lap('workdir');
     assertAccess?.();
     if (o.agentKind !== 'acp') await options.waitForAccountProviderModelsReady();
@@ -11247,18 +11269,6 @@ export function registerMakerIpc(maker: Maker, options: RegisterMakerIpcOptions)
       await inheritDesktopOrdinaryUserPrompt(o, assertAccess);
       o.hostStartupPreferences = { ...o.hostStartupPreferences, userPrompt: o.userPrompt };
     }
-    const didInjectOrcaInstructions = o.reviewMode === true ? false : await applyOrcaInstructions(o);
-    const promotedLeadBriefing = await prepareAcpRoleBriefingForStart(o, acpLeadBriefings);
-    assertAccess?.();
-    if (o.agentKind === 'acp' && o.reviewMode !== true) {
-      if (!o.deviceHosted && !o.botRuntimeProfile) {
-        o.pluginEngineTrustedCaller = true;
-      }
-    }
-    const didInjectProjectContext =
-      o.reviewMode === true ? false : await applyProjectContextInjection(o);
-    startTimer.lap('instructions');
-
     const usingFallback = !!o.id && !!o.workingDir && !o.remoteHostId &&
       workingDirectoryRecovery.isFallback(o.id, o.workingDir);
     assertAccess?.();
@@ -11295,6 +11305,40 @@ export function registerMakerIpc(maker: Maker, options: RegisterMakerIpcOptions)
     const admitLocalRoute = (): Promise<void> => admitLocalSessionRoute(o);
     if (!agentOnOtherDevice && providerGroupStart?.agentKind !== 'acp') await admitLocalRoute();
     startTimer.lap('admit');
+    assertAccess?.();
+    const hosted = !!getInstanceConfig();
+    if (hosted || (!o.remoteHostId && !o.agentDeviceId)) {
+      const snapshot = await maker.readLatestStartupUserPrompt(hosted ? async () => {
+        await captureHostPersonalization(o);
+        return o.userPrompt;
+      } : readWindowUserPrompt);
+      if (snapshot.status === 'read-failed') {
+        throw new Error('SEND_STARTUP_PROMPT_READ_FAILED: preference read rejected; failing send');
+      }
+      applyStartupUserPrompt(o, snapshot);
+    }
+    assertAccess?.();
+    const didInjectOrcaInstructions = o.reviewMode === true ? false : await applyOrcaInstructions(o);
+    const promotedLeadBriefing = await prepareAcpRoleBriefingForStart(o, acpLeadBriefings);
+    assertAccess?.();
+    if (o.agentKind === 'acp' && o.reviewMode !== true) {
+      if (!o.deviceHosted && !o.botRuntimeProfile) {
+        o.pluginEngineTrustedCaller = true;
+      }
+    }
+    const didInjectProjectContext =
+      o.reviewMode === true ? false : await applyProjectContextInjection(o);
+    startTimer.lap('instructions');
+
+    if (!getInstanceConfig() && !o.remoteHostId && o.agentKind === 'codex' && o.resumeSessionId && o.id) {
+      try {
+        await whenColdCodexMarkerSweepSettled();
+        const rowMarker = await readCodexHistoryHasProductPrompt(o.id);
+        if (rowMarker === false) {
+          (o as { codexHistoryHasProductPrompt?: boolean }).codexHistoryHasProductPrompt = false;
+        }
+      } catch { }
+    }
     assertAccess?.();
     let nativeRelocation: Awaited<ReturnType<typeof relocateForFreshStart>> | undefined;
     while (!session) {
@@ -16314,6 +16358,16 @@ export function registerMakerIpc(maker: Maker, options: RegisterMakerIpcOptions)
         }
       }
       if (live) {
+        lockStage = 'live-send-gate';
+        await whenUserPromptInvalidationSettled();
+        if (live.hasStartedClosing?.()) {
+          live = undefined;
+        } else if (
+          live.hasPendingSoftRetirement?.()
+          && (await live.closeAfterCurrentTurn?.({ soft: true })) === 'closed'
+        ) {
+          live = undefined;
+        } else {
         lockStage = 'live-send';
         try {
           const sendResult = await sendUserMessageWithAwaitedGitBaseline(live, message, clientId, {
@@ -16404,6 +16458,7 @@ export function registerMakerIpc(maker: Maker, options: RegisterMakerIpcOptions)
             errorCode: 'INTERNAL' as const,
             message: err instanceof Error ? err.message : String(err),
           };
+        }
         }
       }
 

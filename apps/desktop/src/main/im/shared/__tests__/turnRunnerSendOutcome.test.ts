@@ -410,6 +410,9 @@ function createMakerHarness(session: Session) {
     getSession: vi.fn(() => session),
     createSession: vi.fn(async () => session),
     recyclePiRuntimeIfResourcesDrifted: vi.fn(async () => false),
+    isIsolatedBotSession: vi.fn(() => false),
+    readLocalStartupUserPromptGeneration: vi.fn(() => 0),
+    readLatestStartupUserPrompt: vi.fn(async () => ({ status: 'ok', userPrompt: undefined, generation: 0 })),
     on: vi.fn((listener: (event: MakerEvent) => void) => {
       makerEventListeners.push(listener);
       return () => {
@@ -424,6 +427,9 @@ function createMakerCreateSessionFailureHarness(err: unknown) {
     createSession: vi.fn(async () => {
       throw err;
     }),
+    isIsolatedBotSession: vi.fn(() => false),
+    readLocalStartupUserPromptGeneration: vi.fn(() => 0),
+    readLatestStartupUserPrompt: vi.fn(async () => ({ status: 'ok', userPrompt: undefined, generation: 0 })),
     on: vi.fn((listener: (event: MakerEvent) => void) => {
       makerEventListeners.push(listener);
       return () => {
@@ -1965,6 +1971,39 @@ describe('turnRunner send outcome policy (feishu adapter characterization)', () 
     }
   });
 
+  it('applies the startup prompt retirement gate on the locked IM dispatch path', async () => {
+    const h = createSessionHarness(async () => ({ accepted: true }));
+    const rebuilt = createSessionHarness(async () => ({ accepted: true }));
+    let closed = false;
+    const closeAfterCurrentTurn = vi.fn(async () => {
+      closed = true;
+      return 'closed' as const;
+    });
+    (h.session as unknown as { hasPendingSoftRetirement: () => boolean }).hasPendingSoftRetirement = () => true;
+    (h.session as unknown as { closeAfterCurrentTurn: typeof closeAfterCurrentTurn }).closeAfterCurrentTurn =
+      closeAfterCurrentTurn;
+    const maker = createMakerHarness(h.session);
+    maker.getSession.mockImplementation(() => (closed ? undefined : h.session) as Session);
+    maker.createSession.mockImplementation(async () => rebuilt.session);
+    mocks.getMaker.mockReturnValue(maker);
+    mocks.desktopSessionRows.mockResolvedValue([{
+      id: 'feishu-session', status: 'active', agentKind: 'claude-code', workingDir: '/repo', model: 'm',
+      effort: null, permissionMode: null, fastMode: false, sdkSessionId: null, remoteHostId: null, providerId: null,
+    }]);
+    const localRunner = createTurnRunner(fakeAdapter, fakeRepo, fakeCards, {
+      acquirePendingAgentSwitch: vi.fn(async () => vi.fn()),
+    });
+    try {
+      await localRunner.runAgentTurn({ botContextId: 'cli_test_bot', userId: 'ou_user',
+        userMessageId: 'soft-gate-on-locked-dispatch', text: 'send after the prompt change', attachments: [] });
+      expect(closeAfterCurrentTurn).toHaveBeenCalledWith({ soft: true });
+      expect(h.send).not.toHaveBeenCalled();
+      expect(rebuilt.send).toHaveBeenCalledOnce();
+    } finally {
+      localRunner.disposeAllSessions();
+    }
+  });
+
   it.each(['agent-switch', 'runtime-refresh'] as const)('preserves queued IM input across a %s close during send', async (reason) => {
     const order: string[] = [];
     const turnPermissionPolicy: TurnPermissionPolicy = {
@@ -1993,6 +2032,9 @@ describe('turnRunner send outcome policy (feishu adapter characterization)', () 
     const maker = {
       createSession: vi.fn(async () => oldSession.session),
       recyclePiRuntimeIfResourcesDrifted: vi.fn(async () => false),
+      isIsolatedBotSession: vi.fn(() => false),
+      readLocalStartupUserPromptGeneration: vi.fn(() => 0),
+      readLatestStartupUserPrompt: vi.fn(async () => ({ status: 'ok', userPrompt: undefined, generation: 0 })),
       getSession: vi.fn(() => live),
       on: vi.fn((listener: (event: MakerEvent) => void) => {
         makerEventListeners.push(listener);
@@ -2577,6 +2619,8 @@ describe('turnRunner send outcome policy (feishu adapter characterization)', () 
         return rebuilt.session;
       }),
       recyclePiRuntimeIfResourcesDrifted: vi.fn(async () => false),
+      isIsolatedBotSession: vi.fn(() => false),
+      readLatestStartupUserPrompt: vi.fn(async () => ({ status: 'ok', userPrompt: undefined, generation: 0 })),
       closeSessionIfCurrent: vi.fn(async (session: Session, reason: string) => {
         order.push(`close:${reason}`);
         live = undefined;
@@ -2659,6 +2703,9 @@ describe('turnRunner send outcome policy (feishu adapter characterization)', () 
     const maker = {
       createSession: vi.fn(async () => oldSession.session),
       recyclePiRuntimeIfResourcesDrifted: vi.fn(async () => false),
+      isIsolatedBotSession: vi.fn(() => false),
+      readLocalStartupUserPromptGeneration: vi.fn(() => 0),
+      readLatestStartupUserPrompt: vi.fn(async () => ({ status: 'ok', userPrompt: undefined, generation: 0 })),
       getSession: vi.fn(() => live),
       on: vi.fn((listener: (event: MakerEvent) => void) => {
         makerEventListeners.push(listener);
@@ -2717,6 +2764,9 @@ describe('turnRunner send outcome policy (feishu adapter characterization)', () 
       const maker = {
         createSession: vi.fn(async () => oldSession.session),
       recyclePiRuntimeIfResourcesDrifted: vi.fn(async () => false),
+      isIsolatedBotSession: vi.fn(() => false),
+      readLocalStartupUserPromptGeneration: vi.fn(() => 0),
+      readLatestStartupUserPrompt: vi.fn(async () => ({ status: 'ok', userPrompt: undefined, generation: 0 })),
         getSession: vi.fn(() => live),
         on: vi.fn((listener: (event: MakerEvent) => void) => {
           makerEventListeners.push(listener);
@@ -2816,6 +2866,9 @@ describe('turnRunner send outcome policy (feishu adapter characterization)', () 
       mocks.getMaker.mockReturnValue({
         createSession: vi.fn(async () => oldSession.session),
       recyclePiRuntimeIfResourcesDrifted: vi.fn(async () => false),
+      isIsolatedBotSession: vi.fn(() => false),
+      readLocalStartupUserPromptGeneration: vi.fn(() => 0),
+      readLatestStartupUserPrompt: vi.fn(async () => ({ status: 'ok', userPrompt: undefined, generation: 0 })),
         getSession: vi.fn(() => live),
         on: vi.fn((listener: (event: MakerEvent) => void) => {
           makerEventListeners.push(listener);
@@ -2886,6 +2939,9 @@ describe('turnRunner send outcome policy (feishu adapter characterization)', () 
     mocks.getMaker.mockReturnValue({
       createSession: vi.fn(async () => oldSession.session),
       recyclePiRuntimeIfResourcesDrifted: vi.fn(async () => false),
+      isIsolatedBotSession: vi.fn(() => false),
+      readLocalStartupUserPromptGeneration: vi.fn(() => 0),
+      readLatestStartupUserPrompt: vi.fn(async () => ({ status: 'ok', userPrompt: undefined, generation: 0 })),
       getSession: vi.fn(() => live),
       on: vi.fn((listener: (event: MakerEvent) => void) => {
         makerEventListeners.push(listener);
@@ -2968,6 +3024,9 @@ describe('turnRunner send outcome policy (feishu adapter characterization)', () 
     const maker = {
       createSession: vi.fn(async () => oldSession.session),
       recyclePiRuntimeIfResourcesDrifted: vi.fn(async () => false),
+      isIsolatedBotSession: vi.fn(() => false),
+      readLocalStartupUserPromptGeneration: vi.fn(() => 0),
+      readLatestStartupUserPrompt: vi.fn(async () => ({ status: 'ok', userPrompt: undefined, generation: 0 })),
       getSession: vi.fn(() => live),
       on: vi.fn((listener: (event: MakerEvent) => void) => {
         makerEventListeners.push(listener);
@@ -6279,6 +6338,9 @@ describe('初始流式输出面创建失败的收口降级(#2164)', () => {
       return {
         getSession: vi.fn(() => (wired ? session : undefined)),
         recyclePiRuntimeIfResourcesDrifted: vi.fn(async () => false),
+        isIsolatedBotSession: vi.fn(() => false),
+        readLocalStartupUserPromptGeneration: vi.fn(() => 0),
+        readLatestStartupUserPrompt: vi.fn(async () => ({ status: 'ok', userPrompt: undefined, generation: 0 })),
         createSession: vi.fn(async () => {
           order.push('wire');
           wired = true;
@@ -6575,6 +6637,9 @@ describe('初始流式输出面创建失败的收口降级(#2164)', () => {
           }
           return live;
         }),
+        isIsolatedBotSession: vi.fn(() => false),
+        readLocalStartupUserPromptGeneration: vi.fn(() => 0),
+        readLatestStartupUserPrompt: vi.fn(async () => ({ status: 'ok', userPrompt: undefined, generation: 0 })),
         closeSessionIfCurrent: vi.fn(async (session: Session) => {
           if (live !== session) return;
           await session.close();
@@ -7557,6 +7622,9 @@ describe('初始流式输出面创建失败的收口降级(#2164)', () => {
           return liveSession;
         }),
         recyclePiRuntimeIfResourcesDrifted: vi.fn(async () => false),
+        isIsolatedBotSession: vi.fn(() => false),
+        readLocalStartupUserPromptGeneration: vi.fn(() => 0),
+        readLatestStartupUserPrompt: vi.fn(async () => ({ status: 'ok', userPrompt: undefined, generation: 0 })),
         on: vi.fn((listener: (event: MakerEvent) => void) => {
           makerEventListeners.push(listener);
           return () => {
@@ -7913,6 +7981,9 @@ describe('初始流式输出面创建失败的收口降级(#2164)', () => {
         getSession: vi.fn(() => activeSession),
         createSession: vi.fn(async () => activeSession),
         recyclePiRuntimeIfResourcesDrifted: vi.fn(async () => false),
+        isIsolatedBotSession: vi.fn(() => false),
+        readLocalStartupUserPromptGeneration: vi.fn(() => 0),
+        readLatestStartupUserPrompt: vi.fn(async () => ({ status: 'ok', userPrompt: undefined, generation: 0 })),
         on: vi.fn((listener: (event: MakerEvent) => void) => {
           makerEventListeners.push(listener);
           return () => {
@@ -8019,6 +8090,9 @@ describe('初始流式输出面创建失败的收口降级(#2164)', () => {
         getSession: vi.fn(() => activeSession),
         createSession: vi.fn(async () => activeSession),
         recyclePiRuntimeIfResourcesDrifted: vi.fn(async () => false),
+        isIsolatedBotSession: vi.fn(() => false),
+        readLocalStartupUserPromptGeneration: vi.fn(() => 0),
+        readLatestStartupUserPrompt: vi.fn(async () => ({ status: 'ok', userPrompt: undefined, generation: 0 })),
         on: vi.fn((listener: (event: MakerEvent) => void) => {
           makerEventListeners.push(listener);
           return () => {
@@ -8095,6 +8169,9 @@ describe('初始流式输出面创建失败的收口降级(#2164)', () => {
         getSession: vi.fn(() => activeSession),
         createSession: vi.fn(async () => activeSession),
         recyclePiRuntimeIfResourcesDrifted: vi.fn(async () => false),
+        isIsolatedBotSession: vi.fn(() => false),
+        readLocalStartupUserPromptGeneration: vi.fn(() => 0),
+        readLatestStartupUserPrompt: vi.fn(async () => ({ status: 'ok', userPrompt: undefined, generation: 0 })),
         on: vi.fn((listener: (event: MakerEvent) => void) => {
           makerEventListeners.push(listener);
           return () => {
@@ -8169,6 +8246,9 @@ describe('初始流式输出面创建失败的收口降级(#2164)', () => {
         getSession: vi.fn(() => activeSession),
         createSession: vi.fn(async () => activeSession),
         recyclePiRuntimeIfResourcesDrifted: vi.fn(async () => false),
+        isIsolatedBotSession: vi.fn(() => false),
+        readLocalStartupUserPromptGeneration: vi.fn(() => 0),
+        readLatestStartupUserPrompt: vi.fn(async () => ({ status: 'ok', userPrompt: undefined, generation: 0 })),
         on: vi.fn((listener: (event: MakerEvent) => void) => {
           makerEventListeners.push(listener);
           return () => {
@@ -8247,6 +8327,9 @@ describe('初始流式输出面创建失败的收口降级(#2164)', () => {
           getSession: vi.fn(() => activeSession),
           createSession: vi.fn(async () => activeSession),
           recyclePiRuntimeIfResourcesDrifted: vi.fn(async () => false),
+          isIsolatedBotSession: vi.fn(() => false),
+          readLocalStartupUserPromptGeneration: vi.fn(() => 0),
+          readLatestStartupUserPrompt: vi.fn(async () => ({ status: 'ok', userPrompt: undefined, generation: 0 })),
           on: vi.fn((listener: (event: MakerEvent) => void) => {
             makerEventListeners.push(listener);
             return () => {
@@ -8432,6 +8515,8 @@ describe('初始流式输出面创建失败的收口降级(#2164)', () => {
           }),
           closeSessionIfCurrent,
           recyclePiRuntimeIfResourcesDrifted: vi.fn(async () => false),
+          isIsolatedBotSession: vi.fn(() => false),
+          readLatestStartupUserPrompt: vi.fn(async () => ({ status: 'ok', userPrompt: undefined, generation: 0 })),
           on: vi.fn((listener: (event: MakerEvent) => void) => {
             makerEventListeners.push(listener);
             return () => {
@@ -8830,6 +8915,9 @@ describe('初始流式输出面创建失败的收口降级(#2164)', () => {
           return harness.session;
         }),
         recyclePiRuntimeIfResourcesDrifted: vi.fn(async () => false),
+        isIsolatedBotSession: vi.fn(() => false),
+        readLocalStartupUserPromptGeneration: vi.fn(() => 0),
+        readLatestStartupUserPrompt: vi.fn(async () => ({ status: 'ok', userPrompt: undefined, generation: 0 })),
         on: vi.fn(() => () => {}),
       });
 
@@ -9285,6 +9373,9 @@ describe('初始流式输出面创建失败的收口降级(#2164)', () => {
         getSession: vi.fn(() => undefined),
         createSession: vi.fn(async () => { throw offlineErr; }),
         recyclePiRuntimeIfResourcesDrifted: vi.fn(async () => false),
+        isIsolatedBotSession: vi.fn(() => false),
+        readLocalStartupUserPromptGeneration: vi.fn(() => 0),
+        readLatestStartupUserPrompt: vi.fn(async () => ({ status: 'ok', userPrompt: undefined, generation: 0 })),
         on: vi.fn(() => () => {}),
       });
       const pinnedRunner = createTurnRunner(fakeAdapter, pinnedRepo, fakeCards);
@@ -9343,6 +9434,9 @@ describe('初始流式输出面创建失败的收口降级(#2164)', () => {
         getSession: vi.fn(() => (currentRow.agentDeviceId ? undefined : switchedHarness.session)),
         createSession: createSessionSpy,
         recyclePiRuntimeIfResourcesDrifted: vi.fn(async () => false),
+        isIsolatedBotSession: vi.fn(() => false),
+        readLocalStartupUserPromptGeneration: vi.fn(() => 0),
+        readLatestStartupUserPrompt: vi.fn(async () => ({ status: 'ok', userPrompt: undefined, generation: 0 })),
         on: vi.fn((listener: (event: MakerEvent) => void) => {
           makerEventListeners.push(listener);
           return () => {

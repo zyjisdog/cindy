@@ -37,6 +37,7 @@ export function wireSessions(ports: SessionsServices) {
     sessionMount: sessionControlPorts(ports),
     titlePrompt: ports.hostAutoTitle,
     applySessionModelPreference: ports.applySessionModelPreference,
+    userPromptMaker: () => ports.agentGraph?.maker,
     runtimeCreatePorts: ports.runtimeCreatePorts,
     readHostErrorBinding: (id, instance) => ports.inputQueue.readErrorBinding(id, instance),
     waitForSessionError: (sid, cid) => ports.inputQueue.whenTurnErrorPersisted(sid, cid),

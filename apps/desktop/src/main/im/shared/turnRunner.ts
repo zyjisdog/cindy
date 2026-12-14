@@ -224,6 +224,11 @@ import {
   type PermissionModeChangeResult,
 } from './permissionModeControl';
 import { adoptStagedInboundFiles } from './inboundFileStaging';
+import { readWindowUserPrompt } from '../../maker-host/userPromptWindowRead.js';
+import {
+  whenColdCodexMarkerSweepSettled,
+  whenUserPromptInvalidationSettled,
+} from '../../maker-host/user-prompt-runtime-invalidation.js';
 import { enqueueAskCardPatch } from './askCardPatchQueue';
 import { needsAskMultiCard } from './interactionCardModel';
 
@@ -2064,12 +2069,19 @@ export function createTurnRunner(
           userId,
           state.runtimeClosedDuringRetry ? { allowRebuildOnClosed: true } : undefined,
         );
-      } else {
+      }
+      await whenUserPromptInvalidationSettled();
+      const softPending = state.makerSession.hasPendingSoftRetirement?.() ?? false;
+      const softIdle = softPending && !state.makerSession.isTurnRunning();
+      if (softIdle) {
+        await state.makerSession.closeAfterCurrentTurn({ soft: true }).catch(() => {});
+      }
+      const rebuildNeeded = softIdle || (state.makerSession.hasStartedClosing?.() ?? false);
+      if (!deps.acquirePendingAgentSwitch || rebuildNeeded) {
         await refreshSessionAfterPendingAgentSwitch(
-          state,
-          rowId,
-          userId,
-          state.runtimeClosedDuringRetry ? { allowRebuildOnClosed: true } : undefined,
+          state, rowId, userId,
+          { ...(state.runtimeClosedDuringRetry ? { allowRebuildOnClosed: true } : {}),
+            ...(rebuildNeeded ? { forceRefresh: true } : {}) },
         );
       }
       if (sessionStates.get(rowId) !== state) {
@@ -2787,6 +2799,20 @@ export function createTurnRunner(
         setSessionFastMode(sessionId, startOverride.fastMode ?? row.fastMode ?? false);
       }
       rebuildingRuntimeCloses.add(current ?? previous);
+      if (agentKind !== 'acp' && !row.remoteHostId && !row.agentDeviceId) {
+        await whenColdCodexMarkerSweepSettled();
+      }
+      let rebuiltPromptPatch: { userPrompt?: string; startupUserPromptGeneration?: number } = {};
+      const latestPrompt = await maker.readLatestStartupUserPrompt(readWindowUserPrompt);
+      if (latestPrompt.status === 'read-failed') {
+        throw new Error('IM_REBUILD_PROMPT_READ_FAILED: preference read rejected; failing rebuild');
+      }
+      if (typeof latestPrompt.userPrompt === 'string') {
+        rebuiltPromptPatch = {
+          userPrompt: latestPrompt.userPrompt,
+          startupUserPromptGeneration: latestPrompt.generation,
+        };
+      }
       current = await runtime.createSession({
         id: sessionId,
         agentKind,
@@ -2799,6 +2825,7 @@ export function createTurnRunner(
         agentDeviceId: row.agentDeviceId ?? undefined,
         remoteHostId: row.remoteHostId ?? undefined,
         resumeSessionId: row.sdkSessionId ?? undefined,
+        ...rebuiltPromptPatch,
         ...startOverride,
         vendorOptions: ownsChannelOutput(state)
           ? adapter.buildVendorOptions(userId, state.scopeKey)
@@ -3193,6 +3220,35 @@ export function createTurnRunner(
       setSessionEffort(row.id, startOverride.model ? startOverride.effort : (row.effort || undefined));
       setSessionFastMode(row.id, startOverride.fastMode ?? row.fastMode ?? false);
     }
+    let coldStartPatch: {
+      userPrompt?: string;
+      hostStartupPreferences?: { userPrompt?: string };
+      startupUserPromptGeneration?: number;
+    } = {};
+    if (row.agentKind !== 'acp' && !row.remoteHostId && !row.agentDeviceId
+      && !maker.isIsolatedBotSession?.(row.id)) {
+      await whenColdCodexMarkerSweepSettled();
+      const applyStartupPromptPatch = async (): Promise<void> => {
+        const latestPrompt = await maker.readLatestStartupUserPrompt(readWindowUserPrompt);
+        if (latestPrompt.status === 'read-failed') {
+          throw new Error('IM_COLD_START_PROMPT_READ_FAILED: preference read rejected');
+        }
+        if (typeof latestPrompt.userPrompt === 'string') {
+          coldStartPatch = {
+            userPrompt: latestPrompt.userPrompt,
+            hostStartupPreferences: { userPrompt: latestPrompt.userPrompt },
+            startupUserPromptGeneration: latestPrompt.generation,
+          };
+        }
+      };
+      try {
+        await applyStartupPromptPatch();
+      } catch (err) {
+        if (!(err instanceof Error) || !err.message.startsWith('IM_COLD_START_PROMPT_READ_FAILED')) throw err;
+        await new Promise((resolve) => setTimeout(resolve, 250));
+        await applyStartupPromptPatch();
+      }
+    }
     const makerSession = await runtime.createSession({
       id: row.id,
       agentKind: row.agentKind,
@@ -3208,6 +3264,7 @@ export function createTurnRunner(
       title: preserveSessionConfig ? undefined : adapter.sessions.defaultTitle(userId),
       vendorOptions,
       resumeSessionId: row.sdkSessionId ?? undefined,
+      ...coldStartPatch,
     });
 
     wireSessionToIpcExternal(makerSession);

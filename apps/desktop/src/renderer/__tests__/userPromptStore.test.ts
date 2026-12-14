@@ -85,3 +85,50 @@ describe('userPromptStore legacy migration', () => {
     expect(localStorage.getItem('userPrompt.value')).toBe('legacy prompt');
   });
 });
+
+describe('userPromptStore mutation notify', () => {
+  const mutated = vi.fn(async () => ({ requested: 0, deferred: 0, failed: 0 }));
+
+  beforeEach(() => {
+    mutated.mockClear();
+    vi.stubGlobal('navigator', { locks: { request: (_key: string, write: () => unknown) => Promise.resolve().then(write) } });
+    (window as { electronAPI?: unknown }).electronAPI = {
+      userPromptRuntime: { mutated },
+    };
+  });
+
+  afterEach(() => {
+    delete (window as { electronAPI?: unknown }).electronAPI;
+  });
+
+  it('notifies the host runtime bridge when the value changes', async () => {
+    await setUserPrompt('fresh instructions', '', () => true);
+    expect(mutated).toHaveBeenCalledTimes(1);
+  });
+
+  it('skips the notify when saving an identical value', async () => {
+    await setUserPrompt('fresh instructions', '', () => true);
+    mutated.mockClear();
+
+    await setUserPrompt('fresh instructions', 'fresh instructions', () => true);
+
+    expect(mutated).not.toHaveBeenCalled();
+  });
+
+  it('skips the notify when the write fails', async () => {
+    const setItem = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+      throw new Error('quota');
+    });
+    try {
+      await expect(setUserPrompt('fresh instructions', '', () => true)).rejects.toThrow('quota');
+      expect(mutated).not.toHaveBeenCalled();
+    } finally {
+      setItem.mockRestore();
+    }
+  });
+
+  it('does not throw when the host bridge is missing', async () => {
+    delete (window as { electronAPI?: unknown }).electronAPI;
+    await expect(setUserPrompt('fresh instructions', '', () => true)).resolves.toBe('saved');
+  });
+});

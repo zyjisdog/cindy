@@ -2634,6 +2634,19 @@ export function getMaker(): Maker {
       getGhostRosterPrompt,
       listSessionSkills: desktopPluginEngineSkillLister,
     });
+    _maker.onStaleStartupPromptRetired = (session) => {
+      if (session.agentKind !== 'codex') return;
+      const clearMarker = () => writeCodexHistoryHasProductPrompt(session.id, false);
+      return clearMarker()
+        .catch(() => new Promise<void>((resolve) => { setTimeout(resolve, 500); }).then(clearMarker))
+        .catch((err: unknown) => {
+          desktopMakerLogger.child('maker-host').warn(
+            'codex cold-recovery marker clear failed after stale-start retirement',
+            { sessionId: session.id, error: String(err) },
+          );
+          throw err;
+        });
+    };
     botRuntimeResourcePreflight = async (opts) => {
       const preflightOpts = { ...opts };
       return hydrateBotProfileRuntime(preflightOpts, buildBotRuntimeDeps(), {
