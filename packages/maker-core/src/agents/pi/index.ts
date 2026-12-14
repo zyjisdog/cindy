@@ -8845,7 +8845,9 @@ export class PiAgent extends BaseAgent {
         { workingDirs: opts.workingDir ? [opts.workingDir] : [] },
         { includeFiles: false },
       ),
-      opts.includeManagedPiPackages ? this.deps.resolvePiManagedPackageResources?.().catch(() => undefined) : undefined,
+      opts.includeManagedPiPackages && this.deps.resolvePiManagedPackageResources
+        ? this.deps.resolvePiManagedPackageResources({ palettePreview: opts.palettePreview }).catch(() => undefined)
+        : undefined,
       this.deps.getManagedSkills?.(),
     ]);
     const out: ListAgentSkillsResult = {

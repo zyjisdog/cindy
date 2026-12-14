@@ -4190,6 +4190,12 @@ export function ChatInput({
     });
   }, [deviceLinkDeviceId, reloadSlashCommands]);
   useEffect(() => {
+    if (deviceLinkDeviceId) return;
+    return window.electronAPI.ghosts.onChanged(({ rosterChanged }) => {
+      reloadSlashCommands(rosterChanged ? { forceReload: true } : undefined);
+    });
+  }, [deviceLinkDeviceId, reloadSlashCommands]);
+  useEffect(() => {
     const roster = buddy
       ? composerSlashCommands.map((command) => {
           const buddyLabel = buddySkillLabel(command, buddy);
@@ -4617,8 +4623,8 @@ export function ChatInput({
 
   useEffect(() => {
     if (!slashOpen) return;
-    reloadSlashCommands({ forceReload: true });
-  }, [slashOpen, reloadSlashCommands]);
+    reloadSlashCommands(deviceLinkDeviceId ? { forceReload: true } : undefined);
+  }, [deviceLinkDeviceId, slashOpen, reloadSlashCommands]);
   useEffect(() => {
     if (!slashOpen) {
       piRuntimeRetryRef.current = 0;
