@@ -5799,14 +5799,12 @@ describe('queued one-shot explicit cross-harness and cross-device model selectio
       await vi.waitFor(() => expect(saved.planModeEnabled).toBe(false));
       mocks.getSessionFsSnapshot.mockResolvedValue(saved);
       mocks.getSessionRowSnapshot.mockResolvedValue({ status: 'active', agentKind: 'pi', model: pi.model, ...saved });
-      const preparations = new Map<string, SchedulerQueuedPreparation>();
-      const watchers = new Map<string, SchedulerQueuedPromptObserver>();
       const accepted = createQueuedAcceptedCallbacks();
       const coordinator = new AgentInputCoordinator({
         closeSessionForRebuild: async () => {},
         sendToAgent: async (id, text, _opts, sendOpts) => {
           const clientId = sendOpts.persistUserMessage!.clientId;
-          await runSchedulerQueuedPreparation(clientId, preparations, () => watchers.delete(clientId));
+          await bridge.runSchedulerQueuedPreparation(id, clientId);
           if (change === 'cold' || change === 'cold-replaced') {
             harness.replaceLiveSession(acp.session);
             const current = change === 'cold' ? acp.session : { ...acp.session } as Session;
@@ -5834,8 +5832,8 @@ describe('queued one-shot explicit cross-harness and cross-device model selectio
       });
       const bridge = createSchedulerQueueBridge({
         coordinator, isSessionBusy: () => pi.isTurnRunning(), getSessionMeta: async () => ({ id: SESSION_ID }),
-        getSessionRowSnapshot: mocks.getSessionRowSnapshot, createId: () => 'pi-to-acp', preparations,
-        discardWatchers: watchers, discardAcceptedCallback: accepted.discard,
+        getSessionRowSnapshot: mocks.getSessionRowSnapshot, createId: () => 'pi-to-acp',
+        discardAcceptedCallback: accepted.discard,
         enqueue: async req => {
           const permissions = { permissionMode: 'auto' as const, planMode: req.inheritTargetPlanMode && saved.planModeEnabled };
           req.onQueuedPermissions?.(permissions);

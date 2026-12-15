@@ -17938,7 +17938,7 @@ describe('Bot subscription startup admission', () => {
       scheduledModelFallbackAllowed: (id, item) => schedulerBridge.modelFallbackAllowed(id, item),
       isScheduledQuotaInput: item => scheduledQuotaInputs.has(item.createOpts), onNetworkRecoverableError: networkRecovery,
     });
-    const { schedulerBridge, preparations } = createInputEnqueueHarness(h.coordinator);
+    const { schedulerBridge } = createInputEnqueueHarness(h.coordinator);
     if (routed?.byokRelay) h.setAgentKind('acp');
     const attemptCurrent = vi.spyOn(h.coordinator, 'isAutoResumeAttemptCurrent');
     const sid = 'startup-admission';
@@ -18037,7 +18037,7 @@ describe('Bot subscription startup admission', () => {
       item.origin = { kind: 'scheduler', scheduleId: 'daily', scheduleName: 'Daily', runId: 'daily-run' };
       scheduledQuotaInputs.add(item.createOpts);
     }
-    return { ...h, recoveryWiring, sid, item, bootstrap, session, fallback, book, failure, attemptCurrent, networkRecovery, transaction, schedulerBridge, preparations,
+    return { ...h, recoveryWiring, sid, item, bootstrap, session, fallback, book, failure, attemptCurrent, networkRecovery, transaction, schedulerBridge,
       setAvailable: () => { backup = true; } };
   }
 
@@ -18076,7 +18076,7 @@ describe('Bot subscription startup admission', () => {
         expect(failed).not.toHaveBeenCalled();
         h.onAcceptedQueuedMessage.mockImplementation(async () => { await accept(); });
         h.sendToAgent.mockImplementation(async (...args) => {
-          await runSchedulerQueuedPreparation(args[3].persistUserMessage?.clientId, h.preparations, () => {});
+          await h.schedulerBridge.runSchedulerQueuedPreparation(h.sid, args[3].persistUserMessage?.clientId);
           if (mode === 'backup-refused' && h.session.agentKind === 'pi') {
             return { kind: 'host-send', accepted: false, code: 'LAZY_CREATE_FAILED',
               startupAdmission: 'no-automatic-replay', message: 'Backup refused startup' };
