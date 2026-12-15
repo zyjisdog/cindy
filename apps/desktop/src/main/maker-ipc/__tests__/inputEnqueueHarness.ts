@@ -13,7 +13,6 @@ import type { SavedUsageLimitWait } from '../usageLimitRecoveryStore.js';
 import type { UsageLimitAutoResume } from '../usageLimitAutoResume.js';
 import { classifyNetworkRecoveryReason, isHardOfflineFailure } from '../networkRecoveryAutoResume.js';
 import { createSchedulerQueueBridge, type SchedulerQueuedPromptObserver } from '../schedulerQueueBridge.js';
-import type { SchedulerQueuedPreparation } from '../schedulerQueuedPreparation.js';
 import { MAKER_INVOKE } from '../channels.js';
 import { pluginEngineHostProviderIdFromProviderId } from '../../../shared/pluginEngines.js';
 import { parseOrcaRemoteLead } from '../../../shared/orcaRemoteWorker.js';
