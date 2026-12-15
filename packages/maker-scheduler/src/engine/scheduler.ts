@@ -2013,7 +2013,7 @@ export class Scheduler extends EventEmitter {
     try {
       if (!deferred) {
         assertAgentContext?.();
-        if (timed) await this.prepareResidentFire(schedule, controller.signal);
+        if (timed && schedule.lifecycle === 'resident') await this.prepareResidentFire(schedule, controller.signal);
         const targetSessionId = recovery?.sessionId ?? schedule.targetSessionId;
         if (targetSessionId) {
           await this.validateTargetSession?.(targetSessionId, 'fire', schedule);
@@ -2026,7 +2026,7 @@ export class Scheduler extends EventEmitter {
         }
       }
       if (!deferred) {
-        if (!timed) await this.prepareResidentFire(schedule, controller.signal);
+        if (!timed && schedule.lifecycle === 'resident') await this.prepareResidentFire(schedule, controller.signal);
         const result = await (timed ? this.runner : dispatch.runner).fire(schedule, {
           ...(timed ? { timed: true } : {
             deferToCaller: options?.deferToCaller,
@@ -2632,12 +2632,12 @@ export class Scheduler extends EventEmitter {
     const assertFireContext = this.captureFireContext?.();
     let loaded: Schedule | undefined;
     let precheckOnly = false;
+    let detached = false;
     this.beginInflightAttempt({
       scheduleId: id, runId, source: 'run-now', phase: 'loading', scheduleAttributed: false,
       bypassExecutionSlotGate: true,
     });
     if (automaticRunNow) this.automaticRunNowLoading.add(runId);
-    let detached = false;
     try {
     if (automaticRunNow) {
       const generation = this.lifecycleGeneration;
