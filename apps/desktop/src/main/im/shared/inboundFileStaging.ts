@@ -87,11 +87,9 @@ async function sweepStaleStaging(dir: string, now: number, assertWritable?: () =
       try {
         const stat = await fs.lstat(candidate);
         if (stat.isFile() && now - stat.mtimeMs > STAGING_MAX_AGE_MS) {
+          assertWritable?.();
           retained ??= await (retainedRead ??= inboxFiles());
-          if (isWithin(imAttachmentsRoot(), dir) && !retained.has(candidate)) {
-            assertWritable?.();
-            await fs.rm(candidate, { force: true });
-          }
+          if (isWithin(imAttachmentsRoot(), dir) && !retained.has(candidate)) await fs.rm(candidate, { force: true });
         }
       } catch {
       }

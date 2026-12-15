@@ -8008,19 +8008,24 @@ describe('AgentInputCoordinator send transaction', () => {
     const h = createHarness();
     const sid = 'scheduler-preparation-session-running-retry';
     const onPreparing = vi.fn(async () => undefined);
-    const preparations = new Map([['scheduled', { onPreparing }]]);
+    const bridge = createSchedulerQueueBridge({ coordinator: h.coordinator, isSessionBusy: () => false,
+      getSessionMeta: async () => null, getSessionRowSnapshot: async () => null, createId: () => 'scheduled',
+      enqueue: async () => {} });
+    bridge.trackPrompt('scheduled', { sessionId: sid, text: 'scheduled work', persistedContent: 'scheduled work',
+      origin: { kind: 'scheduler', scheduleId: 'sch-1', scheduleName: 'Check' },
+      onAccepted: () => {}, onPreparing });
     const prepResults: boolean[] = [];
     let busyOnce = true;
     h.sendToAgent.mockImplementation(async (sessionId, _message, _create, opts) => {
       const clientId = opts.persistUserMessage?.clientId;
-      if (busyOnce && clientId && preparations.has(clientId)) {
+      if (busyOnce && clientId && bridge.hasPendingPreparation(sessionId, clientId)) {
         busyOnce = false;
         h.setRunning(true);
         throw Object.assign(new Error('[SESSION_RUNNING] Session is already running a turn'), {
           code: 'SESSION_RUNNING',
         });
       }
-      prepResults.push(await runSchedulerQueuedPreparation(clientId, preparations, () => {}));
+      prepResults.push(await bridge.runSchedulerQueuedPreparation(sessionId, clientId));
       await persistQueuedUserMessage(sessionId, opts);
       return sendSuccess();
     });
@@ -8030,13 +8035,13 @@ describe('AgentInputCoordinator send transaction', () => {
     }));
     await vi.waitFor(() => expect(h.sendToAgent).toHaveBeenCalledTimes(1));
     expect(onPreparing).not.toHaveBeenCalled();
-    expect(preparations.has('scheduled')).toBe(true);
+    expect(bridge.hasPendingPreparation(sid, 'scheduled')).toBe(true);
 
     h.setRunning(false);
     h.coordinator.onTurnEvent(sid, 'done');
     await vi.waitFor(() => expect(onPreparing).toHaveBeenCalledOnce());
     expect(prepResults).toEqual([true]);
-    await expect(runSchedulerQueuedPreparation('missing', preparations, () => {})).resolves.toBe(false);
+    await expect(bridge.runSchedulerQueuedPreparation(sid, 'missing')).resolves.toBe(false);
   });
 
   it.each([true, false])('waits for the account device before sending the original queue head (cancel=%s)', async cancel => {

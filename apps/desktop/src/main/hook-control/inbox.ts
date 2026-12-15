@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { parseHookMessage, type HookMessage } from '@cindy/slack-hook-protocol';
-import type { InboxDeliveryReader, InboxIngressRecord, TaskInboxIngress } from '../localDb/taskInboxIngress.js';
+import { TaskInboxTransitionError, type InboxDeliveryReader, type InboxIngressRecord, type TaskInboxIngress } from '../localDb/taskInboxIngress.js';
 
 type DispatchFrame = Extract<HookMessage, { type: 'task.dispatch' }>;
 interface StoredHookInput {

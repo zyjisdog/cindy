@@ -24277,12 +24277,13 @@ export function registerMakerIpc(maker: Maker, options: RegisterMakerIpcOptions)
         ?.persistUserMessage?.clientId;
       if (
         queuedClientId &&
+        schedulerQueueBridgeHolder?.hasPendingPreparation(sessionId, queuedClientId) &&
         (isSessionInTurn(sessionId) || maker.getSession(sessionId)?.isTurnRunning())
       ) {
         throwIpcError('SESSION_RUNNING', `Session ${sessionId} is already running a turn`);
       }
-      await schedulerQueueBridgeHolder?.runSchedulerQueuedPreparation(sessionId, queuedClientId);
-      if (queuedClientId && args[2] && typeof args[2] === 'object') {
+      const prepared = await schedulerQueueBridgeHolder?.runSchedulerQueuedPreparation(sessionId, queuedClientId) ?? false;
+      if (prepared && args[2] && typeof args[2] === 'object') {
         const reconciledCreateOpts = args[2] as MakerSessionCreateOpts;
         await reconcileCreateOptsAgainstDb(sessionId, reconciledCreateOpts);
         const origin = (args[3] as { origin?: AgentInputQueuedMessage['origin'] } | undefined)?.origin;
