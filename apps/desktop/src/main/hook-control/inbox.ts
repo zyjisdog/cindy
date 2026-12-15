@@ -84,20 +84,53 @@ export function hookInboxTicket(inbox: TaskInboxIngress, row: InboxIngressRecord
         && reservation?.token === claimReservation.token && await matchesCurrentClaim(row.payload);
       const payload = claimReservation && input ? JSON.stringify({ ...input, target, reservation: claimReservation }) : row.payload;
       if (claimReservation && input) rememberPossible('claimed', payload);
-      const claimed = await inbox.claim(row, assertAuthorized, payload, target?.inputClientId ? { sessionId: target.sessionId, clientId: target.inputClientId } : undefined)
-        || (!!claimReservation && !!input && await matchesCurrentClaim(payload));
-      if (claimed) { row = { ...row, phase: 'claimed', payload }; rememberPossible('claimed', payload); reservation = claimReservation; sealedByTicket = false; }
-      return claimed;
+      try {
+        const claimed = await inbox.claim(row, assertAuthorized, payload, target?.inputClientId ? { sessionId: target.sessionId, clientId: target.inputClientId } : undefined)
+          || (!!claimReservation && !!input && await matchesCurrentClaim(payload));
+        if (claimed) { row = { ...row, phase: 'claimed', payload }; rememberPossible('claimed', payload); reservation = claimReservation; sealedByTicket = false; }
+        return claimed;
+      } catch (error) {
+        if (error instanceof TaskInboxTransitionError && error.committed) {
+          row = { ...row, phase: 'claimed', payload };
+          const { reservation: _reservation, ...pending } = input ?? {};
+          const pendingPayload = input
+            ? JSON.stringify({ ...pending, ...(target ? { target } : {}) })
+            : row.payload;
+          if (await inbox.requeueClaim(row, pendingPayload, assertAuthorized).catch(() => false)) {
+            row = { ...row, phase: 'pending', payload: pendingPayload };
+            rememberPossible('pending', pendingPayload);
+            reservation = undefined;
+            sealedByTicket = false;
+          } else if (claimReservation) {
+            reservation = claimReservation;
+          }
+        }
+        throw error;
+      }
     },
     async sealClaim() {
       if (!reservation || !input) return false;
       if (sealedByTicket) { assertAuthorized(); return true; }
+      if (row.phase !== 'claimed') return false;
       const nextReservation = { ...reservation, sealed: true };
       const payload = JSON.stringify({ ...input, target, reservation: nextReservation });
       rememberPossible('claimed', payload);
-      const sealed = await inbox.updateClaim(row, payload, assertAuthorized) || await matchesCurrentClaim(payload);
-      if (sealed) { row = { ...row, payload }; reservation = nextReservation; sealedByTicket = true; }
-      return sealed;
+      try {
+        const sealed = await inbox.updateClaim(row, payload, assertAuthorized) || await matchesCurrentClaim(payload);
+        if (sealed) { row = { ...row, payload }; reservation = nextReservation; sealedByTicket = true; }
+        return sealed;
+      } catch (error) {
+        if (error instanceof TaskInboxTransitionError && error.committed) {
+          row = { ...row, payload };
+          const { reservation: _reservation, ...pending } = input;
+          const pendingPayload = JSON.stringify({ ...pending, ...(target ? { target } : {}) });
+          if (await inbox.requeueClaim(row, pendingPayload, assertAuthorized).catch(() => false)) {
+            row = { ...row, phase: 'pending', payload: pendingPayload };
+            rememberPossible('pending', pendingPayload);
+          }
+        }
+        throw error;
+      }
     },
     async requeueUnstarted() {
       if (!reservation || reservation.sealed || !input) return false;
