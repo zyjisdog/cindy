@@ -103,7 +103,7 @@ import { getScheduleWebhookHost, startScheduleWebhooks, stopScheduleWebhooks } f
 
 import { createSchedulerHost, type SchedulerHostStartDeps } from './index.js';
 import { QUIT_RESWEEP_BUDGET_MS } from './resident-supervisor.js';
-import { createSleepSchedulerGate } from '../sleepAware.js';
+import { createSleepSchedulerGate, didSystemSuspendSince } from '../sleepAware.js';
 import { forwardOrcaFollowUpEvent } from './orcaFollowUpEvent.desktop.js';
 import type { OnPreRunHookReport } from './pre-run-hook-report.js';
 
@@ -241,7 +241,7 @@ const desktop = createSchedulerHost<StartSchedulerDeps>({
       resolveRouteCopyCapabilities,
       resolveDefaultModelRoute: resolveDefaultScheduleRoute,
       admitPluginEngine: async (route) => {
-        const target = { providerId: route.providerId, model: route.model, effort: route.effort };
+        const target = { providerId: route.providerId, model: route.model, effort: route.effort, permissionMode: route.permissionMode };
         const deviceId = route.agentDeviceId?.trim() || null;
         if (deviceId) {
           return admitPluginEngineSwitchTarget(target, await readRemotePluginEngines(deviceId));
@@ -373,6 +373,7 @@ const desktop = createSchedulerHost<StartSchedulerDeps>({
     probeConnectivity: () => checkHostOutboundConnectivity(),
     log: (message, fields) => sleepAwareLog.info(message, fields),
   }),
+  didSystemSuspendSince: (sinceMs) => didSystemSuspendSince(sinceMs),
   isPassive: () => !app.isPackaged && process.env.XDT_SCHEDULER_PASSIVE === '1',
   ensureResidentExecutor: input => residentSupervisor!.ensure(input),
   releaseResidentExecutor: input => residentSupervisor!.release(input),

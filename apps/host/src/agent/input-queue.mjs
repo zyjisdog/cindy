@@ -505,6 +505,7 @@ export function createInputQueue(deps) {
       },
       maybeApplySessionRuntimeFallback: deps.maybeApplySessionRuntimeFallback,
       pendingSessionRuntimeFallbackRebuilds: deps.pendingSessionRuntimeFallbackRebuilds,
+      rearmScheduledModelPreparation: (id, item) => scheduleBridge.rearmModelPreparation(id, item),
       readModelGroupInputMode: deps.readModelGroupAutoSwitchMode ? (createOpts => modelGroupInputs.get(createOpts)) : undefined,
       isProfileHeld: () => profileHold !== null,
       log,
@@ -704,9 +705,9 @@ export function createInputQueue(deps) {
         const item = queuedMessage(req.clientId, req.message, req.persistedContent,
           { content: req.persistedContent }, createOpts, 'ask');
         item.origin = req.origin;
-        acceptedCallbacks.register(req.clientId, () => req.onAccepted({
-          permissionMode: createOpts.permissionMode, planMode: createOpts.planMode,
-        }), req.onAcceptedRollback);
+        const permissions = { permissionMode: createOpts.permissionMode, planMode: createOpts.planMode };
+        req.onQueuedPermissions?.(permissions);
+        acceptedCallbacks.register(req.clientId, () => req.onAccepted(permissions), req.onAcceptedRollback);
         const pausedBeforeWrite = pauseForWrite(id);
         try {
           await coordinator.enqueueAndFlushSnapshot(id, item);
@@ -1189,6 +1190,7 @@ export function createInputQueue(deps) {
       isTurnRunning: executor.isRunning,
       isTurnSettling: executor.isSettling,
       isLiveTurnRunning: coordinatorDeps.isLiveTurnRunning,
+      drainHistory: id => executor.drainHistory(id),
       drainHistories: () => executor.drainHistories(),
       isTurnRecovering: executor.isRecovering,
       isTurnContinuationPending: id => executor.isRecovering(id) || isAutoResumeHeld(id),
@@ -1727,6 +1729,7 @@ export function createInputQueue(deps) {
               prepared.item.createOpts.planMode = Boolean(stored.planModeEnabled);
             }
             markManualSchedulerContinuation(prepared.item);
+            schedulerContinuation.onQueuedPermissions?.(prepared.item.createOpts);
             acceptedCallbacks.register(item.clientId, () => schedulerContinuation.onAccepted({
               permissionMode: prepared.item.createOpts.permissionMode,
               planMode: prepared.item.createOpts.planMode,
@@ -2547,6 +2550,7 @@ export function createInputQueue(deps) {
             origin: req.origin,
             createOpts: { ...item.createOpts, ...(stored ? { planMode: stored.planModeEnabled === true } : {}) },
           });
+          req.onQueuedPermissions?.(continuation.createOpts);
           const onAccepted = scheduleBridge.trackPrompt(continuation.clientId, req);
           const removeAccepted = acceptedCallbacks.registerOwned(continuation.clientId, () => onAccepted({
             permissionMode: continuation.createOpts.permissionMode,

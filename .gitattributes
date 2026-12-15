@@ -82,3 +82,4 @@ apps/desktop/src/test/vitest/fileTimings.json linguist-generated=true
 docs/host/channel-coverage.md text eol=lf
 docs/host/channel-debt-baseline.json text eol=lf
 docs/host/debt-shards/** text eol=lf
+apps/desktop/src/main/cindy-brain/__tests__/fixtures/view-baseline-v0.1.135/* -text

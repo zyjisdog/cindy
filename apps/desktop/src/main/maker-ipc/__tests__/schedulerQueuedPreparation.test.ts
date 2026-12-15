@@ -55,7 +55,7 @@ describe('queued scheduler pre-send preparation', () => {
     queue.onQueueAccepted('task', item.clientId);
     await queue.prepareSnapshot(snapshots, 'task', item, dispatch.signal);
     expect(snapshots.onTurnStart).toHaveBeenLastCalledWith('task', dispatch.signal, { anchor: item.clientId });
-    await prepareQueuedPromptSnapshot(snapshots, 'task', item, dispatch.signal);
+    await prepareQueuedPromptSnapshot(snapshots, new Map(), 'task', item, dispatch.signal);
     expect(snapshots.onTurnStart).toHaveBeenLastCalledWith('task', dispatch.signal, { anchor: item.clientId });
     await queue.prepareSnapshot(snapshots, 'task', { ...item, clientId: '' }, dispatch.signal);
     expect(snapshots.onTurnStart).toHaveBeenLastCalledWith('task', dispatch.signal);

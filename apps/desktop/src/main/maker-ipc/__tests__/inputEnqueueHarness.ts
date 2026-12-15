@@ -11,7 +11,8 @@ import { isAutomaticInputOriginKind, type AgentInputCreateOpts, type AgentInputP
 import type { SavedUsageLimitWait } from '../usageLimitRecoveryStore.js';
 import type { UsageLimitAutoResume } from '../usageLimitAutoResume.js';
 import { classifyNetworkRecoveryReason, isHardOfflineFailure } from '../networkRecoveryAutoResume.js';
-import { createSchedulerQueueBridge } from '../schedulerQueueBridge.js';
+import { createSchedulerQueueBridge, type SchedulerQueuedPromptObserver } from '../schedulerQueueBridge.js';
+import type { SchedulerQueuedPreparation } from '../schedulerQueuedPreparation.js';
 import { MAKER_INVOKE } from '../channels.js';
 import { pluginEngineHostProviderIdFromProviderId } from '../../../shared/pluginEngines.js';
 import { parseOrcaRemoteLead } from '../../../shared/orcaRemoteWorker.js';
@@ -41,6 +42,40 @@ const compiledGroupFallback = transpileModule(
   `${source.slice(groupFallbackStart, groupFallbackEnd)}\nreturn waitForUsageLimitAfterGroup;`,
   { compilerOptions: { target: ScriptTarget.ES2022 } },
 ).outputText;
+
+export function createSchedulerDispatchRecoveryHarness() {
+  const segment = (start: string, end: string) => {
+    const from = source.indexOf(start);
+    const to = source.indexOf(end, from + start.length);
+    if (from < 0 || to < 0) throw new Error('Missing scheduler dispatch wiring: ' + start);
+    return source.slice(from, to);
+  };
+  const pending = new Map<string, { runId: string; attemptToken: number; retryClientId?: string; usageLimitToken?: number; networkRecoveryToken?: number }>();
+  const bindings = {
+    pendingSchedulerAutoResumeRunBySession: pending,
+    schedulerFailureDetail: (message: string) => message,
+    settleTaskActionInput: async () => {}, welcomeDispatchReceipts: { settle() {} },
+    autoResumeAttemptToken: (item: AgentInputQueuedMessage) => item.autoResume ? item.autoResumeInfo?.sessionTotal ?? null : null,
+  };
+  const body = [
+    segment('function beginSchedulerAutoResume(', 'function notifySchedulerAutoResumeFailed('),
+    segment('function isSchedulerAutoResumePending(', 'export function isSchedulerSharedReconnectPending('),
+    'return {beginSchedulerAutoResume, isSchedulerAutoResumePending, bindSchedulerRetryDispatch,',
+    segment('    onDispatchedUserTurn: async', '    noteSessionClearBoundary,'),
+    segment('    onSchedulerQueueHeadRetryClaim:', '    onUiRetry:'),
+    '};',
+  ].join('\n');
+  type Ports = ConstructorParameters<typeof AgentInputCoordinator>[0];
+  const compiled = transpileModule(body, { compilerOptions: { target: ScriptTarget.ES2022 } }).outputText;
+  const wired = new Function(...Object.keys(bindings), compiled)(...Object.values(bindings)) as {
+    beginSchedulerAutoResume(id: string, runId: string, token: number, error?: string): void;
+    bindSchedulerRetryDispatch: NonNullable<Ports['bindSchedulerRetryDispatch']>;
+    isSchedulerAutoResumePending(id: string, runId: string, turn?: { sessionInstanceId?: string; turnGeneration?: number }): boolean;
+    onDispatchedUserTurn: NonNullable<Ports['onDispatchedUserTurn']>;
+    onSchedulerQueueHeadRetryClaim: NonNullable<Ports['onSchedulerQueueHeadRetryClaim']>;
+  };
+  return { ...wired, pending };
+}
 
 export function createUsageLimitedTurnErrorHarness(bindings: Record<string, unknown>) {
   const fallbackPorts = { classifyNetworkRecoveryReason, isHardOfflineFailure, isHostLocallyOffline: () => false, ...bindings };
@@ -226,9 +261,12 @@ export function createInputEnqueueHarness(coordinator: AgentInputCoordinator, op
   const sameItem = (item: AgentInputQueuedMessage) => item;
   const owner = {};
   const acceptedCallbacks = new Map<string, () => void | Promise<void>>();
+  const preparations = new Map<string, SchedulerQueuedPreparation>();
+  const discardWatchers = new Map<string, SchedulerQueuedPromptObserver>();
   const schedulerBridge = createSchedulerQueueBridge({
     coordinator, isSessionBusy: () => false, getSessionMeta: async () => null,
     getSessionRowSnapshot: async () => null, createId: () => 'unused-scheduler-id',
+    preparations, discardWatchers,
     discardAcceptedCallback: id => { acceptedCallbacks.delete(id); },
     enqueue: async () => { throw new Error('Manual Continue must enqueue through its IPC handler'); },
   });
@@ -297,5 +335,5 @@ export function createInputEnqueueHarness(coordinator: AgentInputCoordinator, op
   new Function('ipcMain', 'MAKER_INVOKE', ...Object.keys(bindings), compiled)(ipcMain, MAKER_INVOKE, ...Object.values(bindings));
   const enqueue = handlers.get(MAKER_INVOKE.INPUT_ENQUEUE);
   if (!enqueue) throw new Error('INPUT_ENQUEUE handler was not registered');
-  return { enqueue, acceptedCallbacks, schedulerBridge };
+  return { enqueue, acceptedCallbacks, schedulerBridge, preparations, discardWatchers };
 }

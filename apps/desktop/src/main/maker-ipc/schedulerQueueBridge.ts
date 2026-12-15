@@ -5,6 +5,11 @@ import { redactSensitiveText } from '@cindy/maker-shared/error-redaction';
 import type { GitSnapshotCoordinator } from '../git-snapshot/gitSnapshotCoordinator.js';
 import type { AgentInputQueuedMessage } from '../../shared/agentInputQueue.js';
 
+export interface SchedulerQueuedPromptObserver {
+  onDiscarded(): void;
+  signal?: AbortSignal;
+}
+
 export function schedulerFailureDetail(message: string): string {
   return redactSensitiveText(message)
     .replace(/\r?\n\s*at\s[^\r\n]*/g, '')
@@ -15,8 +20,10 @@ export function schedulerFailureDetail(message: string): string {
 
 export async function prepareQueuedPromptSnapshot(
   snapshots: Pick<GitSnapshotCoordinator, 'onTurnStart'> | null | undefined,
-  sessionId: string, item: AgentInputQueuedMessage, signal?: AbortSignal, runSignal?: AbortSignal,
+  watchers: Map<string, SchedulerQueuedPromptObserver>, sessionId: string,
+  item: AgentInputQueuedMessage, signal?: AbortSignal,
 ): Promise<void> {
+  const runSignal = watchers.get(item.clientId)?.signal;
   const effectiveSignal = runSignal && signal ? AbortSignal.any([signal, runSignal]) : signal;
   const anchor = typeof item.clientId === 'string' && item.clientId.length > 0 ? item.clientId : undefined;
   await (anchor
@@ -24,18 +31,25 @@ export async function prepareQueuedPromptSnapshot(
     : snapshots?.onTurnStart(sessionId, effectiveSignal));
 }
 
+export interface QueuedRoutinePermissions {
+  permissionMode?: string;
+  planMode?: boolean;
+}
+
 export interface SchedulerQueuedPromptRequest {
   sessionId: string;
   clientId?: string;
+  explicitModelRoute?: boolean;
   inheritTargetPlanMode?: boolean;
   text: string;
   persistedContent: string;
   origin: { kind: 'scheduler'; scheduleId: string; scheduleName: string; runId?: string; replyRequest?: { sessionId: string; clientId: string } };
   signal?: AbortSignal;
-  onPreparing?: () => Promise<void>;
+  onQueuedPermissions?: (permissions: QueuedRoutinePermissions) => void;
+  onPreparing?: (reason?: 'model-switched') => Promise<void>;
   onPreparationFailed?: (error: unknown) => void;
   onPersistedFailure?: (message: string, recovering: boolean) => void;
-  onAccepted: (queuedPermissions?: { permissionMode?: string; planMode?: boolean; recovered?: boolean }) => void | Promise<void>;
+  onAccepted: (queuedPermissions?: QueuedRoutinePermissions & { recovered?: boolean }) => void | Promise<void>;
   onAcceptedRollback?: () => void | Promise<void>;
   onAcceptedCommit?: () => void | Promise<void>;
   assertDispatchCurrent?: () => void;
@@ -51,6 +65,9 @@ export interface SchedulerQueueBridge {
   hasPendingInput(sessionId: string): boolean;
   hasQueuedPrompt(sessionId: string, scheduleId: string): boolean;
   enqueuePrompt(req: SchedulerQueuedPromptRequest): Promise<SchedulerEnqueueResult>;
+  rejectStartup(sessionId: string, item: AgentInputQueuedMessage, message: string): void;
+  modelFallbackAllowed(sessionId: string, item: AgentInputQueuedMessage): boolean;
+  rearmModelPreparation(sessionId: string, item: AgentInputQueuedMessage): void;
   runSignalFor(sessionId: string, item: AgentInputQueuedMessage): AbortSignal | undefined;
   trackPrompt(clientId: string, req: SchedulerQueuedPromptRequest): SchedulerQueuedPromptRequest['onAccepted'];
   removeQueuedPrompt(sessionId: string, clientId: string): void;
@@ -72,10 +89,13 @@ interface SchedulerQueueBridgeDeps<Meta> {
   getSessionMeta(sessionId: string): Promise<Meta | null>;
   getSessionRowSnapshot(sessionId: string): Promise<SessionRowSnapshot | null>;
   createId(): string;
+  preparations?: Map<string, SchedulerQueuedPreparation>;
+  discardWatchers?: Map<string, SchedulerQueuedPromptObserver>;
   discardAcceptedCallback?(clientId: string): void;
   enqueue(req: {
     targetSessionId: string; message: string; persistedContent: string; clientId: string;
     inheritTargetPlanMode?: boolean; meta: NonNullable<Meta>; dbRow: SessionRowSnapshot;
+    onQueuedPermissions?: SchedulerQueuedPromptRequest['onQueuedPermissions'];
     onAccepted: SchedulerQueuedPromptRequest['onAccepted'];
     onAcceptedRollback?: SchedulerQueuedPromptRequest['onAcceptedRollback'];
     onAcceptedCommit?: SchedulerQueuedPromptRequest['onAcceptedCommit'];
@@ -88,7 +108,8 @@ interface SchedulerQueueBridgeDeps<Meta> {
 export function createSchedulerQueueBridge<Meta>(deps: SchedulerQueueBridgeDeps<Meta>): SchedulerQueueBridge {
   const inputCoordinator = deps.coordinator;
   const awaitingAcceptance = new Map<string, { req: SchedulerQueuedPromptRequest; queued: boolean; preparationPending: boolean }>();
-  const preparations = new Map<string, SchedulerQueuedPreparation>();
+  const preparations = deps.preparations ?? new Map<string, SchedulerQueuedPreparation>();
+  const discardWatchers = deps.discardWatchers ?? new Map<string, SchedulerQueuedPromptObserver>();
   const find = (sessionId: string, clientId: string | undefined) => {
     const entry = clientId ? awaitingAcceptance.get(clientId) : undefined;
     return entry?.req.sessionId === sessionId ? entry : undefined;
@@ -103,39 +124,65 @@ export function createSchedulerQueueBridge<Meta>(deps: SchedulerQueueBridgeDeps<
     if (!find(sessionId, clientId)) return;
     awaitingAcceptance.delete(clientId);
     preparations.delete(clientId);
+    discardWatchers.delete(clientId);
     if (!inputCoordinator.hasQueuedItemWhere(sessionId, item => item.clientId === clientId, { includeRecovery: true })) {
       deps.discardAcceptedCallback?.(clientId);
     }
   };
-  const trackPrompt = (clientId: string, req: SchedulerQueuedPromptRequest): SchedulerQueuedPromptRequest['onAccepted'] => {
-    const entry = { req, queued: true, preparationPending: Boolean(req.onPreparing) };
-    awaitingAcceptance.set(clientId, entry);
-    if (req.onPreparing) {
+  const registerPreparation = (clientId: string, entry: { req: SchedulerQueuedPromptRequest }, reason?: 'model-switched') => {
+    const onPreparing = entry.req.onPreparing;
+    if (onPreparing) {
       preparations.set(clientId, {
-        onPreparing: req.onPreparing,
+        onPreparing: () => onPreparing(reason),
         onPreparationFailed: error => {
           if (awaitingAcceptance.get(clientId) === entry) {
             awaitingAcceptance.delete(clientId);
             deps.discardAcceptedCallback?.(clientId);
           }
-          try { req.onPreparationFailed?.(error); } catch { }
+          try { entry.req.onPreparationFailed?.(error); } catch { }
         },
       });
     }
+  };
+  const trackPrompt = (clientId: string, req: SchedulerQueuedPromptRequest): SchedulerQueuedPromptRequest['onAccepted'] => {
+    const entry = { req, queued: true, preparationPending: Boolean(req.onPreparing) };
+    awaitingAcceptance.set(clientId, entry);
+    discardWatchers.set(clientId, {
+      signal: req.signal,
+      onDiscarded: () => {
+        if (awaitingAcceptance.get(clientId) === entry) awaitingAcceptance.delete(clientId);
+        req.onDiscarded?.();
+      },
+    });
+    registerPreparation(clientId, entry);
     return async permissions => {
       if (awaitingAcceptance.get(clientId) === entry) awaitingAcceptance.delete(clientId);
       preparations.delete(clientId);
+      discardWatchers.delete(clientId);
       await req.onAccepted(permissions);
     };
+  };
+  const trackedPrompt = (sessionId: string, item: AgentInputQueuedMessage) => {
+    const entry = awaitingAcceptance.get(item.clientId);
+    if (entry?.req.sessionId === sessionId && item.origin?.kind === 'scheduler'
+      && entry.req.origin.scheduleId === item.origin.scheduleId && entry.req.origin.runId === item.origin.runId) return entry;
+  };
+  const fallbackPrompt = (sessionId: string, item: AgentInputQueuedMessage) => {
+    const entry = trackedPrompt(sessionId, item);
+    return entry && !entry.req.explicitModelRoute && !entry.req.signal?.aborted ? entry : undefined;
   };
   return {
     async runSchedulerQueuedPreparation(sessionId, clientId) {
       const entry = find(sessionId, clientId);
       if (!entry?.preparationPending) return false;
+      const preparation = clientId ? preparations.get(clientId) : undefined;
       entry.preparationPending = false;
+      if (!preparation) return false;
+      preparations.delete(clientId!);
       try {
-        await entry.req.onPreparing?.();
+        await preparation.onPreparing();
       } catch (error) {
+        discardWatchers.delete(clientId!);
         if (awaitingAcceptance.get(clientId!) === entry) {
           awaitingAcceptance.delete(clientId!);
           deps.discardAcceptedCallback?.(clientId!);
@@ -147,9 +194,7 @@ export function createSchedulerQueueBridge<Meta>(deps: SchedulerQueueBridgeDeps<
     },
     hasPendingPreparation: (sessionId, clientId) => find(sessionId, clientId)?.preparationPending === true,
     async prepareSnapshot(snapshots, sessionId, item, signal) {
-      const entry = find(sessionId, item.clientId);
-      const runSignal = entry?.queued ? entry.req.signal : undefined;
-      await prepareQueuedPromptSnapshot(snapshots, sessionId, item, signal, runSignal);
+      await prepareQueuedPromptSnapshot(snapshots, discardWatchers, sessionId, item, signal);
     },
     onQueueAccepted(sessionId, clientId) {
       const entry = find(sessionId, clientId);
@@ -157,20 +202,32 @@ export function createSchedulerQueueBridge<Meta>(deps: SchedulerQueueBridgeDeps<
         entry.queued = false;
         entry.preparationPending = false;
       }
+      preparations.delete(clientId);
+      discardWatchers.delete(clientId);
     },
     takeQueueDiscarded(sessionId, clientId) {
       const entry = find(sessionId, clientId);
       if (!entry?.queued) return;
       awaitingAcceptance.delete(clientId);
       preparations.delete(clientId);
+      discardWatchers.delete(clientId);
       return () => entry.req.onDiscarded?.();
     },
-    runSignalFor: (sessionId, item) => {
-      const req = find(sessionId, item.clientId)?.req;
-      if (req?.sessionId === sessionId && item.origin?.kind === 'scheduler'
-        && req.origin.scheduleId === item.origin.scheduleId && req.origin.runId === item.origin.runId) {
-        return req.signal;
-      }
+    runSignalFor: (sessionId, item) => trackedPrompt(sessionId, item)?.req.signal,
+    rejectStartup: (sessionId, item, message) => {
+      const entry = trackedPrompt(sessionId, item);
+      if (!entry?.req.origin.runId || entry.req.signal?.aborted) return;
+      releasePrompt(sessionId, item.clientId);
+      if (entry.req.onPersistedFailure) entry.req.onPersistedFailure(schedulerFailureDetail(message), false);
+      else entry.req.onDiscarded?.();
+      inputCoordinator.remove(sessionId, item.clientId);
+    },
+    modelFallbackAllowed: (sessionId, item) => !!fallbackPrompt(sessionId, item),
+    rearmModelPreparation: (sessionId, item) => {
+      const entry = fallbackPrompt(sessionId, item);
+      if (!entry) return;
+      entry.preparationPending = true;
+      registerPreparation(item.clientId, entry, 'model-switched');
     },
     trackPrompt,
     recoverySourceClientId,
@@ -242,6 +299,7 @@ export function createSchedulerQueueBridge<Meta>(deps: SchedulerQueueBridgeDeps<
           clientId,
           meta,
           dbRow,
+          onQueuedPermissions: req.onQueuedPermissions,
           onAccepted,
           onAcceptedRollback: req.onAcceptedRollback,
           onAcceptedCommit: req.onAcceptedCommit,
@@ -251,6 +309,8 @@ export function createSchedulerQueueBridge<Meta>(deps: SchedulerQueueBridgeDeps<
         });
       } catch (err) {
         awaitingAcceptance.delete(clientId);
+        preparations.delete(clientId);
+        discardWatchers.delete(clientId);
         throw err;
       }
       return { clientId, queuedBehindBusy };
