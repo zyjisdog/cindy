@@ -27,7 +27,7 @@ it('repairs only independent script creations, including archived tasks, without
       message.run(id, 'later', JSON.stringify({ origin: script }), null);
     }
     db.exec("UPDATE sessions SET cleared_at=1 WHERE id='cleared'; UPDATE sessions SET forked_at_message_id='m' WHERE id='fork'");
-    const migration = require('../../../../drizzle/scripts/0179_script_session_source.ts') as {
+    const migration = require('../../../../drizzle/scripts/0184_script_session_source.ts') as {
       run(db: Database.Database): void;
     };
     migration.run(db);
