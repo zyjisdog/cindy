@@ -1,6 +1,6 @@
 import type { AgentInputCoordinator } from './agent-input-coordinator.js';
 import type { SessionRowSnapshot } from '../localDb/sessionDispatchSnapshot.js';
-import { SchedulerQueuedPreparationError } from './schedulerQueuedPreparation.js';
+import { SchedulerQueuedPreparationError, type SchedulerQueuedPreparation } from './schedulerQueuedPreparation.js';
 import { redactSensitiveText } from '@cindy/maker-shared/error-redaction';
 import type { GitSnapshotCoordinator } from '../git-snapshot/gitSnapshotCoordinator.js';
 import type { AgentInputQueuedMessage } from '../../shared/agentInputQueue.js';
@@ -88,6 +88,7 @@ interface SchedulerQueueBridgeDeps<Meta> {
 export function createSchedulerQueueBridge<Meta>(deps: SchedulerQueueBridgeDeps<Meta>): SchedulerQueueBridge {
   const inputCoordinator = deps.coordinator;
   const awaitingAcceptance = new Map<string, { req: SchedulerQueuedPromptRequest; queued: boolean; preparationPending: boolean }>();
+  const preparations = new Map<string, SchedulerQueuedPreparation>();
   const find = (sessionId: string, clientId: string | undefined) => {
     const entry = clientId ? awaitingAcceptance.get(clientId) : undefined;
     return entry?.req.sessionId === sessionId ? entry : undefined;
@@ -101,6 +102,7 @@ export function createSchedulerQueueBridge<Meta>(deps: SchedulerQueueBridgeDeps<
   const releasePrompt = (sessionId: string, clientId: string): void => {
     if (!find(sessionId, clientId)) return;
     awaitingAcceptance.delete(clientId);
+    preparations.delete(clientId);
     if (!inputCoordinator.hasQueuedItemWhere(sessionId, item => item.clientId === clientId, { includeRecovery: true })) {
       deps.discardAcceptedCallback?.(clientId);
     }
@@ -108,8 +110,21 @@ export function createSchedulerQueueBridge<Meta>(deps: SchedulerQueueBridgeDeps<
   const trackPrompt = (clientId: string, req: SchedulerQueuedPromptRequest): SchedulerQueuedPromptRequest['onAccepted'] => {
     const entry = { req, queued: true, preparationPending: Boolean(req.onPreparing) };
     awaitingAcceptance.set(clientId, entry);
+    if (req.onPreparing) {
+      preparations.set(clientId, {
+        onPreparing: req.onPreparing,
+        onPreparationFailed: error => {
+          if (awaitingAcceptance.get(clientId) === entry) {
+            awaitingAcceptance.delete(clientId);
+            deps.discardAcceptedCallback?.(clientId);
+          }
+          try { req.onPreparationFailed?.(error); } catch { }
+        },
+      });
+    }
     return async permissions => {
       if (awaitingAcceptance.get(clientId) === entry) awaitingAcceptance.delete(clientId);
+      preparations.delete(clientId);
       await req.onAccepted(permissions);
     };
   };
@@ -117,7 +132,6 @@ export function createSchedulerQueueBridge<Meta>(deps: SchedulerQueueBridgeDeps<
     async runSchedulerQueuedPreparation(sessionId, clientId) {
       const entry = find(sessionId, clientId);
       if (!entry?.preparationPending) return false;
-      entry.preparationPending = false;
       entry.preparationPending = false;
       try {
         await entry.req.onPreparing?.();
@@ -148,6 +162,7 @@ export function createSchedulerQueueBridge<Meta>(deps: SchedulerQueueBridgeDeps<
       const entry = find(sessionId, clientId);
       if (!entry?.queued) return;
       awaitingAcceptance.delete(clientId);
+      preparations.delete(clientId);
       return () => entry.req.onDiscarded?.();
     },
     runSignalFor: (sessionId, item) => {

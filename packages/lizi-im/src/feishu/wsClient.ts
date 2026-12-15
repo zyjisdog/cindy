@@ -818,8 +818,8 @@ async function handleIncomingMessage(
   try {
     dispatched = (await processing) === true;
   } finally {
-    const entry = S().inboundInFlight.get(`${botAppId}:${messageId}`);
-    if (entry?.generation === generation) S().inboundInFlight.delete(`${botAppId}:${messageId}`);
+    const entry = S().inboundInFlight.get(key);
+    if (entry?.generation === generation) S().inboundInFlight.delete(key);
     if (isGroup && !threadId && (rootId || parentId)) {
       log.info('feishu_topic_evidence_missing_thread_id', {
         has_root: Boolean(rootId),
@@ -1015,15 +1015,16 @@ async function processClaimedMessage(
     : undefined;
   const topicRootId = isFeishuMessageId(topicRootCandidate) ? topicRootCandidate : undefined;
   let laneUserId: string | null = null;
+  let anchorRootId: string | undefined;
+  let anchorIsTopic = false;
   if (isGroup) {
     const commit = incomingThreadId ? commitTopic : commitUnpairedFlat;
     if (commit && !commit()) return;
     laneUserId = encodeLaneUserId(chatId, incomingThreadId ?? null);
     if (incomingThreadId) {
+      anchorIsTopic = true;
       const rootId = data.message?.root_id || (!parentMessageId ? messageId : undefined);
-      outbound.pushReplyAnchor(laneUserId, messageId, isFeishuMessageId(rootId) ? rootId : undefined);
-    } else {
-      outbound.pushReplyAnchor(laneUserId, messageId);
+      anchorRootId = isFeishuMessageId(rootId) ? rootId : undefined;
     }
   }
 
