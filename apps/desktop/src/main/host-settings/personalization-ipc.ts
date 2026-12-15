@@ -11,13 +11,22 @@ function assertOwner(owner: DataOwnerPushStamp): asserts owner is Personalizatio
     throw new Error('OWNER_CHANGED');
 }
 
+let changedListener: ((revision: string | null) => void) | null = null;
+
+export function setPersonalizationChangedListener(listener: ((revision: string | null) => void) | null): void {
+  changedListener = listener;
+}
+
 export const personalizationService = createPersonalizationService({
   userDataDir: getUserDataDir,
   assertOwner,
-  changed: owner => {
+  changed: (owner, revision) => {
     for (const window of BrowserWindow.getAllWindows()) {
       if (isTrustedAppRendererWindow(window)) window.webContents.send('personalization:changed', owner);
     }
+    try {
+      changedListener?.(revision);
+    } catch {}
   },
 });
 

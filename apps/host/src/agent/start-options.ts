@@ -1,8 +1,9 @@
-import { assembleSystemPromptSections, TASK_SYSTEM_PROMPT, type CreateSessionOptions } from '@cindy/maker-core';
+import { assembleSystemPromptSections, consumesStartupUserPrompt, TASK_SYSTEM_PROMPT, type CreateSessionOptions } from '@cindy/maker-core';
 import { prepareProjectCheckout } from '../../../desktop/src/main/worktree/projectCheckoutCore.js';
 import { builtinAgentKindOrNull } from '../../../desktop/src/main/maker-host/engineKind.js';
 
 import { activeOwnerScopeKey, getActiveDataOwnerPushStamp, isAppSessionBoundaryPending } from '../../../desktop/src/main/appSessionState.js';
+import { setStartupUserPromptReader } from '../../../desktop/src/main/maker-host/userPromptStartup.js';
 import { createPersonalizationService } from '../../../desktop/src/main/host-settings/personalization-service.js';
 import { getActiveCatalog } from '../../../desktop/src/main/maker-host/active-catalog.js';
 import { freezeSessionProviderAtStart, getSessionProvider } from '../../../desktop/src/main/maker-host/session-provider-store.js';
@@ -38,7 +39,7 @@ export interface HostStartOptionsPorts {
   assertWritable?: () => void;
   profileHoldGeneration?: () => number;
   beforeLocalCodexSessionStart?: () => Promise<unknown>;
-  personalizationChanged?: (owner: { dataOwnerId: string | null; ownerGeneration: number }) => void;
+  personalizationChanged?: (owner: { dataOwnerId: string | null; ownerGeneration: number }, revision: string | null) => void;
 }
 
 function providerNotReady(): Error {
@@ -63,7 +64,24 @@ export function createHostStartOptions(ports: HostStartOptionsPorts) {
         throw new Error('PERSONALIZATION_OWNER_CHANGED');
       }
     },
-    changed: stamp => ports.personalizationChanged?.(stamp),
+    changed: (stamp, revision) => ports.personalizationChanged?.(stamp, revision),
+  });
+  setStartupUserPromptReader(async () => {
+    const stamp = getActiveDataOwnerPushStamp();
+    const check = () => {
+      const current = getActiveDataOwnerPushStamp();
+      if (isAppSessionBoundaryPending() || activeOwnerScopeKey() !== owner
+        || current.dataOwnerId !== stamp.dataOwnerId || current.ownerGeneration !== stamp.ownerGeneration) {
+        throw new Error('PERSONALIZATION_OWNER_CHANGED');
+      }
+    };
+    check();
+    let snapshot = prompts.inspect(stamp, check);
+    if (snapshot.status !== 'ready') throw new Error('PERSONALIZATION_UNREADABLE');
+    if (!snapshot.value.initialized) snapshot = await prompts.migrate(stamp, null, check);
+    check();
+    if (snapshot.status !== 'ready') throw new Error('PERSONALIZATION_UNREADABLE');
+    return { userPrompt: snapshot.value.userPrompt, revision: snapshot.revision };
   });
   configureSessionModelInterfaceStorage(() => ownerScopedPath('model-interface-snapshots'));
   const worktreeRuntimeLeases = new WeakMap<object, WorktreeRuntimeLease>();
@@ -85,7 +103,8 @@ export function createHostStartOptions(ports: HostStartOptionsPorts) {
     const ownerCurrent = () => activeOwnerScopeKey() === owner && !isAppSessionBoundaryPending();
     if (!ownerCurrent()) throw providerNotReady();
     if (!startupOwners.has(opts)) startupOwners.set(opts, getActiveDataOwnerPushStamp());
-    if (!opts.remoteHostId && (!opts.agentDeviceId || opts.agentDeviceId === 'local') && !opts.hostStartupPreferences) {
+    if (consumesStartupUserPrompt(opts.agentKind) && opts.consumesStartupUserPrompt !== false
+      && !opts.remoteHostId && (!opts.agentDeviceId || opts.agentDeviceId === 'local') && !opts.hostStartupPreferences) {
       const stamp = getActiveDataOwnerPushStamp();
       const check = () => {
         const current = getActiveDataOwnerPushStamp();
@@ -98,6 +117,7 @@ export function createHostStartOptions(ports: HostStartOptionsPorts) {
       check();
       if (snapshot.status !== 'ready') throw new Error('PERSONALIZATION_UNREADABLE');
       opts.userPrompt = snapshot.value.userPrompt;
+      opts.startupUserPromptRevision = snapshot.revision;
       opts.hostStartupPreferences = { userPrompt: opts.userPrompt, makerMemoryEnabled: opts.makerMemoryEnabled, displayReasoning: opts.displayReasoning };
       if (opts.agentKind !== 'pi' && opts[TASK_SYSTEM_PROMPT]) {
         opts.userPrompt = assembleSystemPromptSections(opts.userPrompt, [{ name: 'task', order: 0, text: opts[TASK_SYSTEM_PROMPT] }]);
@@ -194,6 +214,15 @@ export function createHostStartOptions(ports: HostStartOptionsPorts) {
     contextWindowBudgetChangesEffectiveWindow: budget.contextWindowBudgetChangesEffectiveWindow,
     resolveSessionContextWindowBounds: budget.resolveSessionContextWindowBounds,
     preparePersonalization,
+    readStartupPromptRevision(): string | null {
+      if (isAppSessionBoundaryPending() || activeOwnerScopeKey() !== owner) return null;
+      try {
+        const state = prompts.inspect(getActiveDataOwnerPushStamp(), () => {});
+        return state.status === 'ready' ? state.revision : null;
+      } catch {
+        return null;
+      }
+    },
     assertStartCurrent(_sessionId: string, opts: CreateSessionOptions) {
       const stamp = startupOwners.get(opts);
       const current = getActiveDataOwnerPushStamp();

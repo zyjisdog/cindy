@@ -1,4 +1,5 @@
 import { watchSessionPermissionChanges } from '../../maker-ipc/sessionPermissionChange';
+import { applyStartupUserPrompt } from '../../maker-host/userPromptStartup';
 import { withSendToSessionLock } from '../../maker-ipc/sendToSessionLock';
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
@@ -15,7 +16,7 @@ import type { RemoteAgentKind } from '@cindy/device-link';
 import { ScriptTarget, transpileModule } from 'typescript';
 import {
   AUTO_REVIEW_DELEGATED_CONTINUATION, AUTO_REVIEW_SOURCE_CONTENT, AUTO_REVIEW_USER_INTENT,
-  toSessionDispatchOutcome, type AgentEvent, type AgentSessionHandle,
+  consumesStartupUserPrompt, toSessionDispatchOutcome, type AgentEvent, type AgentSessionHandle,
 } from '@cindy/maker-core';
 import type { GhostAgentTurnRunnerDeps } from '../../maker-ipc/ghostAgentTurnRunner';
 import { prependHandoffToUserMessage } from '../../maker-ipc/agentHandoff';
@@ -210,11 +211,15 @@ export function sharedAccountSessionTool(dispatcherSessionId: string, ports: Rec
     TaskActionAuthorizationError,
     maker: {
       getSession: () => null,
-      readLocalStartupUserPromptGeneration: () => 0,
-      readLatestStartupUserPrompt: async () => ({ status: 'ok', userPrompt: undefined, generation: 0 }),
+      readLatestStartupUserPrompt: async () => ({ status: 'ok', userPrompt: '', revision: 'rev-0' }),
     },
     whenUserPromptInvalidationSettled: async () => undefined,
-    readWindowUserPrompt: async () => undefined,
+    whenColdCodexMarkerSweepSettled: async () => undefined,
+    readCodexHistoryHasProductPrompt: async () => null,
+    writeCodexHistoryHasProductPrompt: async () => undefined,
+    readStartupUserPrompt: async () => ({ userPrompt: '', revision: 'rev-0' }),
+    applyStartupUserPrompt,
+    consumesStartupUserPrompt,
     ...ports,
   };
   const directSend = 'sendUserMessageWithAwaitedGitBaseline' in ports ? '' : compiledDirectSend;
@@ -311,11 +316,15 @@ export function sharedAccountRegisterWiring(ports: Record<string, unknown> & {
     worktreeStore: { get: noop },
     maker: {
       getSession: () => null,
-      readLocalStartupUserPromptGeneration: () => 0,
-      readLatestStartupUserPrompt: async () => ({ status: 'ok', userPrompt: undefined, generation: 0 }),
+      readLatestStartupUserPrompt: async () => ({ status: 'ok', userPrompt: '', revision: 'rev-0' }),
     },
     whenUserPromptInvalidationSettled: async () => undefined,
-    readWindowUserPrompt: async () => undefined,
+    whenColdCodexMarkerSweepSettled: async () => undefined,
+    readCodexHistoryHasProductPrompt: async () => null,
+    writeCodexHistoryHasProductPrompt: async () => undefined,
+    readStartupUserPrompt: async () => ({ userPrompt: '', revision: 'rev-0' }),
+    applyStartupUserPrompt,
+    consumesStartupUserPrompt,
     getDbClient: () => ({ drizzle: {
       select: () => readRow,
       update: () => ({ set: (patch: { sdkSessionId: string | null }) => ({
@@ -367,7 +376,12 @@ export function sharedAccountRegisterWiring(ports: Record<string, unknown> & {
     },
     ...ports,
   };
-  const load = (body: string) => new Function(...Object.keys(bindings), body)(...Object.values(bindings));
+  const load = (body: string) => {
+    const fixtureScope = new Proxy({}, { get(_target, key) {
+      throw new Error(`poolHarness fixture binding drifted from register.ts: ${String(key)}`);
+    } });
+    return new Function('fixtureScope', ...Object.keys(bindings), `with (fixtureScope) { ${body} }`)(fixtureScope, ...Object.values(bindings));
+  };
   const bootstrapSession = load(compiledBootstrap);
   const captureSharedReconnectRecovery = load(compiledCapture);
   return {

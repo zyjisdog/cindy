@@ -66,7 +66,21 @@ export async function readPersonalization(): Promise<HostSettingState<Personaliz
   catch { return { status: 'unreadable', revision: null }; }
 }
 
-export async function windowUserPrompt(attempts = 3, pause = (ms: number) => new Promise<void>(done => setTimeout(done, ms))): Promise<string> {
+export interface PersonalizationSnapshot { userPrompt: string; revision: string }
+
+export function currentPersonalizationRevision(): string | null {
+  if (delegatedPersonalization) return null;
+  try {
+    const stamp = getActiveDataOwnerPushStamp();
+    if (isAppSessionBoundaryPending()) return null;
+    const state = personalizationService.inspect(stamp, () => {});
+    return state.status === 'ready' ? state.revision : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function readStartupPersonalization(attempts = 3, pause = (ms: number) => new Promise<void>(done => setTimeout(done, ms))): Promise<PersonalizationSnapshot> {
   if (isAppSessionBoundaryPending()) throw new HostSettingsError('OWNER_CHANGED');
   const stamp = getActiveDataOwnerPushStamp();
   const check = () => {
@@ -83,7 +97,12 @@ export async function windowUserPrompt(attempts = 3, pause = (ms: number) => new
       check();
       if ('status' in existing && existing.status !== 'ready') throw new Error('PERSONALIZATION_UNREADABLE');
       const initialized = 'status' in existing ? existing.value.initialized : existing.initialized;
-      if (initialized) return 'status' in existing ? existing.value.userPrompt : existing.userPrompt;
+      if (initialized) {
+        return {
+          userPrompt: 'status' in existing ? existing.value.userPrompt : existing.userPrompt,
+          revision: existing.revision,
+        };
+      }
       let legacy: string | null = null;
       if (stamp.dataOwnerId) {
         try { legacy = (await manageAppPreferences('user-prompt')).userPrompt ?? null; }
@@ -97,12 +116,19 @@ export async function windowUserPrompt(attempts = 3, pause = (ms: number) => new
         : await personalizationService.migrate(stamp, legacy, check);
       check();
       if ('status' in migrated && migrated.status !== 'ready') throw new Error('PERSONALIZATION_UNREADABLE');
-      return 'status' in migrated ? migrated.value.userPrompt : migrated.userPrompt;
+      return {
+        userPrompt: 'status' in migrated ? migrated.value.userPrompt : migrated.userPrompt,
+        revision: migrated.revision,
+      };
     } catch { check(); }
     if (attempt >= attempts) throw new HostSettingsError('UNREADABLE');
     await pause(1000);
     check();
   }
+}
+
+export async function windowUserPrompt(attempts = 3, pause = (ms: number) => new Promise<void>(done => setTimeout(done, ms))): Promise<string> {
+  return (await readStartupPersonalization(attempts, pause)).userPrompt;
 }
 
 export async function commitPersonalization(mutation: OverrideSettingsMutation<PersonalizationSettings>, options: OverrideSettingsCommitOptions = {}, authority?: PersonalizationAuthority) {

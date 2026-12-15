@@ -10,7 +10,7 @@ export interface PersonalizationOwner {
 export function createPersonalizationService(deps: {
   userDataDir: () => string;
   assertOwner: (owner: PersonalizationOwner) => void;
-  changed: (owner: PersonalizationOwner) => void;
+  changed: (owner: PersonalizationOwner, revision: string | null) => void;
 }) {
   function capture(owner: PersonalizationOwner, assertCaller: () => void) {
     const stamp = { ...owner };
@@ -20,7 +20,14 @@ export function createPersonalizationService(deps: {
       ? path.join(deps.userDataDir(), 'personalization-signed-out.json')
       : ownerScopedPath(deps.userDataDir(), stamp.dataOwnerId, 'personalization.json');
     const store = createPersonalizationStore(() => file, () => `${stamp.dataOwnerId}:${stamp.ownerGeneration}`);
-    store.onChanged(() => { try { deps.changed(stamp); } catch {} });
+    store.onChanged(() => {
+      let revision: string | null = null;
+      try {
+        const state = store.inspect();
+        revision = state.status === 'ready' ? state.revision : null;
+      } catch {}
+      try { deps.changed(stamp, revision); } catch {}
+    });
     return { store, assertCurrent, stamp };
   }
 

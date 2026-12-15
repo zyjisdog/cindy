@@ -10,6 +10,7 @@ import { captureReplyIdentity } from './reply-scope.js';
 import { readDeviceAccessEpoch, readDeviceAccessProof, withDeviceAccessFence } from '../../../desktop/src/main/device-link/deviceAccessFence.js';
 import { createDeviceLinkSettingsStore } from '../../../desktop/src/main/device-link/settings-store.js';
 import { assertWebGrantLive, withWebPersonalizationFence } from '../../../desktop/src/main/host-settings/web-personalization-fence.js';
+import { notifyUserPromptMutation } from '../../../desktop/src/main/maker-host/user-prompt-runtime-invalidation.js';
 
 const GET = 'personalization:get';
 const MIGRATE = 'personalization:migrate';
@@ -36,7 +37,16 @@ export const personalizationAssembly = {
         if (ctx.localDbAdmission.isOwnerBoundaryPending() || !matchesHostIpcOwnerStamp(owner, ctx.localDbAdmission.readOwnerStamp()))
           throw new HostIpcOwnerScopeChangedError();
       },
-      changed: owner => ctx.publish({ type: 'plugin_push', channel: CHANGED, payload: null, ownerStamp: owner }),
+      changed: (owner, revision) => {
+        ctx.publish({ type: 'plugin_push', channel: CHANGED, payload: null, ownerStamp: owner });
+        const maker = ctx.userPromptMaker();
+        if (!maker || ctx.localDbAdmission.isOwnerBoundaryPending()) return;
+        if (!matchesHostIpcOwnerStamp(owner, ctx.localDbAdmission.readOwnerStamp())) return;
+        void notifyUserPromptMutation(maker, () => {
+          if (ctx.localDbAdmission.isOwnerBoundaryPending() || !matchesHostIpcOwnerStamp(owner, ctx.localDbAdmission.readOwnerStamp()))
+            throw new HostIpcOwnerScopeChangedError();
+        }, revision).catch(() => {});
+      },
     });
     function capture(input: unknown, call: HostIpcHandlerContext, write: boolean) {
       if (!input || typeof input !== 'object' || !matchesHostIpcOwnerStamp(input as PersonalizationOwner, call.owner))

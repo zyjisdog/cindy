@@ -1,6 +1,7 @@
 import { prepareProjectCheckout } from '../worktree/projectCheckoutCore.js';
 import { applyProjectDirectoriesForTurn } from '../projectDirectoryRuntime.js';
 import { createOneShotUsageRecorder } from '../usage/auxiliaryUsage.js';
+import { whenColdCodexMarkerSweepSettled } from './user-prompt-runtime-invalidation.js';
 import { attachmentPreservation, attachmentStorageRoots } from './oversized-attachment-recovery.js';
 import { createCodexLocalModelSink } from './codexLocalModelSink.js';
 import { createCodexSpawnConfig, createCodexRoutingSignature } from './codexSpawnConfigCore.js';
@@ -29,6 +30,7 @@ import { resolveLocalMcpDuplicateChoices } from './mcp-duplicate-preferences.js'
 import { cindyMakeManager } from '../cindy-make/manager.js';
 import { makeSourceRoot } from '../cindy-make/sourcePaths.js';
 import { captureHostPersonalization } from '../host-settings/startup.js';
+import { currentPersonalizationRevision } from '../host-settings/personalization.js';
 import { clearCodexAccountUsageSnapshot, peekClaudeSubscriptionUsageSnapshot } from '../usageBroadcaster.js';
 
 import { createMediaDownloadContext } from '../cindy-media/mediaDownloadApproval.js';
@@ -2250,8 +2252,11 @@ export function getMaker(): Maker {
     });
 
     setProviderShareDirectTargetActiveCheck(hasActiveSharedTaskTarget);
+
     _maker = new Maker({
       createOneShotUsageRecorder,
+      startupPromptRevision: currentPersonalizationRevision,
+      whenColdCodexMarkerSweepSettled,
       agents: makerAgents,
       storage: desktopSessionStorage,
       logger: desktopMakerLogger,
