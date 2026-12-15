@@ -229,6 +229,14 @@ export function createSchedulerQueueBridge<Meta>(deps: SchedulerQueueBridgeDeps<
       entry.preparationPending = true;
       registerPreparation(item.clientId, entry, 'model-switched');
     },
+    takeQueueDiscarded(sessionId, clientId) {
+      const entry = find(sessionId, clientId);
+      if (!entry?.queued) return;
+      awaitingAcceptance.delete(clientId);
+      preparations.delete(clientId);
+      return () => entry.req.onDiscarded?.();
+    },
+    runSignalFor: (sessionId, item) => trackedPrompt(sessionId, item)?.signal,
     trackPrompt,
     recoverySourceClientId,
     releasePrompt,

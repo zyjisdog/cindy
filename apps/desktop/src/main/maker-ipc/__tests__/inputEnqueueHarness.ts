@@ -8,6 +8,7 @@ import { AgentInputCoordinator, markManualSchedulerContinuation } from '../agent
 import { stampTrustedDesktopQueuedOrigin, stampTrustedDeviceLinkQueuedOrigin } from '../makerSendTransaction.js';
 import { stampMobileClientOrigin } from '../mobileClientPromptNote.js';
 import { isAutomaticInputOriginKind, type AgentInputCreateOpts, type AgentInputProjection, type AgentInputQueuedMessage } from '../../../shared/agentInputQueue.js';
+import type { SchedulerQueuedPreparation } from '../schedulerQueuedPreparation.js';
 import type { SavedUsageLimitWait } from '../usageLimitRecoveryStore.js';
 import type { UsageLimitAutoResume } from '../usageLimitAutoResume.js';
 import { classifyNetworkRecoveryReason, isHardOfflineFailure } from '../networkRecoveryAutoResume.js';
@@ -278,6 +279,8 @@ export function createInputEnqueueHarness(coordinator: AgentInputCoordinator, op
     resumeInterruptedScheduleRun,
     getSessionFsSnapshot: options.getSessionFsSnapshot ?? (async () => ({ planModeEnabled: false })),
     schedulerQueueBridgeHolder: schedulerBridge,
+    schedulerQueuedPromptDiscardWatchers: discardWatchers,
+    schedulerQueuedPromptPreparations: preparations,
     orcaInterAgentDispatcher: {
       registerQueuedOrcaInterAgentAcceptedCallback: (id: string, fn: () => void | Promise<void>) => acceptedCallbacks.set(id, fn),
       discardQueuedOrcaInterAgentAcceptedCallback: (id: string) => acceptedCallbacks.delete(id),
