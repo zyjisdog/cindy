@@ -977,7 +977,7 @@ const CODEX_BROWSER_USE_READINESS_PROBE_ATTEMPTS = 2;
 
 const CRITICAL_THREAD_RPC_TIMEOUT_MS = 60_000;
 const BACKGROUND_TERMINALS_PROBE_TIMEOUT_MS = 10_000;
-const HOSTED_THREAD_RPC_IDLE_MS = 30_000;
+const HOSTED_THREAD_RPC_IDLE_MS = 60_000;
 const HOSTED_THREAD_RPC_MAX_MS = 5 * 60_000;
 const HOSTED_ENVIRONMENT_STATUS_TIMEOUT_MS = 10_000;
 
@@ -4636,6 +4636,7 @@ assertRouteCurrent();
       eventQueue.push({
         type: 'account_usage',
         source: 'codex',
+        ...(isSubagent ? { turnScope: 'background' as const } : {}),
         data: {
           type: 'codex/usage_receipt',
           ...(isSubagent ? { isSubagent: true } : {}),
@@ -6470,12 +6471,30 @@ assertRouteCurrent();
       if (!registerSubagentSpawnLineage(item, rootTurnId)) return null;
       return subagentLiveCards.noteSpawnItem(item, undefined, phase);
     };
+    let mcpRecoveryAbort: AbortController | undefined;
+    let unsubscribeUpstreamCapacity: (() => void) | null = null;
+    let unsubscribeReconnectAwake: (() => void) | undefined;
+    let reconnectStallTimer: ReturnType<typeof setTimeout> | null = null;
+    let reconnectStallTurnId: string | null = null;
+    let reconnectStallTurnGeneration = 0;
+    let reconnectStallErrorStatus: number | undefined;
+    let reconnectStallAttempt: ReconnectAttempt | null = null;
+    let reconnectStallCapacitySignal: CodexUpstreamCapacitySignal | null = null;
+    let reconnectStallCapacityNoticeEmitted = false;
+    let reconnectStallTimeoutBudgetMs = CODEX_RECONNECT_STALL_TIMEOUT_MS;
+    let reconnectStallRemainingMs = 0;
+    let reconnectStallSliceStartedAt = 0;
     const terminateHandleAfterThreadCleanupFailure = (reason: string): void => {
       if (closed) return;
       closed = true;
+      mcpRecoveryAbort?.abort();
+      finishManualCompact(new Error(reason));
       cancelInteractionContinuation(reason);
       translatorRt.samplingSegments.clear();
       resetCodexGenerationTiming(translatorRt);
+      clearReconnectStall();
+      try { unsubscribeUpstreamCapacity?.(); } catch { }
+      unsubscribeUpstreamCapacity = null;
       resetUpstreamIdleForTurnEnd();
       unregisterCodexMcpContext(threadId);
       unregisterDescendantCodexMcpContexts();
@@ -6694,6 +6713,8 @@ assertRouteCurrent();
           && await retireCapturedHostAfterThreadCleanupFailure('Codex unpublished task cleanup failed')) return true;
         throw error;
       } finally {
+        try { unsubscribeUpstreamCapacity?.(); } catch { }
+        unsubscribeUpstreamCapacity = null;
         if (registeredRootCodexThreadId) unregisterCodexMcpContext(registeredRootCodexThreadId);
         unregisterDescendantCodexMcpContexts();
         closeCodexMcpInstance();
@@ -7242,7 +7263,6 @@ assertRouteCurrent();
     let mcpRecoveryAttempts = 0;
     let mcpRecoveryNotBefore = 0;
     let orcaProbeNotBefore = 0;
-    let mcpRecoveryAbort: AbortController | undefined;
     let mcpRecoveryPending: Promise<void> | null = null;
     let reportedHelperState: string | undefined;
     const expectedGatewayNames = ['cindy_helper', 'cindy', 'cindy_orca'];
@@ -8442,7 +8462,9 @@ assertRouteCurrent();
       },
     ): Promise<{ decision: ApprovalDecision; reason?: string }> {
       const timingPauseId = `approval:${kind}:${requestId}`;
-      let denialReason = formatPermissionDenial('system', 'Approval was cancelled or became stale.');
+      let denialReason = kind === 'mcpServerElicitation'
+        ? undefined
+        : formatPermissionDenial('system', 'Approval was cancelled or became stale.');
       const decision = await withCodexGenerationPaused<ApprovalDecision>(requestThreadId, turnId, timingPauseId, async () => {
         const reportMcpDenial = (
           source: 'auto-review' | 'system' | 'user',
@@ -8528,7 +8550,7 @@ assertRouteCurrent();
           } else if (decision.verdict === 'allow') {
             return 'accept';
           } else if (reviewPermissionMode === 'auto' && decision.verdict === 'block') {
-            denialReason = formatPermissionDenial('auto', decision.reason);
+            denialReason = formatPermissionDenial('auto', kind === 'mcpServerElicitation' ? policyReason(decision) : decision.reason);
             reportMcpDenial('auto-review', undefined, true, policyReason(decision));
             return 'decline';
           } else {
@@ -8603,15 +8625,18 @@ assertRouteCurrent();
             });
         });
       });
-      if (decision === 'decline' && kind !== 'mcpServerElicitation' && requestThreadId && turnId && opts?.itemId) {
-        const live = !closed && isCurrentHost()
+      if (decision === 'decline' && denialReason && requestThreadId && turnId && opts?.itemId) {
+        const tool = activeToolContexts.get(opts.itemId);
+        const liveItem = kind !== 'mcpServerElicitation' || (tool?.type === 'mcpToolCall' && tool.turnId === turnId);
+        const live = liveItem && !closed && isCurrentHost()
           && (requestThreadId === threadId
             ? isTurnInFlight && currentTurnId === turnId
               && !completedTurnIds.has(turnId) && !terminalErroredTurnIds.has(turnId)
               && turnInterruptOrigins.get(turnId)?.source !== 'user-stop'
             : !terminalDescendantTurnIds.has(turnId));
         if (live) {
-          approvalDenials.set(approvalDenialKey(requestThreadId, turnId, opts.itemId), { turnId, reason: denialReason });
+          const feedback = { threadId: requestThreadId, turnId, itemId: opts.itemId, reason: denialReason };
+          approvalDenials.set(approvalDenialKey(requestThreadId, turnId, opts.itemId), { turnId, reason: feedback.reason });
           try {
             await withCodexGenerationPaused(requestThreadId, turnId, `${timingPauseId}:feedback`, () =>
               sendCodexApprovalFeedback(
@@ -8619,7 +8644,7 @@ assertRouteCurrent();
                   reviewEvent?.(requestThreadId, turnId, 'steer', params.input);
                   return host.request(method, params, options);
                 },
-                { threadId: requestThreadId, turnId, itemId: opts.itemId!, reason: denialReason },
+                feedback,
               ),
             );
           } catch {
@@ -8630,7 +8655,7 @@ assertRouteCurrent();
           }
         }
       }
-      return { decision, ...(decision === 'decline' ? { reason: denialReason } : {}) };
+      return { decision, ...(decision === 'decline' && denialReason ? { reason: denialReason } : {}) };
     }
 
     function dismissAllPending(reason: string, resolveAs: 'allow' | 'deny', preserveReviewing = false): void {
@@ -8844,21 +8869,9 @@ assertRouteCurrent();
     let upstreamIdleLastEventAt = 0;
     const reconnectSleepGate = this.deps.codexReconnectSleepGate?.(opts);
     const reconnectWatchdogNow = reconnectSleepGate?.now ?? Date.now;
-    let unsubscribeReconnectAwake: (() => void) | undefined;
-    let reconnectStallTimer: ReturnType<typeof setTimeout> | null = null;
-    let reconnectStallTurnId: string | null = null;
-    let reconnectStallTurnGeneration = 0;
-    let reconnectStallErrorStatus: number | undefined;
-    let reconnectStallAttempt: ReconnectAttempt | null = null;
-    let reconnectStallCapacitySignal: CodexUpstreamCapacitySignal | null = null;
     let upstreamCapacityIgnoredThrough = 0;
-    let reconnectStallCapacityNoticeEmitted = false;
-    let reconnectStallTimeoutBudgetMs = CODEX_RECONNECT_STALL_TIMEOUT_MS;
-    let unsubscribeUpstreamCapacity: (() => void) | null = null;
     let reconnectStallCleanupTurnId: string | null = null;
     let reconnectStallDeferredTurnCompletion: TurnCompletedParams | null = null;
-    let reconnectStallRemainingMs = 0;
-    let reconnectStallSliceStartedAt = 0;
     let upstreamIdleRemainingMs = 0;
     let upstreamIdleSliceStartedAt = 0;
     let watchdogActivityVersion = 0;
@@ -12142,7 +12155,16 @@ assertRouteCurrent();
       hostForcedRetire: ({ reason }) => {
         sessionHostForceRetired = true;
         subscriptionInvalidatedByTransport = false;
+        mcpRecoveryAbort?.abort();
+        finishManualCompact(new Error(`app-server force-retired: ${reason}`));
+        cancelInteractionContinuation('app_server_force_retired', true);
+        translatorRt.samplingSegments.clear();
         resetCodexGenerationTiming(translatorRt);
+        clearReconnectStall();
+        try { unsubscribeUpstreamCapacity?.(); } catch { }
+        unsubscribeUpstreamCapacity = null;
+        unregisterCodexMcpContext(threadId);
+        unregisterDescendantCodexMcpContexts();
         if (!hosted && !opts[LOCAL_AGENT_CLIENT]) closeCodexMcpInstance();
 
         const hadPendingWork =
@@ -12159,6 +12181,18 @@ assertRouteCurrent();
           pendingToolCount: pendingToolItemIds.size,
         });
         if (!hadPendingWork) {
+          activeToolContexts.clear();
+          approvalDenials.clear();
+          completedActiveToolTurns.clear();
+          capabilitySelectionTextByTurnId.clear();
+          capabilitySelectionTextByThreadId.clear();
+          descendantParentThreadByThreadId.clear();
+          rootTurnIdByDescendantThreadId.clear();
+          terminalDescendantTurnIds.clear();
+          descendantUsageStateByThread.clear();
+          subagentLiveCards.clear();
+          stopActiveRolloutPlanFallback();
+          resetUpstreamIdleForTurnEnd();
           log.info('idle Codex session invalidated by forced host retirement', { threadId });
           eventQueue.end();
           return;

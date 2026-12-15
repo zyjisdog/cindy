@@ -137,6 +137,8 @@ async function shutdownCodexEnvironment(): Promise<void> {
       activeBridgeServerNames = null;
       descendantMcpProbes.clear();
     }
+    disabledPluginPolicyByThread.clear();
+    callerProvenanceByThread.clear();
   }
   try {
     shutdownHook?.();
