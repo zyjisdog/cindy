@@ -231,6 +231,80 @@ it.each(['codex', 'claude-code'] as const)('passes the selected provider to imag
   }
 });
 
+it('applies the child readback gate to full and incremental collaboration WebSocket frames', async () => {
+  let attested = true;
+  let readable = true;
+  const probe = vi.fn(async () => readable);
+  const transform = vi.fn<NonNullable<CodexProxyHostPorts['transformWebSocketModelRequest']>>(async (request, parsed, identity) => {
+    expect(identity).toMatchObject({ sessionId: 'collab-ws-session', independentTurnBudget: true });
+    expect(identity.companionEligible!()).toBe(false);
+    if (!await identity.isReadbackAvailable!('folder', 'read_original')) return request;
+    const body = parsed as { input: Array<{ output: string }> };
+    return Buffer.from(JSON.stringify({ ...body, input: [{ ...body.input[0], output: 'folded' }] }));
+  });
+  const host = createCodexProxyHost({ ...ports(),
+    hasAttestedCodexDescendantMcpContext: (thread, root, session) =>
+      attested && thread === 'collab-ws-child' && root === 'collab-ws-root' && session === 'collab-ws-session',
+    canCodexDescendantCallGhost: async () => true,
+    canCodexDescendantReadback: probe,
+    isCodexDescendantReadbackCurrent: () => readable,
+    transformWebSocketModelRequest: transform,
+  });
+  current.kind = 'collab-websocket-readback';
+  host.registerComposed('collab-ws-session', 'collab-ws-root', '');
+  expect(host.registerChildThread('collab-ws-root', 'collab-ws-child')).toBe(true);
+  setSessionProvider('collab-ws-session', 'openai');
+  try {
+    await host.ensureCodexProxyReady();
+    const options = captured.find(entry => entry.kind === current.kind)!.options as unknown as {
+      webSocketTransforms: (context: { url: string; headers: Record<string, string> }) => { outbound: Transform };
+    };
+    const send = async (incremental: boolean) => {
+      const original = 'original-'.repeat(20);
+      const body = {
+        type: 'response.create', model: 'gpt-5.5',
+        ...(incremental ? { previous_response_id: 'previous-response' } : {}),
+        input: [{ type: 'function_call_output', call_id: 'call-1', output: original }],
+      };
+      const payload = Buffer.from(JSON.stringify(body));
+      const header = Buffer.alloc(8);
+      header[0] = 129; header[1] = 128 | 126; header.writeUInt16BE(payload.length, 2);
+      const { outbound } = options.webSocketTransforms({ url: '/v1/responses', headers: {
+        'thread-id': 'collab-ws-child', 'x-openai-subagent': 'collab_spawn', 'x-codex-parent-thread-id': 'collab-ws-root',
+      } });
+      const forwarded: Buffer[] = [];
+      outbound.on('data', chunk => forwarded.push(Buffer.from(chunk)));
+      const ended = once(outbound, 'end');
+      outbound.end(Buffer.concat([header, payload]));
+      await ended;
+      let message: Buffer = Buffer.alloc(0);
+      const reader = createWebSocketMessageTransform(true, decoded => { message = decoded; return decoded; });
+      reader.resume();
+      const read = once(reader, 'end');
+      reader.end(Buffer.concat(forwarded));
+      await read;
+      return { original, body: JSON.parse(message.toString()) };
+    };
+    for (const incremental of [false, true]) {
+      const result = await send(incremental);
+      expect(result.body.input[0].output).toBe('folded');
+      expect(result.body.previous_response_id).toBe(incremental ? 'previous-response' : undefined);
+    }
+    expect(transform).toHaveBeenCalledTimes(2);
+    expect(probe).toHaveBeenCalledWith('collab-ws-child', 'collab-ws-root', 'collab-ws-session', 'folder', 'read_original');
+    readable = false;
+    const denied = await send(true);
+    expect(denied.body.input[0].output).toBe(denied.original);
+    attested = false;
+    const unattested = await send(false);
+    expect(unattested.body.input[0].output).toBe(unattested.original);
+    expect(transform).toHaveBeenCalledTimes(3);
+  } finally {
+    clearSessionProvider('collab-ws-session');
+    host.unregister('collab-ws-session');
+    await host.disposeCodexProxy();
+  }
+});
 it.each(['Claude JSON', 'Claude SSE', 'Codex HTTP', 'Codex WebSocket'].flatMap(route =>
   [false, true].map(child => ({ route, child }))))(
   'links $route payload to one normalized usage row through the proxy (registered child $child)',
@@ -243,23 +317,35 @@ it.each(['Claude JSON', 'Claude SSE', 'Codex HTTP', 'Codex WebSocket'].flatMap(r
     const requestId = 'upstream';
     const readSettings = () => ({ 'will-model-request': [{ pluginId: 'usage', onFailure: 'allow' as const }] });
     const seen: Array<{ requestId: string; requestStartedAt: number }> = [];
+    const childCurrent = (thread: string, root: string, session: string) =>
+      child && thread === threadId && root === 'root' && session === sessionId;
+    const readbackCurrent = (thread: string, root: string, session: string, instance: string, tool: string) =>
+      childCurrent(thread, root, session) && instance === 'usage' && tool === 'read_original';
+    const readbackProbe = vi.fn(async (thread: string, root: string, session: string, instance: string, tool: string) =>
+      readbackCurrent(thread, root, session, instance, tool));
     const control = createRuntimePluginControl({
       readSettings, captureOwner: () => () => true,
       screen: async (_, data) => {
         if ('requestId' in data && data.requestId && data.requestStartedAt) {
           seen.push({ requestId: data.requestId, requestStartedAt: data.requestStartedAt });
         }
+        if (!claude && child && 'request' in data && data.request) {
+          return {
+            action: 'transform', ghostId: 'usage', ghostName: 'Usage', readbackTool: 'read_original',
+            request: { ...data.request, input: [{ type: 'function_call_output', call_id: 'usage-call', output: 'folded' }] },
+          };
+        }
         return { action: 'allow' };
       },
     });
     const policy = createRuntimeModelRequestProxyPolicy({ readSettings, control: () => control });
     const common = { ...ports(), withRuntimeModelRequestPolicy: policy.withScopedRuntimeModelRequestPolicy };
-    const descendantIsCurrent = (thread: string, root: string, session: string) =>
-      child && thread === threadId && root === 'root' && session === sessionId;
     const codex = claude ? undefined : createCodexProxyHost({
       ...common,
-      hasAttestedCodexDescendantMcpContext: descendantIsCurrent,
-      canCodexDescendantCallGhost: async (thread, root, session) => descendantIsCurrent(thread, root, session),
+      hasAttestedCodexDescendantMcpContext: childCurrent,
+      canCodexDescendantCallGhost: async (thread, root, session) => childCurrent(thread, root, session),
+      canCodexDescendantReadback: readbackProbe,
+      isCodexDescendantReadbackCurrent: readbackCurrent,
       transformWebSocketModelRequest: policy.transformWebSocketModelRequest,
     });
     const cc = claude ? createAnthropicCompatProxyHost({
@@ -285,6 +371,8 @@ it.each(['Claude JSON', 'Claude SSE', 'Codex HTTP', 'Codex WebSocket'].flatMap(r
       const options = captured.find(entry => entry.kind === sessionId)!.options;
       const headers: Record<string, string> = claude ? { 'x-claude-code-session-id': 'sdk' } : {
         'thread-id': threadId,
+        ...(child && (route !== 'Codex WebSocket' || process.env.CINDY_EXPECT_COLLAB_WEBSOCKET === '1')
+          ? { 'x-openai-subagent': 'collab_spawn' } : {}),
         'x-codex-turn-metadata': JSON.stringify({ thread_id: threadId, turn_id: route === 'Codex WebSocket' ? 'earlier' : turnId, request_kind: 'turn' }),
       };
       const ctx = { reqId: 1, headers, method: 'POST', url: claude ? '/v1/messages' : '/v1/responses' };
@@ -292,7 +380,10 @@ it.each(['Claude JSON', 'Claude SSE', 'Codex HTTP', 'Codex WebSocket'].flatMap(r
         : { ...(route === 'Codex WebSocket' && {
           type: 'response.create',
           client_metadata: { 'x-codex-turn-metadata': JSON.stringify({ thread_id: threadId, turn_id: turnId, request_kind: 'turn' }) },
-        }), model: 'gpt-5', input: [], previous_response_id: 'prior' };
+        }), model: 'gpt-5', input: child ? [{ type: 'function_call_output', call_id: 'usage-call', output: 'original' }] : [], previous_response_id: 'prior' };
+      const expectedRequest = !claude && child
+        ? { ...request, input: [{ type: 'function_call_output', call_id: 'usage-call', output: 'folded' }] }
+        : request;
       const message = { type: 'message', id: requestId, usage: { input_tokens: 20, output_tokens: 5, cache_read_input_tokens: 10 } };
       const completed = { type: 'response.completed', response: {
         id: requestId, usage: { input_tokens: 30, input_tokens_details: { cached_tokens: 10 }, output_tokens: 5 },
@@ -302,6 +393,11 @@ it.each(['Claude JSON', 'Claude SSE', 'Codex HTTP', 'Codex WebSocket'].flatMap(r
         expect(upgrade(ctx)).toBe(ports().CODEX_OAUTH_UPSTREAM);
         const open = options.webSocketTransforms as (ctx: unknown) => { outbound: Transform; inbound: Transform };
         const { outbound, inbound } = open(ctx);
+        const read = new Promise<string>(resolve => {
+          const reader = createWebSocketMessageTransform(true, frame => { resolve(frame.toString()); return frame; });
+          reader.resume();
+          outbound.pipe(reader);
+        });
         const send = async (stream: Transform, value: unknown, masked: boolean) => {
           const body = Buffer.from(JSON.stringify(value));
           const prefix = Buffer.alloc(masked ? 8 : 4);
@@ -313,6 +409,7 @@ it.each(['Claude JSON', 'Claude SSE', 'Codex HTTP', 'Codex WebSocket'].flatMap(r
           await sent;
         };
         await send(outbound, request, true);
+        expect(JSON.parse(await read)).toEqual(expectedRequest);
         await send(inbound, { type: 'response.created', response: { id: requestId } }, false);
         await send(inbound, completed, false);
         outbound.end();
@@ -322,10 +419,10 @@ it.each(['Claude JSON', 'Claude SSE', 'Codex HTTP', 'Codex WebSocket'].flatMap(r
         const body = Buffer.from(JSON.stringify(request));
         expect(decision).toHaveProperty('transformRequestBody');
         const forwarded = await decision?.transformRequestBody?.(body, ctx);
-        expect(forwarded?.body.toString()).toBe(body.toString());
+        expect(JSON.parse(forwarded!.body.toString())).toEqual(expectedRequest);
         const json = route === 'Claude JSON';
         const sink = (options.responseObserver as ResponseObserver)({
-          ...ctx, status: 200, requestHeaders: headers, requestBody: body, upstreamBase: 'https://example.invalid',
+          ...ctx, status: 200, requestHeaders: headers, requestBody: forwarded!.body, upstreamBase: 'https://example.invalid',
           responseHeaders: { 'content-type': json ? 'application/json' : 'text/event-stream' },
         });
         const bytes = json ? JSON.stringify(message)
@@ -335,6 +432,7 @@ it.each(['Claude JSON', 'Claude SSE', 'Codex HTTP', 'Codex WebSocket'].flatMap(r
         sink?.onEnd?.();
       }
       expect(seen).toHaveLength(1);
+      if (!claude && child) expect(readbackProbe).toHaveBeenCalledWith(threadId, 'root', sessionId, 'usage', 'read_original');
       const source = claude ? { agent, messageId: requestId } : { agent, threadId, turnId };
       const counts = { inputTokens: 20, outputTokens: 5, cacheReadTokens: 10 };
       const rows = [{
