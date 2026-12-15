@@ -61,6 +61,7 @@ function createFakePackagedDir() {
     'resources/tools/ripgrep/rg.exe',
     'resources/tools/windows-taskbar/cindy-windows-taskbar.node',
     'resources/tools/custom/UPPERCASE.DLL',
+    'resources/remote-daemon/release/native/cindy-remote-media.exe',
   ];
 
   const excludedOrNonPe = [
@@ -71,7 +72,6 @@ function createFakePackagedDir() {
     'resources/cindy-updater-runtime/vcruntime140.dll',
     'resources/cindy-updater-runtime/vcruntime140_1.dll',
     'resources/remote-daemon/release-manifest.json',
-    'resources/remote-daemon/release/native/cindy-remote-media.exe',
     'resources/app.asar.unpacked/node_modules/better-sqlite3/build/Release/obj/sqlite3.obj',
     'resources/app.asar.unpacked/node_modules/better-sqlite3/build/Release/obj/stale.dll',
     'resources/app.asar.unpacked/node_modules/node-pty/build/Release/obj.target/stale.node',

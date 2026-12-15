@@ -7,7 +7,6 @@ const SIGNABLE_PE_EXTENSIONS = new Set(['.exe', '.dll', '.node']);
 
 const EXCLUDED_TOP_LEVEL_RESOURCE_DIRS = new Set([
   WINDOWS_UPDATER_RUNTIME_DIRECTORY.toLowerCase(),
-  'remote-daemon',
 ]);
 
 const EXCLUDED_BUILD_DIR_NAMES = new Set(['obj', 'obj.target']);
