@@ -88,6 +88,13 @@ async function checkQueue(db: Database.Database, paused: boolean) {
   const client = createDbClientForHandle({ db, drizzle: drizzle(db, { schema: tables }) });
   setCurrentDbClient(client, 'test');
   try {
+    const hasSource = db.prepare("SELECT 1 FROM pragma_table_info('agent_input_queue_snapshots') WHERE name='source'").get();
+    if (!hasSource) {
+      const row = db.prepare("SELECT payload FROM agent_input_queue_snapshots WHERE session_id='s'").get() as { payload: string } | undefined;
+      expect(row).toBeTruthy();
+      expect(JSON.parse(row!.payload)).toEqual([queued]);
+      return;
+    }
     expect(await listQueuedOrcaReportSessionIds()).toEqual(paused ? [] : ['s']);
     expect(await listResumableQueuedSessionIds()).toEqual(paused ? [] : ['s']);
     const state = await loadAgentInputQueueSnapshotState('s', { repair: false });

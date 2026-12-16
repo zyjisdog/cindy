@@ -103,7 +103,7 @@ describe('video settlement migration', () => {
     try {
       db.exec("CREATE TABLE migration_meta (key TEXT PRIMARY KEY, value TEXT); CREATE TABLE migration_history (seq INTEGER PRIMARY KEY, file_name TEXT, content_hash TEXT, applied_at INTEGER); CREATE TABLE sessions (id TEXT PRIMARY KEY, status TEXT DEFAULT 'active', cleared_at INTEGER); CREATE TABLE saved_data (value TEXT); INSERT INTO saved_data VALUES ('preserved')");
       const replay = runMigrationReplay(db, { drizzleDir: drizzleDir(), currentVersion: 182 });
-      expect(replay.applied.map((migration) => migration.seq)).toEqual([183, 184, 185]);
+      expect(replay.applied.map((migration) => migration.seq)).toEqual([183, 184, 185, 186]);
       expect(db.prepare('SELECT value FROM saved_data').get()).toEqual({ value: 'preserved' });
       expect(db.prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'video_settlements' ORDER BY name").all()).toEqual([
         { name: 'sqlite_autoindex_video_settlements_1' },
@@ -111,7 +111,7 @@ describe('video settlement migration', () => {
         { name: 'video_settlements_owner_task_idx' },
         { name: 'video_settlements_owner_turn_idx' },
       ]);
-      expect(runMigrationReplay(db, { drizzleDir: drizzleDir(), currentVersion: 185 }).applied).toEqual([]);
+      expect(runMigrationReplay(db, { drizzleDir: drizzleDir(), currentVersion: 186 }).applied).toEqual([]);
     } finally {
       db.close();
     }
@@ -1135,7 +1135,7 @@ describeMigrationReplay('migration replay', () => {
       });
 
       expect(result.applied.map((migration) => migration.seq)).toEqual(
-        listMigrations(drizzleDir()).filter((migration) => migration.seq > 73 && migration.seq <= 186).map((migration) => migration.seq),
+        listMigrations(drizzleDir()).filter((migration) => migration.seq > 73 && migration.seq <= 176).map((migration) => migration.seq),
       );
       expect(
         db

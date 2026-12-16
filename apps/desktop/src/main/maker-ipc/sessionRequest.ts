@@ -144,18 +144,20 @@ export function withCreateSessionStderr(
 ): MakerSessionCreateOpts {
   const vendorOptions = readVendorOptions(opts.vendorOptions);
   const existingHook = vendorOptions.onStderrLine;
-  const onStderrLine =
-    typeof existingHook === 'function'
-      ? existingHook
-      : (line: string) => {
-          if (line.trim()) warnStderr(opts.agentKind, opts.agentKind === 'claude-code'
-            ? `Received ${Buffer.byteLength(line, 'utf8')} bytes on stderr`
-            : line);
-        };
-  return {
-    ...opts,
-    vendorOptions: { ...vendorOptions, onStderrLine },
+  const result: MakerSessionCreateOpts = { ...opts, vendorOptions: { ...vendorOptions } };
+  if (typeof existingHook === 'function') {
+    result.vendorOptions = { ...vendorOptions, onStderrLine: existingHook };
+    return result;
+  }
+  result.vendorOptions = {
+    ...vendorOptions,
+    onStderrLine: (line: string) => {
+      if (line.trim()) warnStderr(result.agentKind, result.agentKind === 'claude-code'
+        ? `Received ${Buffer.byteLength(line, 'utf8')} bytes on stderr`
+        : line);
+    },
   };
+  return result;
 }
 
 export function createSessionStderrOptions(log: { warn(message: string): void }) {
