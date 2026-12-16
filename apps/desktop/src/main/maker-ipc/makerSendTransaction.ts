@@ -1550,17 +1550,17 @@ export function createMakerSendTransaction(deps: MakerSendTransactionDeps): Make
         deps.log.info('send: restarted shared task without the account memory index before dispatch', { sessionId });
         sess = undefined;
       }
-      if (createOpts && sess?.hasRecyclableProjectResourceDrift?.()) {
-        await deps.closeSessionIfCurrent(sessionId);
-        deps.log.info('send: project resources drifted, recycling runtime before dispatch', { sessionId });
-        sess = undefined;
-      }
       await whenUserPromptInvalidationSettled();
       if (createOpts && (isClosingOrClosedSession(sess) || sess?.hasPendingSoftRetirement?.())) {
         if (isClosingOrClosedSession(sess) || await sess?.closeAfterCurrentTurn?.({ soft: true }) === 'closed') {
           deps.log.info('send: startup prompt retired, rebuilding runtime before dispatch', { sessionId });
           sess = undefined;
         }
+      }
+      if (createOpts && sess?.hasRecyclableProjectResourceDrift?.()) {
+        await deps.closeSessionIfCurrent(sessionId);
+        deps.log.info('send: project resources drifted, recycling runtime before dispatch', { sessionId });
+        sess = undefined;
       }
       if (sess?.isTurnRunning()) {
         throwIpcError('SESSION_RUNNING', `Session ${sessionId} is already running a turn`);
