@@ -1473,7 +1473,7 @@ describeMigrationReplay('migration replay', () => {
         CREATE TABLE schedules (id TEXT PRIMARY KEY, prompt TEXT);
         CREATE TABLE agent_input_queue_snapshots (session_id TEXT PRIMARY KEY, payload TEXT NOT NULL, updated_at INTEGER NOT NULL);
         INSERT INTO schedules VALUES ('saved', 'retain this prompt');`);
-      expect(replaySparseFixture(db, 176).applied.map(migration => migration.seq)).toEqual([177, 178, 179, 180, 181, 182, 183, 184, 185]);
+      expect(replaySparseFixture(db, 176).applied.map(migration => migration.seq)).toEqual([177, 178, 179, 180, 181, 182, 183, 184, 185, 186]);
       expect(db.prepare('SELECT * FROM schedules').get()).toEqual({
         id: 'saved', prompt: 'retain this prompt', lifecycle: 'oneshot', resident_config: null, resident_lease: null,
       });
