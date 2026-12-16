@@ -194,7 +194,12 @@ export function createSchedulerQueueBridge<Meta>(deps: SchedulerQueueBridgeDeps<
     },
     hasPendingPreparation: (sessionId, clientId) => find(sessionId, clientId)?.preparationPending === true,
     async prepareSnapshot(snapshots, sessionId, item, signal) {
-      await prepareQueuedPromptSnapshot(snapshots, discardWatchers, sessionId, item, signal);
+      const entry = find(sessionId, item.clientId);
+      const runSignal = entry?.queued === true ? entry.req.signal : undefined;
+      const watchers = runSignal
+        ? new Map<string, SchedulerQueuedPromptObserver>([[item.clientId, { onDiscarded: () => {}, signal: runSignal }]])
+        : new Map<string, SchedulerQueuedPromptObserver>();
+      await prepareQueuedPromptSnapshot(snapshots, watchers, sessionId, item, signal);
     },
     onQueueAccepted(sessionId, clientId) {
       const entry = find(sessionId, clientId);

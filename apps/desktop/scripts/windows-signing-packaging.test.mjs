@@ -64,7 +64,6 @@ function createFakePackagedDir() {
     'resources/tools/ripgrep/rg.exe',
     'resources/tools/windows-taskbar/cindy-windows-taskbar.node',
     'resources/tools/custom/UPPERCASE.DLL',
-    'resources/remote-daemon/release/native/cindy-remote-media.exe',
   ];
 
   const excludedOrNonPe = [
