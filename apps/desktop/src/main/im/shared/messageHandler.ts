@@ -625,7 +625,7 @@ export function createMessageHandler(
       const answer = prepare || commandLike ? undefined : findImQuestionReply(im, event, () => adapter.turnPermissionPolicyFor?.(event)?.autoReviewContext?.requesterAuthority);
       if (answer || (!prepare && isExplicitImQuestionReply(event.text))) {
         event.delivery?.accept();
-        return answer ? answer().catch(() => log.warn('IM question reply failed')) : undefined;
+        return answer?.().catch(() => log.warn('IM question reply failed'));
       }
       const key = `${event.contextId}:${event.senderId}:${threadScoped ? (event.scopeKey ?? '') : ''}`;
       const prev = userLocks.get(key) ?? Promise.resolve();
