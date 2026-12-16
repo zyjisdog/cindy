@@ -2955,6 +2955,7 @@ function getCindyGhostsMcpDeps(
       try {
         result = await getGhostPipeDispatcher().callGhostTool({
           ghostId: instanceId,
+          agentCall: !pageCall && !settingsCall,
           tool,
           args: mergedArgs,
           callId,

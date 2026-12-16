@@ -1,3 +1,4 @@
+import { onceWebContentsEvent, onWebContentsEvent, subscribeWebContentsEvents } from '../webContentsEventHubCore.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { stopRuntimeForUpdate, trackUpdateRelease } from './pluginUpdateRecoveryCore.js';
 import { PluginLifecycleInvalidated, PluginRetirement } from './pluginRetirement.js';
@@ -235,8 +236,8 @@ function pluginDocument(sender: WebContents) {
     generation = { value: 0 };
     documentGenerations.set(sender, generation);
     const document = generation;
-    sender.on('render-process-gone', () => { document.value++; });
-    sender.on('did-start-navigation', (details, _url, same, main) => {
+    onWebContentsEvent(sender, 'render-process-gone', () => { document.value++; });
+    onWebContentsEvent(sender, 'did-start-navigation', (details, _url, same, main) => {
       if ((details.isMainFrame ?? main) && !(details.isSameDocument ?? same)) document.value++;
     });
   }
@@ -336,11 +337,14 @@ function findGhostHostToolTargetForInstanceId(id: string): PluginHostToolGhost |
 
 const inFlightHostToolCalls = new Map<string, number>();
 let hostToolPollGuardSingleton: PluginHostToolPollGuard | null = null;
+function isPluginPollForegroundActive(pluginId: string): boolean {
+  return errandSlotSingleton?.hasActiveUserGesture(pluginId) === true ||
+    getGhostPipeDispatcher().hasPendingAgentCallsFor(pluginId);
+}
+
 function getHostToolPollGuard(): PluginHostToolPollGuard {
   return (hostToolPollGuardSingleton ??= new PluginHostToolPollGuard({
-    isForegroundActive: (pluginId) =>
-      errandSlotSingleton?.hasActiveUserGesture(pluginId) === true ||
-      hasPendingGhostCalls(pluginId),
+    isForegroundActive: isPluginPollForegroundActive,
     warn: (message, meta) => log.warn(message, meta),
   }));
 }
@@ -452,7 +456,13 @@ export async function requestPluginUiApproval(id: string, sender?: WebContents, 
 
 import { getPluginHostUi, isValidPluginNamespace, supportsCindyVersion, PLUGIN_MEMBER_UPLOAD_MAX_ARCHIVE_BYTES, pluginHasToolUi, storedGhostHarnessAvailability } from '@cindy/plugin-protocol';
 import { buildGhostRecommendationSnapshot } from './ghostRecommendationSnapshot.js';
-import { readGhostComposerOrderHints, readMarketGhostUpdatedAtById } from './ghostOrderMetadata.js';
+import {
+  readGhostActivityTimestampsById,
+  readGhostComposerOrderHints,
+  readMarketGhostUpdatedAtById,
+  type GhostActivityTimestamps,
+  type GhostLedgerLookup,
+} from './ghostOrderMetadata.js';
 import { readGhostReadmeFromDir } from './ghostReadme.js';
 import {
   readGhostRecommendationEntries,
@@ -646,6 +656,7 @@ import {
   reconcilePluginHarnesses,
 } from './pluginHarnesses.js';
 import { pluginEngineAccountRoot } from '../plugin-engine-accounts/paths.js';
+import { createPluginHarnessUsagePersistence } from '../usage/usageSnapshotPersistenceCore.js';
 import {
   handleGhostSetupStatusRequest,
   parseOauthConnectSecretKey,
@@ -1569,23 +1580,60 @@ function availableGhosts(): InstalledGhost[] {
   return availableGhostsIn(getGhostManager);
 }
 
-function projectGhostForRenderer(ghost: InstalledGhost): InstalledGhost {
+function projectGhostForRenderer(
+  ghost: InstalledGhost,
+  timestamps?: GhostActivityTimestamps,
+  batch?: {
+    ledgerLookup?: GhostLedgerLookup;
+    byokDirectory?: ReturnType<typeof readByokPluginDirectory>;
+  },
+): InstalledGhost {
+  const withTimestamps =
+    timestamps && (timestamps.installedAt !== undefined || timestamps.updatedAt !== undefined)
+      ? {
+          ...ghost,
+          ...(timestamps.installedAt !== undefined ? { installedAt: timestamps.installedAt } : {}),
+          ...(timestamps.updatedAt !== undefined ? { updatedAt: timestamps.updatedAt } : {}),
+        }
+      : ghost;
   try {
     const runtimeManifest = ghost.manifest;
     const storeId = installedGhostStoragePart(ghost);
     const oauthManager = getGhostOauthAccountManager();
-    const expiredAccountCount = (runtimeManifest.network?.secrets ?? []).reduce(
-      (count, secret) =>
-        secret.source === 'oauth' && secret.oauth
-          ? count +
-            oauthManager.clientMigrationExpiredAccountCount(storeId, secret.key)
-          : count,
-      0,
-    );
-    const suggest = getGhostOauthReauthSuggest(runtimeManifest, storeId);
-    const record = typeof ghost.namespace === 'string' && ghost.namespace !== 'local'
-      ? getPluginMarketLedger().installationForAuthorization({ ghostId: ghost.manifest.id, namespace: ghost.namespace }) : null;
-    const directory = readByokPluginDirectory();
+    let expiredAccountCount = 0;
+    let oauthScopeStale: { secretKey: string; missingScopeCount: number } | undefined;
+    if (typeof oauthManager.projectSecretStates === 'function') {
+      const projected = oauthManager.projectSecretStates(storeId, runtimeManifest);
+      expiredAccountCount = projected.expiredAccountCount;
+      oauthScopeStale = projected.oauthScopeStale;
+    } else {
+      expiredAccountCount = (runtimeManifest.network?.secrets ?? []).reduce(
+        (count, secret) =>
+          secret.source === 'oauth' && secret.oauth
+            ? count +
+              oauthManager.clientMigrationExpiredAccountCount(storeId, secret.key)
+            : count,
+        0,
+      );
+      const suggest = getGhostOauthReauthSuggest(runtimeManifest, storeId);
+      if (suggest) {
+        oauthScopeStale = {
+          secretKey: suggest.secretKey,
+          missingScopeCount: suggest.missingScopeCount,
+        };
+      }
+    }
+    let record: ReturnType<ReturnType<typeof getPluginMarketLedger>['installationForAuthorization']> = null;
+    if (typeof ghost.namespace === 'string' && ghost.namespace !== 'local') {
+      if (batch?.ledgerLookup) {
+        const lookup = batch.ledgerLookup({ ghostId: ghost.manifest.id, namespace: ghost.namespace });
+        if (lookup.kind === 'invalid') throw new Error('Plugin market ledger is unreadable');
+        record = lookup.kind === 'found' ? lookup.record : null;
+      } else {
+        record = getPluginMarketLedger().installationForAuthorization({ ghostId: ghost.manifest.id, namespace: ghost.namespace });
+      }
+    }
+    const directory = batch?.byokDirectory ?? readByokPluginDirectory();
     const managedBy = record?.byokManaged && record.installed && record.sha256 === ghost.installedPackageSha256
       ? directory.providers.filter(p => p.pluginEngine?.pluginId === (record.byokBindingId ?? record.pluginId)
         && p.pluginEngine.ghostId === record.ghostId).map(p => p.name) : undefined;
@@ -1599,25 +1647,18 @@ function projectGhostForRenderer(ghost: InstalledGhost): InstalledGhost {
         publishedHarnessesStore().read(storeId), runtimeManifest.harnesses?.map(harness => harness.id) ?? [],
       ));
     return {
-      ...ghost,
+      ...withTimestamps,
       ...(managedBy ? { byokManagedBy: managedBy } : {}),
       ...(byokBindingRequired ? { byokBindingRequired: true as const } : {}),
       ...(expiredAccountCount > 0 ? { oauthAuthorizationExpired: { expiredAccountCount } } : {}),
-      ...(suggest
-        ? {
-            oauthScopeStale: {
-              secretKey: suggest.secretKey,
-              missingScopeCount: suggest.missingScopeCount,
-            },
-          }
-        : {}),
+      ...(oauthScopeStale ? { oauthScopeStale } : {}),
     };
   } catch (error) {
     log.warn('ghost oauth renderer projection omitted', {
       ghostId: ghost.manifest.id,
       errorType: error instanceof Error ? error.name : typeof error,
     });
-    return ghost;
+    return withTimestamps;
   }
 }
 
@@ -1656,12 +1697,12 @@ function trackHandoffWindow(sender: WebContents) {
   if (handoffWindows.has(sender)) return;
   handoffWindows.add(sender);
   const revoke = () => handoffFolders.revoke(sender);
-  sender.once('destroyed', revoke);
-  sender.on('render-process-gone', revoke);
-  sender.on('did-start-navigation', (details, _url, inPlace, mainFrame) => {
+  onceWebContentsEvent(sender, 'destroyed', revoke);
+  onWebContentsEvent(sender, 'render-process-gone', revoke);
+  onWebContentsEvent(sender, 'did-start-navigation', (details, _url, inPlace, mainFrame) => {
     if ((details.isMainFrame ?? mainFrame) && !(details.isSameDocument ?? inPlace)) revoke();
   });
-  sender.on('did-navigate', revoke);
+  onWebContentsEvent(sender, 'did-navigate', revoke);
 }
 
 function libraryStorageKeyFor(id: string): string | null {
@@ -4393,7 +4434,7 @@ function recordGhostWindowSessionFocus(sender: WebContents, input: unknown): str
     ghostSessionFocusByWebContents.set(sender.id, sessionId);
     if (!ghostSessionFocusTrackedWebContents.has(sender.id)) {
       ghostSessionFocusTrackedWebContents.add(sender.id);
-      sender.once('destroyed', () => {
+      onceWebContentsEvent(sender, 'destroyed', () => {
         ghostSessionFocusByWebContents.delete(sender.id);
         ghostSessionFocusTrackedWebContents.delete(sender.id);
       });
@@ -4982,9 +5023,9 @@ function trackInstallConsentRequester(contents: WebContents): void {
   trackedInstallConsentRequesters.add(contents);
   const requesterId = contents.id;
   const cancelPending = (): void => installConsentWindowBridge.cancelRequester(requesterId);
-  contents.once('destroyed', cancelPending);
-  contents.on('render-process-gone', cancelPending);
-  contents.on('did-start-navigation', (_event, _url, isSameDocument, isMainFrame) => {
+  onceWebContentsEvent(contents, 'destroyed', cancelPending);
+  onWebContentsEvent(contents, 'render-process-gone', cancelPending);
+  onWebContentsEvent(contents, 'did-start-navigation', (_event, _url, isSameDocument, isMainFrame) => {
     if (isMainFrame && !isSameDocument) cancelPending();
   });
 }
@@ -5122,14 +5163,11 @@ function ensureGhostConfirmDialogBridge(): GhostConfirmDialogBridge {
             const onNavigate = (_event: unknown, _url: string, isSameDocument: boolean, isMainFrame: boolean) => {
               if (isMainFrame && !isSameDocument) callback();
             };
-            contents.once('destroyed', onGone);
-            contents.on('render-process-gone', onGone);
-            contents.on('did-start-navigation', onNavigate);
-            return () => {
-              contents.off('destroyed', onGone);
-              contents.off('render-process-gone', onGone);
-              contents.off('did-start-navigation', onNavigate);
-            };
+            return subscribeWebContentsEvents(contents,
+              ['destroyed', onGone, 'once'],
+              ['render-process-gone', onGone],
+              ['did-start-navigation', onNavigate],
+            );
           },
         };
       },
@@ -5177,15 +5215,11 @@ export function getGhostFormSlot(): GhostFormSlot {
               const onNavigate = (_event: unknown, _url: string, isSameDocument: boolean, isMainFrame: boolean) => {
                 if (isMainFrame && !isSameDocument) callback();
               };
-              contents.once('destroyed', onGone);
-              contents.on('render-process-gone', onGone);
-              contents.on('did-start-navigation', onNavigate);
-              return () => {
-                if (contents.isDestroyed()) return;
-                contents.removeListener('destroyed', onGone);
-                contents.removeListener('render-process-gone', onGone);
-                contents.removeListener('did-start-navigation', onNavigate);
-              };
+              return subscribeWebContentsEvents(contents,
+                ['destroyed', onGone, 'once'],
+                ['render-process-gone', onGone],
+                ['did-start-navigation', onNavigate],
+              );
             },
           };
         },
@@ -5235,14 +5269,11 @@ export function getGhostModelPicker(): GhostModelPicker {
           const navigation = (_event: unknown, _url: string, sameDocument: boolean, mainFrame: boolean) => {
             if (mainFrame && !sameDocument) cancel();
           };
-          contents.once('destroyed', cancel);
-          contents.once('render-process-gone', cancel);
-          contents.on('did-start-navigation', navigation);
-          cleanup = () => {
-            contents.removeListener('destroyed', cancel);
-            contents.removeListener('render-process-gone', cancel);
-            contents.removeListener('did-start-navigation', navigation);
-          };
+          cleanup = subscribeWebContentsEvents(contents,
+            ['destroyed', cancel, 'once'],
+            ['render-process-gone', cancel, 'once'],
+            ['did-start-navigation', navigation],
+          );
           issuePluginReply(contents, 'picker', request.requestId, ghostId, 90_000);
           sendGhostContentsPush(contents, 'ghosts:model-picker:request', request, ownerStamp);
           return true;
@@ -10288,6 +10319,7 @@ export function registerGhostIpc(
       return response.ok && isDataOwnerBroadcastScopeCurrent(owner) ? response.result : null;
     },
     accountRoot: pluginEngineAccountRoot,
+    usagePersistence: createPluginHarnessUsagePersistence(),
     log,
   });
   setGhostSecretsHandler(async ({ ghostId, method, pathname, readBodyText, isCurrent }) => {
@@ -11220,7 +11252,26 @@ export function registerGhostIpc(
   const displayList = createGhostDisplayListHandler({
     scopeKey: activeOwnerScopeKey,
     isBoundaryPending: isAppSessionBoundaryPending,
-    list: () => availableGhosts().map(projectGhostForRenderer),
+    list: () => {
+      const visible = availableGhosts();
+      let ledgerLookup: GhostLedgerLookup | undefined;
+      try {
+        ledgerLookup = getPluginMarketLedger().createReadOnlyLookup();
+      } catch {
+        ledgerLookup = undefined;
+      }
+      let byokDirectory: ReturnType<typeof readByokPluginDirectory> | undefined;
+      try {
+        byokDirectory = readByokPluginDirectory();
+      } catch {
+        byokDirectory = undefined;
+      }
+      const timestampsById = readGhostActivityTimestampsById(visible, undefined, ledgerLookup);
+      const batch = { ledgerLookup, byokDirectory };
+      return visible.map((ghost) =>
+        projectGhostForRenderer(ghost, timestampsById.get(installedGhostStoragePart(ghost)), batch),
+      );
+    },
     isScanComplete: () => getGhostManager().isInstallationScanComplete(),
     warn: () => log.warn('plugin display roster scan unavailable; retaining last owner projection'),
   });
@@ -11585,10 +11636,17 @@ export function registerGhostIpc(
           consent: { decision: consent, manifest: probe.manifest },
           namespace: LOCAL_PLUGIN_NAMESPACE,
         }).then((ghost) => {
-          try {
-            markGhostRecommendationInstalled(installedGhostStoragePart(ghost));
-          } catch {
-            log.warn('ghost recommendation install history unavailable');
+          if (isSameGhostMutationOwner(mutationOwner)) {
+            try {
+              markGhostRecommendationInstalled(installedGhostStoragePart(ghost));
+            } catch {
+              log.warn('ghost recommendation install history unavailable');
+            }
+            try {
+              broadcastGhostsChanged(manager.list(), false, { projectionOnly: true });
+            } catch {
+              log.warn('failed to refresh plugin list after local installation');
+            }
           }
           return ghost;
         }),
@@ -12538,9 +12596,33 @@ function broadcastGhostsChanged(
     getGhostBrowserExtensionSlot().reconcile(ghosts);
     reconcilePluginHarnesses(ghosts);
   }
-  const visible = ghosts
-    .filter((ghost) => isGhostAvailableForActiveSession(installedGhostStoragePart(ghost)))
-    .map(projectGhostForRenderer);
+  const available = ghosts.filter((ghost) =>
+    isGhostAvailableForActiveSession(installedGhostStoragePart(ghost)),
+  );
+  let ledgerLookup: GhostLedgerLookup | undefined;
+  if (typeof getPluginMarketLedger === 'function') {
+    try {
+      ledgerLookup = getPluginMarketLedger().createReadOnlyLookup();
+    } catch {
+      ledgerLookup = undefined;
+    }
+  }
+  let byokDirectory: ReturnType<typeof readByokPluginDirectory> | undefined;
+  if (typeof readByokPluginDirectory === 'function') {
+    try {
+      byokDirectory = readByokPluginDirectory();
+    } catch {
+      byokDirectory = undefined;
+    }
+  }
+  const timestampsById =
+    typeof readGhostActivityTimestampsById === 'function'
+      ? readGhostActivityTimestampsById(available, undefined, ledgerLookup)
+      : undefined;
+  const batch = ledgerLookup || byokDirectory ? { ledgerLookup, byokDirectory } : undefined;
+  const visible = available.map((ghost) =>
+    projectGhostForRenderer(ghost, timestampsById?.get(installedGhostStoragePart(ghost)), batch),
+  );
   broadcastGhostWindowPush('ghosts:changed', { ghosts: visible, rosterChanged: !opts?.projectionOnly });
   notifyMobilePluginsChanged();
   if (ghostsChangedObserver) {

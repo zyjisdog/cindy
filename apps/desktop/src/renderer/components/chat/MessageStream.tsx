@@ -361,7 +361,7 @@ import { GhostFulfillmentContext, type GhostCallSummary } from './GhostSummonCar
 import { ChatSessionFileProvider, useChatSessionFileValue } from './ChatSessionFileContext';
 import { FilePreviewLightboxProvider } from './FilePreviewLightboxHost';
 import { MemoryEntryInspectorProvider } from '@/components/memory/MemoryEntryInspectorDialog';
-import { toRemoteMediaOrigin } from '@/lib/sessionFileOrigin';
+import { originDeviceId, toRemoteMediaOrigin } from '@/lib/sessionFileOrigin';
 import { rewriteToRemoteMediaOrigin, type RemoteMediaOrigin } from '@/../shared/remoteMediaUrl';
 import { isGhostCallToolName, isGhostStartupToolCallName, isTurnEndGhostCardHtml } from '@/../shared/ghost';
 import { ChatVideoView } from './ChatVideoView';
@@ -444,6 +444,7 @@ interface MessageStreamProps {
   agentKind?: 'cc' | 'codex' | 'pi';
   remoteHostId?: string | null;
   ownerDeviceId?: string | null;
+  viewerAccountId?: string | null;
   catalogDeviceId?: string | null;
   errorProviderDirectory?: readonly { id: string; name?: string | null; auth?: { native?: string } }[];
   sessionSource?: string | null;
@@ -3000,6 +3001,7 @@ export function MessageStream({
   agentKind,
   remoteHostId,
   ownerDeviceId,
+  viewerAccountId,
   catalogDeviceId,
   errorProviderDirectory,
   sessionSource,
@@ -6916,6 +6918,7 @@ export function MessageStream({
                         sessionTitle={sessionTitle}
                         agentKind={agentKind}
                         remoteHostId={remoteHostId}
+                        viewerAccountId={viewerAccountId}
                         catalogDeviceId={catalogDeviceId}
                         errorProviderDirectory={errorProviderDirectory}
                         sessionRunning={isSessionStreaming}
@@ -6948,6 +6951,7 @@ export function MessageStream({
                         canOpenPluginSettings={canOpenPluginSettings}
                         readOnly={readOnly}
                         onDiagnoseError={onDiagnoseError}
+                        ownerDeviceId={ownerDeviceId}
                         askUserFollowUpEntry={
                           msg.role === 'ask_user' && msg.askUserRequestId
                             ? askUserFollowUpIndex.get(msg.askUserRequestId) ?? null
@@ -7083,6 +7087,8 @@ export function MessageStream({
                 onJump={handleNavRailJump}
                 onNavCoverageChange={setNavRailCoversNav}
                 sessionId={sessionId}
+                viewerAccountId={viewerAccountId}
+                remoteDeviceId={originDeviceId(sessionFileValue.origin) ?? ownerDeviceId ?? undefined}
                 resetKey={sessionId}
               />
             )}
@@ -7132,6 +7138,7 @@ const MessageItem = memo(function MessageItem({
   sessionTitle,
   agentKind,
   remoteHostId,
+  viewerAccountId,
   catalogDeviceId,
   errorProviderDirectory,
   sessionRunning,
@@ -7155,6 +7162,7 @@ const MessageItem = memo(function MessageItem({
   canOpenPluginSettings,
   readOnly = false,
   onDiagnoseError,
+  ownerDeviceId,
   askUserFollowUpEntry,
   askUserSourceTarget,
   reopenAskFollowUp = false,
@@ -7167,6 +7175,7 @@ const MessageItem = memo(function MessageItem({
   sessionId?: string;
   sessionTitle?: string | null;
   remoteHostId?: string | null;
+  viewerAccountId?: string | null;
   catalogDeviceId?: string | null;
   errorProviderDirectory?: readonly { id: string; name?: string | null; auth?: { native?: string } }[];
   agentKind?: 'cc' | 'codex' | 'pi';
@@ -7191,6 +7200,7 @@ const MessageItem = memo(function MessageItem({
   canOpenPluginSettings?: boolean;
   readOnly?: boolean;
   onDiagnoseError?: (error: ErrorDiagnosisSource) => void;
+  ownerDeviceId?: string | null;
   askUserFollowUpEntry?: AskUserFollowUpEntry | null;
   askUserSourceTarget?: AskQuestionContextTarget | null;
   reopenAskFollowUp?: boolean;
@@ -7229,6 +7239,8 @@ const MessageItem = memo(function MessageItem({
             pluginUi={pluginUi}
             sharedAuthorName={message.sharedAuthorName}
             sharedAuthorMemberId={message.sharedAuthorMemberId}
+            sharedAuthorAccountId={message.sharedAuthorAccountId}
+            viewerAccountId={viewerAccountId}
             workingDir={workingDir}
             content={message.content}
             quotesEncoded={message.quotesEncoded}
@@ -7361,6 +7373,7 @@ const MessageItem = memo(function MessageItem({
     case 'ask_user':
       return (
         <AskUserQuestionBubble
+          ownerDeviceId={ownerDeviceId}
           message={message}
           sessionId={sessionId}
           readOnly={readOnly}
@@ -7388,10 +7401,12 @@ const MessageItem = memo(function MessageItem({
           message={message.content}
           reason={message.errorReason}
           providerId={message.errorProviderId}
+          usageResetAt={message.errorUsageResetAt}
           providers={errorProviderDirectory}
           reconnectHandoff={message.reconnectHandoff}
           toolLoop={message.toolLoop}
           outputLimit={message.outputLimit}
+          actionRequired={message.actionRequired}
           sessionSource={sessionSource}
           canConfigureAutoReview={canConfigureAutoReview}
           canOpenPluginSettings={canOpenPluginSettings}

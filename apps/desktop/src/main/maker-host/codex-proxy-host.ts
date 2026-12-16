@@ -37,7 +37,7 @@ import {
 } from '@cindy/model-providers';
 import { reconcileOutboundReasoningEffort } from './outbound-reasoning-effort.js';
 import { createPiProviderFetch, handlePiProviderRequest, invocationModelRecord, nativeBridgeApiKey, readBoundedResponseText, requiresNativeProviderAuth } from './pi-provider-transport.js';
-import { normalizeProviderRequest, normalizeAgnesResponsesSearch, normalizeUnsupportedCodexWebSearch, normalizeMiniMaxResponsesRequest, normalizeRepeatedResponseToolCallIdsFromBody, normalizeKimiToolHistory, resolveProviderCompatibilityProfile } from '@cindy/model-compat';
+import { compactOversizedCodexExec, normalizeProviderRequest, normalizeAgnesResponsesSearch, normalizeUnsupportedCodexWebSearch, normalizeMiniMaxResponsesRequest, normalizeRepeatedResponseToolCallIdsFromBody, normalizeKimiToolHistory, resolveProviderCompatibilityProfile } from '@cindy/model-compat';
 import { createCodexResponsesCompatibilityAdapter, sanitizeXaiTools, hasCacheOnlySearchProhibition, sanitizeByteDanceSeedTools, normalizeByteDanceSeedInput, sanitizeByteDanceSeedReasoning, normalizeStrictGatewayHistory, normalizeDeepSeekV41ToolHistory, sanitizeDeepSeekV4CustomTools } from '@cindy/model-compat';
 import { bearerAccessTokenFromHeaders } from './chatgpt-bridge-auth-invalidation.js';
 import {
@@ -3301,8 +3301,9 @@ function codexGuestRouteRefusal(sessionId?: string | null, model = '', kind: 'sc
     if (!await guestProviderModelAllowed(providerId, reviewerModel ?? requestModel, sessionId)) return codexGuestRouteRefusal(sessionId, reviewerModel ?? requestModel, 'model');
     if (customPath.kind !== 'not-custom-provider-route') return undefined;
     if (grantProviderId !== providerId) {
-      if (sessionId && requestSessionId === sessionId && ctx.method === 'POST' && ctx.url.split('?', 1)[0]?.endsWith('/responses'))
-        return undefined;
+      const path = ctx.url.split('?', 1)[0] ?? '';
+      if (sessionId && requestSessionId === sessionId && ctx.method === 'POST'
+        && (path.endsWith('/responses') || path.endsWith('/responses/compact'))) return undefined;
       return codexGuestRouteRefusal();
     }
     if (ctx.url.split('?', 1)[0]?.endsWith('/responses')) {
@@ -4189,8 +4190,8 @@ async function createCodexProxyHandle(
         return { ...decision, headerOverride: { ...decision?.headerOverride, 'accept-encoding': 'identity' } };
       };
       const policy = ports.withRuntimeModelRequestPolicy;
+      if (!policy || !context.sessionId || guestProviderId) return finishForward(decision);
       const sessionId = context.sessionId;
-      if (!policy || !sessionId || guestProviderId) return finishForward(decision);
       const identity = requestIdentity(ctx.headers, sessionId, customProviderId ?? context.providerId, !!context.subagentRoute);
       const apply = (target?: RequestIdentity) => {
         const adjusted = target ? policy(decision, {
@@ -4233,10 +4234,10 @@ async function createCodexProxyHandle(
             parsed,
             {
               ...identity,
-              onRequestIdentity: identity => {
+              onRequestIdentity: requestIdentity => {
                 const scope = modelRequestScope(sessionId, ctx.headers, parsed);
                 if (!scope) return;
-                const record = captureModelResponse(sessionId, identity, scope);
+                const record = captureModelResponse(sessionId, requestIdentity, scope);
                 if (record) onUsage(record);
               },
             },
@@ -4536,7 +4537,8 @@ async function createCodexProxyHandle(
         const fastProviderId = context.providerId ?? guestProviderId ?? 'openai';
         const restricted = restrictSubscriptionRequest(body, fastSessionId, fastProviderId);
         const sanitizedReasoning = stripUnverifiableWebSocketReasoning(restricted ?? body) ?? restricted;
-        const next = shortenCodexCallIds(sanitizedReasoning ?? body) ?? sanitizedReasoning;
+        const replay = shortenCodexCallIds(sanitizedReasoning ?? body) ?? sanitizedReasoning;
+        const next = compactOversizedCodexExec(replay ?? body) ?? replay;
         const request = next ? Buffer.from(JSON.stringify(next)) : message;
         const fullReplay = isFullCodexWebSocketReplay(body);
         let recordUsage: ((body: unknown) => void) | undefined;
@@ -4608,6 +4610,40 @@ async function createCodexProxyHandle(
         }
       },
     );
+  };
+  const observeGuestUsage: ResponseObserver = ctx => {
+    if (!guestSessionId || ctx.status < 200 || ctx.status >= 300) return null;
+    let model = '';
+    try { const body = JSON.parse(ctx.requestBody.toString('utf8')); if (typeof body.model === 'string') model = body.model; } catch { return null; }
+    const record = captureGuestRequestUsage(guestSessionId, model);
+    return record
+      ? createUsagePricingObserver(
+          ctx.responseHeaders['content-type'] ?? '',
+          record,
+          ctx.responseHeaders['content-encoding'] ?? '',
+        )
+      : null;
+  };
+  const observeUsagePricing: ResponseObserver = ctx => {
+    if (ctx.status < 200 || ctx.status >= 300) return null;
+    let record = pricing.get(ctx.reqId);
+    if (!record && ctx.method === 'POST') {
+      const reqPath = ctx.url.split('?', 1)[0]?.replace(/\/+$/, '') ?? '';
+      if (reqPath.endsWith('/responses') && !guardianParentThreadIdFromHeaders(ctx.requestHeaders)) {
+        const sessionId = sessionIdFromHeaders(ctx.requestHeaders);
+        if (sessionId) {
+          record = captureUsagePricing(sessionId, undefined, selectedThreadIdFromObserver(ctx) || undefined);
+        }
+      }
+    }
+    const link = takeHttpModelRequest(ctx.requestHeaders);
+    return record || link
+      ? createUsagePricingObserver(
+          ctx.responseHeaders['content-type'] ?? '',
+          value => { record?.(value); link?.(value); },
+          ctx.responseHeaders['content-encoding'] ?? '',
+        )
+      : null;
   };
   const handle = await createAnthropicCompatProxy({
     upstream: () => buildCodexGatewayBaseUrl(),
@@ -4809,40 +4845,8 @@ async function createCodexProxyHandle(
         }
         return null;
       },
-      ctx => {
-        if (!guestSessionId || ctx.status < 200 || ctx.status >= 300) return null;
-        let model = '';
-        try { const body = JSON.parse(ctx.requestBody.toString('utf8')); if (typeof body.model === 'string') model = body.model; } catch { return null; }
-        const record = captureGuestRequestUsage(guestSessionId, model);
-        return record
-          ? createUsagePricingObserver(
-              ctx.responseHeaders['content-type'] ?? '',
-              record,
-              ctx.responseHeaders['content-encoding'] ?? '',
-            )
-          : null;
-      },
-      ctx => {
-        if (ctx.status < 200 || ctx.status >= 300) return null;
-        let record = pricing.get(ctx.reqId);
-        if (!record && ctx.method === 'POST') {
-          const reqPath = ctx.url.split('?', 1)[0]?.replace(/\/+$/, '') ?? '';
-          if (reqPath.endsWith('/responses') && !guardianParentThreadIdFromHeaders(ctx.requestHeaders)) {
-            const sessionId = sessionIdFromHeaders(ctx.requestHeaders);
-            if (sessionId) {
-              record = captureUsagePricing(sessionId, undefined, selectedThreadIdFromObserver(ctx) || undefined);
-            }
-          }
-        }
-        const link = takeHttpModelRequest(ctx.requestHeaders);
-        return record || link
-          ? createUsagePricingObserver(
-              ctx.responseHeaders['content-type'] ?? '',
-              value => { record?.(value); link?.(value); },
-              ctx.responseHeaders['content-encoding'] ?? '',
-            )
-          : null;
-      },
+      observeGuestUsage,
+      observeUsagePricing,
       createResponsesCallIdLimitObserver((threadId, model, upstreamBase) =>
         responsesCallIdLengthStripController.markActive(threadId, model, upstreamBase)),
       createCodexResponseErrorObserver(),
@@ -4864,6 +4868,7 @@ async function createCodexProxyHandle(
         return sessionId ? getSessionProvider(sessionId) : null;
       }),
     ),
+    localResponseObserver: composeResponseObservers(observeGuestUsage, observeUsagePricing),
     maxRequestBodyBytes: CODEX_PROXY_MAX_REQUEST_BODY_BYTES,
     oversizedRequestRecovery: attachmentRecovery,
     requestSizeController,

@@ -8,8 +8,8 @@ import { getCurrentDbClientSnapshot } from '../localDb/client/current.js';
 import { sessions } from '../localDb/schema.js';
 import { cleanupSessionRuntimeForTerminalStatus } from '../localDb/sessionRuntimeCleanup.js';
 import { invalidateSessionGetFlight } from '../localDb/ipc/sessionGetSingleFlight.js';
-import { normalizeWorkingDirForStorage } from '../../shared/workingDir.js';
 import { parseOrcaRemoteLead, serializeOrcaRemoteLead } from '../../shared/orcaRemoteWorker.js';
+import { workingDirEquals } from '../../shared/workingDir.js';
 import { withSendToSessionLock } from './sendToSessionLock.js';
 import { cancelPrecreatedWorktree, createWorktree } from '../worktree/WorktreeManager.js';
 import { getForRead } from '../worktree/worktreeStore.js';
@@ -207,9 +207,9 @@ export function createOwnedWorkerReceiverHandler(ports: {
     };
     const linked = (entry: TargetOwnedWorker, row: Awaited<ReturnType<typeof read>>) => {
       const lead = parseOrcaRemoteLead(row?.remoteLead);
-      return !!entry.checkout && !!lead && lead.ownedWorktree === 1 &&
+      return !!entry.checkout && !!row && !!lead && lead.ownedWorktree === 1 &&
         lead.leadDeviceId === entry.controllerId && lead.leadSessionId === entry.leadSessionId &&
-        row?.workingDir === normalizeWorkingDirForStorage(entry.checkout.path) &&
+        workingDirEquals(row.workingDir, entry.checkout.path) &&
         (row.worktreePath === entry.checkout.path || (row.status !== 'active' && row.worktreePath === null));
     };
     const persist = (action: (db: ReturnType<typeof drizzle>) => void) => {

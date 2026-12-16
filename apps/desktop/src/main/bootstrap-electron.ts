@@ -1,7 +1,15 @@
+import { runHostChatAttachmentsClear } from './cindy-media/chatAttachmentClearProxyCore.js';
 import { linuxCutoverPaths } from './linuxCutoverBinding.js';
 import { onceWebContentsEvent, onWebContentsEvent } from './webContentsEventHubCore.js';
 import { hasManagedRetirement, pendingManagedRetirement, requestManagedRetirement } from './profileHandoverLauncher.js';
+import { authenticatedHostAttachment } from './host-cutover-launch.js';
 import { authenticatedClientSingleton, retireDesktopTransports } from './host-cutover-launch.js';
+import {
+  acquireScopedSingleInstanceLock,
+  getActiveAttachedClientData,
+  resolveAttachedServiceProfile,
+  resolveBusinessUserDataDir,
+} from './attachedClientDataCore.js';
 import { captureProjectRoot, type ProjectRootIdentity } from '@cindy/maker-core/at-resources';
 import {
   cleanupLegacyDevShortcutOnce,
@@ -116,6 +124,7 @@ import { isProjectProtectedFromHibernation } from './task-management/service.js'
 import { desktopHibernationPorts } from './mcp-integrations/hibernateTaskWorktree.js';
 import { startIdleWorktreeMaintenance } from './mcp-integrations/idleImWorktrees.js';
 import { broadcastBotProfileChanged } from './localDb/ipc/bots.js';
+import { scheduleReplyOrigins } from './scheduler-host/replyOriginFilesCore.js';
 import { startBotCanonicalRotationMaintenance } from './localDb/ipc/botCanonicalRotationCore.js';
 import { hasActiveHookBinding } from './hook-control/inboxBinding.js';
 import { getWorktreeAutoCleanupPolicy } from './worktree/autoCleanupPolicyCore.js';
@@ -544,7 +553,7 @@ import {
   type HostDelegatedIpcDeps,
   type HostDelegatedSyncHandle,
 } from './host-delegation';
-import { deliverHostPluginPush, deliverHostSkillhubRefresh, deliverHostPreferencePush, isHostPreferencePush } from './hostPluginPushDelivery.js';
+import { deliverHostPluginPush, deliverHostSkillhubRefresh, deliverHostPreferencePush, isHostActiveOwnerPush, isHostPreferencePush } from './hostPluginPushDelivery.js';
 import { deliverCompanionWallpaperHostPush } from './companionWallpaperCommandsCore.js';
 import { COMPANION_WALLPAPERS_CHANGED_CHANNEL } from '../shared/companionWallpapers.js';
 import type { InstallResult } from './skillhub/installService.js';
@@ -659,6 +668,9 @@ import {
   freezeSessionActiveTurnMarkers,
 } from './localDb/sessionActiveTurn';
 import { configureMigrationRuntime } from './localDb/migrationRuntime';
+import {
+  configureBetaRecovery, isBetaRecoveryAvailable, launchStartupBetaRecovery, registerBetaRecovery,
+} from './betaRecovery';
 import { configureLocalDbHostUi, localDbHostUi } from './localDb/hostUi';
 import { configureUiText } from './uiText';
 import { runPendingDbSlimmingAtStartup } from './localDb/dbSlimmingStartup';
@@ -1128,9 +1140,12 @@ import {
   registerMakerIpc as registerMakerCoreIpc,
   registerComputerUseIpc,
   restoreOrcaRemoteWorkersForCurrentOwner,
+  retryOrcaRemoteWorkerReleases,
   stopOrcaRemoteWorkersForOwnerBoundary,
   isSessionTurnPendingCompletion,
   isSessionInTurn,
+  ensureSchedulerQueueRestored,
+  hasPendingSchedulerTargetInput,
   stopOrcaIdleWatcher,
   applySessionContextWindowBudgetChange,
   stopPiIdleReleaseWatcher,
@@ -1458,6 +1473,7 @@ import {
 } from './appearance-settings-ipc.js';
 import { applyDockIcon } from './app-icon.js';
 import { admitBillingMainWindowFrame } from './billing/admission.js';
+import { isOrcaTeamModeEnabled } from '../shared/orcaTeamMode.js';
 import { registerOrcaSavedTeamsIpc } from './maker-ipc/orcaSavedTeamsIpc.desktop.js';
 import { openHostBillingPortal, registerBillingIpc } from './billing/index.js';
 import {
@@ -1641,10 +1657,14 @@ let confirmedMigrationClient: (() => HostClient | undefined) | undefined;
 let hostDelegationConfig: HostDelegationConfig | null | undefined;
 function hostDelegation(): HostDelegationConfig | null {
   if (hostDelegationConfig === undefined) {
-    hostDelegationConfig = resolveHostDelegation({
+    const resolved = resolveHostDelegation({
       env: process.env,
-      userDataDir: app.getPath('userData'),
+      userDataDir: resolveBusinessUserDataDir(app.getPath('userData')),
     });
+    const attached = authenticatedHostAttachment();
+    hostDelegationConfig = resolved && attached?.release && attached.instanceId === resolved.instanceId
+      ? { ...resolved, expectedRelease: attached.release }
+      : resolved;
   }
   return hostDelegationConfig;
 }
@@ -1954,6 +1974,7 @@ function installHostClientMode(): boolean {
     baseUrl: delegation.baseUrl,
     token: delegation.token,
     instanceId: delegation.instanceId,
+    expectedRelease: delegation.expectedRelease,
     readOwner: () => {
       const state = authManager.getAuthState();
       return { dataOwnerId: state.dataOwnerId, ownerGeneration: state.ownerGeneration, canEnterApp: state.canEnterApp };
@@ -2082,7 +2103,7 @@ function installHostClientMode(): boolean {
         return forwardSessionImage(args, {
           check: captureSessionImageOwner(() => isAppSessionBoundaryPending() || authManager.getAuthState().ownerBoundaryPending
             ? null : projectWindowOwnerStamp(), document.signal),
-          profileDir: app.getPath('userData'), resolveLegacy: url => imageCacheStore.resolveSafe(url).absPath,
+          profileDir: resolveBusinessUserDataDir(app.getPath('userData')), resolveLegacy: url => imageCacheStore.resolveSafe(url).absPath,
           fetchRemoteImage: fetchLightboxImage, fetchRemoteMediaImage: fetchRemoteMediaImageBytes, now: Date.now,
           invoke: input => ipcProxy.invoke(entry, [input], document),
         });
@@ -2127,6 +2148,45 @@ function installHostClientMode(): boolean {
           },
           pick: () => chooseOwnerLocation(channel, parent),
           invoke: (channelEntry, input) => ipcProxy.invoke(channelEntry, input, document),
+        });
+      }
+      if (entry.channel === 'cindy-media:chat-attachments-clear') {
+        const owner = projectWindowOwnerStamp();
+        const parent = BrowserWindow.fromWebContents(event.sender);
+        const frame = event.senderFrame;
+        return runHostChatAttachmentsClear(args, {
+          check() {
+            document.signal.throwIfAborted();
+            assertTrustedAppRendererEvent(event);
+            if (frame !== event.senderFrame) throwIpcError('CONNECTION_CANCELLED', 'Window changed');
+            if (!parent || parent.isDestroyed() || event.sender.isDestroyed()) {
+              throwIpcError('PRECONDITION_FAILED', 'fixed directory cleanup requires a live owner window');
+            }
+            if (!owner.dataOwnerId) {
+              throwIpcError('PRECONDITION_FAILED', 'chat attachment directory requires a stable data owner');
+            }
+            if (!matchesHostIpcOwnerStamp(owner, projectWindowOwnerStamp())) {
+              throwIpcError('OWNER_CHANGED', 'chat attachment directory owner changed before cleanup');
+            }
+            const current = authManager.getAuthState();
+            if (!current.canEnterApp || isAppSessionBoundaryPending() || current.ownerBoundaryPending) {
+              throwIpcError('PRECONDITION_FAILED', 'chat attachment directory requires a stable data owner');
+            }
+          },
+          confirm() {
+            return confirmInWindow(parent!, {
+              title: t('settings.about.storage.chatAttachmentsClearConfirmTitle'),
+              message: t('settings.about.storage.chatAttachmentsClearConfirmDescription'),
+              confirmText: t('settings.about.storage.chatAttachmentsClearConfirmButton'),
+              cancelText: t('settings.about.storage.cancelButton'),
+              confirmVariant: 'destructive',
+            });
+          },
+          invoke: () => ipcProxy.invoke(entry, [], document) as Promise<{ cleared: boolean }>,
+          onError: (error) => hostIpcLog.warn('fixed directory IPC action failed', {
+            action: 'chat-attachments-clear',
+            error: error instanceof Error ? error.message : String(error),
+          }),
         });
       }
       if (entry.channel === 'skillhub:pick-destination') {
@@ -2405,6 +2465,7 @@ function installHostClientMode(): boolean {
     baseUrl: delegation.baseUrl,
     token: delegation.token,
     instanceId: delegation.instanceId,
+    expectedRelease: delegation.expectedRelease,
     owner: projectWindowOwnerStamp,
     orcaMemberRefresh: memberRefresh,
     onWallpaperProgressReady: hostWindowRoles.ready,
@@ -2555,7 +2616,7 @@ function installHostClientMode(): boolean {
         skillInstallProgress.forward(payload, ownerStamp);
         return;
       }
-      if (channel === 'learn:event') {
+      if (isHostActiveOwnerPush(channel)) {
         if (!authManager.getAuthState().ownerBoundaryPending) deliverPluginPush(channel, payload, ownerStamp);
         return;
       }
@@ -3174,6 +3235,7 @@ configureUiText((key, fallback) => {
   return localized === key ? fallback : localized;
 });
 configureLocalDbHostUi({
+  ...configureBetaRecovery(hostClientMode),
   isPackaged: () => app.isPackaged,
   reportFatal: (title, detail, code) => {
     if (!shouldShowNativeFatalDialog(code)) {
@@ -3181,16 +3243,19 @@ configureLocalDbHostUi({
       return;
     }
     try {
-      dialog.showMessageBoxSync({
+      const offerRecovery = isBetaRecoveryAvailable();
+      const choice = dialog.showMessageBoxSync({
         type: 'error',
         title,
         message: title,
         detail: code === 'DB_CORRUPT_NO_BACKUP'
           ? detail
           : `${detail}\n\n请重启应用，或在系统资源管理器中打开数据目录手动处理。`,
-        buttons: ['好的'],
+        buttons: offerRecovery ? ['好的', t('settings.betaChannel.recovery.preview')] : ['好的'],
+        cancelId: 0,
         defaultId: 0,
       });
+      if (offerRecovery && choice === 1) void launchStartupBetaRecovery();
     } catch (error) {
       console.error('showFatalDialog failed', error);
     }
@@ -3637,11 +3702,13 @@ authManager.setAccountSwitchTeardown(async () => {
 authManager.setAuthSessionTeardown(teardownAuthAccountBoundary);
 authManager.setProjectionRepairTeardown(teardownGhostProjectionBoundary);
 
-void clearStalePiSubagentLaunchFence(path.join(app.getPath('userData'), 'pi-agent-home')).catch(
-  (err: unknown) => {
-    piSubagentLog.warn('stale Subagent launch fence cleanup failed (non-fatal):', err);
-  },
-);
+if (!hostClientMode) {
+  void clearStalePiSubagentLaunchFence(path.join(app.getPath('userData'), 'pi-agent-home')).catch(
+    (err: unknown) => {
+      piSubagentLog.warn('stale Subagent launch fence cleanup failed (non-fatal):', err);
+    },
+  );
+}
 
 void reapHistoricalClaudeOrphans().catch((err: unknown) => {
   createLogger('claude-orphan-reaper').warn('initial reap threw', { error: String(err) });
@@ -5358,7 +5425,7 @@ const shouldRequestLockForInstance =
     isPackaged: app.isPackaged,
     schedulerPassive: process.env.XDT_SCHEDULER_PASSIVE === '1',
   });
-const realUserDataDirForLock = app.getPath('userData');
+const realUserDataDirForLock = resolveBusinessUserDataDir(app.getPath('userData'));
 const lockScopeDirForLock = authenticatedClientSingleton(realUserDataDirForLock, process.env) ?? (
   getCindyVersionLockScope() === 'profile'
     ? realUserDataDirForLock
@@ -5400,18 +5467,13 @@ const startupGate = runSingleInstanceStartupGate({
   shouldRequestLock: shouldRequestLockForInstance,
   isPackaged: app.isPackaged,
   squirrelStartup: started,
-  acquireLock: () => {
-    if (lockScopeDirForLock === realUserDataDirForLock) {
-      return app.requestSingleInstanceLock(startupRequestForLock);
-    }
-    fs.mkdirSync(lockScopeDirForLock, { recursive: true });
-    app.setPath('userData', lockScopeDirForLock);
-    try {
-      return app.requestSingleInstanceLock(startupRequestForLock);
-    } finally {
-      app.setPath('userData', realUserDataDirForLock);
-    }
-  },
+  acquireLock: () => acquireScopedSingleInstanceLock({
+    appPaths: app,
+    lockScopeDir: lockScopeDirForLock,
+    requestLock: () => app.requestSingleInstanceLock(startupRequestForLock),
+    ensureDir: (dir) => fs.mkdirSync(dir, { recursive: true }),
+    layout: getActiveAttachedClientData(),
+  }),
   onLockRejected: () => {
     if (startupUrlForLock && windowsHandoff) {
       const queued = windowsHandoff.forward(startupUrlForLock, startupRequestForLock);
@@ -5894,7 +5956,7 @@ const createWindow = () => {
   });
   let devLoadRetries = 0;
   if (personalMonitorEnvironment) {
-    mainWindow.webContents.on('did-start-navigation', (event) => {
+    onWebContentsEvent(mainWindow.webContents, 'did-start-navigation', (event) => {
       if (event.isMainFrame && !event.isSameDocument) personalLoadFailures.delete(mainWindow);
     });
   }
@@ -7700,7 +7762,7 @@ const registerIpcHandlers = () => {
     const owner = sender.id;
     if (!contactChangeOwners.has(owner)) {
       contactChangeOwners.add(owner);
-      sender.once('destroyed', () => {
+      onceWebContentsEvent(sender, 'destroyed', () => {
         contactChangeOwners.delete(owner);
         contactChangeHandlers.cancel(owner);
       });
@@ -7913,8 +7975,7 @@ const registerIpcHandlers = () => {
       registerOrcaSavedTeamsIpc(ipcMain, {
         profileDir: app.getPath('userData'),
         canImport: !app.isPackaged && Boolean(MAIN_WINDOW_VITE_DEV_SERVER_URL),
-        enableTools: (import.meta.env.DEV || CURRENT_CINDY_REGION === 'dev')
-          && import.meta.env.VITE_CINDY_ORCA_TEAM_MODE === '1',
+        enableTools: isOrcaTeamModeEnabled(),
         getMainWindow: () => mainWindowRef,
         notify: (channel, revision, owner) => {
           for (const window of BrowserWindow.getAllWindows()) {
@@ -10313,7 +10374,7 @@ const registerIpcHandlers = () => {
       params: { url: string },
     ): Promise<{ base64: string; mimeType: string }> => {
       assertTrustedAppRendererEvent(event);
-      return readCachedImage(params, app.getPath('userData'));
+      return readCachedImage(params, resolveBusinessUserDataDir(app.getPath('userData')));
     },
   );
 
@@ -10473,7 +10534,7 @@ async function initializeReadyDesktop(): Promise<void> {
     isPackaged: app.isPackaged,
   });
 
-  if (!(await initClientEndpoints())) {
+  if (!(await initClientEndpoints({ isBetaRecoveryAvailable, launchStartupBetaRecovery }))) {
     return;
   }
   markStartupMilestone('client-endpoints-ready');
@@ -10491,11 +10552,13 @@ async function initializeReadyDesktop(): Promise<void> {
 
   await ensureMainAppPresence('app-ready');
 
-  void desktopClaudeAuthAdapter.ensureSharedGlobalSkills().catch((error: unknown) => {
-    createLogger('built-in-skills').warn('built-in Skill preparation failed', {
-      error: error instanceof Error ? error.message : String(error),
+  if (!hostClientMode) {
+    void desktopClaudeAuthAdapter.ensureSharedGlobalSkills().catch((error: unknown) => {
+      createLogger('built-in-skills').warn('built-in Skill preparation failed', {
+        error: error instanceof Error ? error.message : String(error),
+      });
     });
-  });
+  }
 
   if (app.isPackaged && process.platform === 'darwin' && !app.isInApplicationsFolder()) {
     const chosen = dialog.showMessageBoxSync({
@@ -10557,6 +10620,14 @@ async function initializeReadyDesktop(): Promise<void> {
   setHostAutoContinuePendingRegistry(hostClientMode ? null : startupAutoContinuePending);
   setProjectIconCacheResolver(hostClientMode ? null : projectIconCache);
   bindVideoSettlementObserver(gatewayVideoSettlementObserver);
+  registerBetaRecovery(() => {
+    const state = authManager.getAuthState();
+    return state.isAuthenticated && state.dataOwnerId && !state.ownerBoundaryPending
+      ? JSON.stringify([state.dataOwnerId, state.ownerGeneration]) : null;
+  }, () => {
+    const owner = localDbGetCurrentUserId();
+    return owner && owner === authManager.getAuthState().dataOwnerId ? localDbGetCurrentDbPath() : null;
+  });
   registerLocalDbIpc({
     reopenVideoSettlementForSession,
     isSessionTurnPendingCompletion,
@@ -11099,8 +11170,9 @@ async function initializeReadyDesktop(): Promise<void> {
   });
   registerRemoteResourcesIpc();
   const disableDesktop = () => writeDeviceLinkSetting('remoteDesktopEnabled', false);
+  const desktopServiceProfile = () => resolveAttachedServiceProfile(app.getPath('userData'));
   if (app.isPackaged && !getInstanceConfig()) {
-    await consumeDesktopStop(app.getPath('userData'), disableDesktop);
+    await consumeDesktopStop(desktopServiceProfile(), disableDesktop);
   }
   initDeviceLinkService({
     taskActivity: getAgentIslandService() ?? undefined,
@@ -11137,9 +11209,9 @@ async function initializeReadyDesktop(): Promise<void> {
       !process.argv.some(arg => arg === '--user-data-dir' || arg.startsWith('--user-data-dir='))) {
     const exeDir = path.dirname(app.getPath('exe'));
     let restoringSession = getPersistedAppSessionMode() === 'cloud';
-    desktopTurn = createDesktopTurnProvisioner(app.getPath('userData'));
+    desktopTurn = createDesktopTurnProvisioner(desktopServiceProfile());
     const stop = startDesktopStandby({
-      profile: app.getPath('userData'),
+      profile: desktopServiceProfile(),
       installDir: process.platform === 'darwin' ? path.resolve(exeDir, '../..') : exeDir,
       serviceName: CURRENT_CINDY_REGION === 'cn' ? 'cindycn' : 'cindy',
       scope: () => {
@@ -11322,21 +11394,25 @@ async function initializeReadyDesktop(): Promise<void> {
     recoverReceivedShares();
     notifyNetworkRecoveryConnectivityChange('system-resume');
     notifyGoalConnectivityRecovered();
+    retryOrcaRemoteWorkerReleases();
   });
   const stopConnectivitySignals = onDeviceLinkConnectivitySignal((signal) => {
     if (signal.kind === 'network-changed') {
       recoverReceivedShares();
       notifyNetworkRecoveryConnectivityChange('network-change');
       notifyGoalConnectivityRecovered();
+      retryOrcaRemoteWorkerReleases();
       observeSendDiagnostic(() => sendDiagnosticPowerContext.noteConnectivity(signal.kind));
     } else if (signal.kind === 'relay-online') {
       recoverReceivedShares();
       notifyNetworkRecoveryConnectivityChange('device-link-connected');
       notifyGoalConnectivityRecovered();
+      retryOrcaRemoteWorkerReleases();
       observeSendDiagnostic(() => sendDiagnosticPowerContext.noteConnectivity(signal.kind));
     } else if (signal.kind === 'peer-online') {
       notifyNetworkRecoveryRemoteDeviceOnline(signal.deviceId);
       notifyGoalConnectivityRecovered();
+      retryOrcaRemoteWorkerReleases(signal.deviceId);
     }
   });
   onQuit('network-recovery-connectivity-signals', stopConnectivitySignals, 'sync');
@@ -11504,6 +11580,7 @@ let makerShutdownSettled = false;
 onQuit(
   'pi-subagent-runners',
   async () => {
+    if (hostClientMode) return;
     const agentHome = path.join(app.getPath('userData'), 'pi-agent-home');
     try {
       releaseQuitLaunchFence = await acquirePiSubagentLaunchFence(agentHome);
@@ -11549,9 +11626,10 @@ onQuit('lsp-pool', shutdownLspServerPool, 'async');
 onQuit('orca-idle-watcher', () => stopOrcaIdleWatcher(), 'sync');
 onQuit('pi-idle-release-watcher', () => stopPiIdleReleaseWatcher(), 'sync');
 onQuit('im', async () => {
+  const profileDir = resolveBusinessUserDataDir(app.getPath('userData'));
   let proceed: ReturnType<typeof pendingManagedRetirement>;
   try {
-    proceed = pendingManagedRetirement(app.getPath('userData'), getActiveAppSession());
+    proceed = pendingManagedRetirement(profileDir, getActiveAppSession());
   } catch (error) {
     try { await stopImConnection('quit'); }
     catch (stopError) { throw new AggregateError([error, stopError], 'Managed retirement verification and IM shutdown failed'); }
@@ -11560,7 +11638,7 @@ onQuit('im', async () => {
   if (!proceed && (hasManagedRetirement() || process.env.CINDY_MANAGED_HANDOVER === '1')) return stopImConnection('quit');
   if (!app.isPackaged || (!proceed && (!['darwin', 'linux'].includes(process.platform) || !process.argv.includes('--handover-to-host'))) ||
       process.env.CINDY_HOST_API) return stopImConnection('quit');
-  return retireDesktopTransports(app.getPath('userData'), getActiveAppSession,
+  return retireDesktopTransports(profileDir, getActiveAppSession,
     () => app.hasSingleInstanceLock() && !isAppSessionBoundaryPending(), () => stopImConnection('profile-handover'),
     process.platform === 'linux' ? linuxCutoverPaths(app.getPath('appData'), CURRENT_CINDY_REGION) : undefined,
     !!proceed).then(proceed);
@@ -11568,6 +11646,7 @@ onQuit('im', async () => {
 onQuit(
   'pi-subagent-final-sweep',
   async () => {
+    if (hostClientMode) return;
     const agentHome = path.join(app.getPath('userData'), 'pi-agent-home');
     try {
       if (!quitLaunchFenceRaised) {
@@ -11830,6 +11909,10 @@ function startReadyWorktreeMaintenance(): void {
     if (!client || !isReady()) return null;
     const ownerScope = captureDataOwnerBroadcastScope();
     return {
+      ensureQueueRestored: id => ensureSchedulerQueueRestored(id),
+      hasPendingInput: id => hasPendingSchedulerTargetInput(id),
+      getScheduleReplyOrigins: () => scheduleReplyOrigins,
+      onScheduleChanged: scheduleId => getSchedulerIfInitialized()?.emit('changed', { type: 'changed', scheduleId }),
       client,
       assertCurrent() {
         if (!isReady() || isAppSessionBoundaryPending() || tryGetDbClient() !== client) throw new Error('Account changed');
@@ -11866,6 +11949,7 @@ function startReadyWorktreeMaintenance(): void {
     },
     recycleCurrentSession: (sessionId, status) =>
       recycleSessionWorktreeForStatusChange(sessionId, status),
+    onWorktreeChanged: broadcastWorktreeChanged,
     onAttemptComplete: async () => {
       await auditRegisteredWorktrees();
       broadcastWorktreeChanged('');

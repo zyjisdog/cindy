@@ -320,6 +320,40 @@ describe('createWorktree naming authority', () => {
     ]);
   });
 
+  it('bounds checkout commands so a stalled background fetch cannot hold queue capacity forever', async () => {
+    const previousGit = gitExecMock.getMockImplementation()!;
+    const timeouts: number[] = [];
+    const failures: Array<() => void> = [];
+    gitExecMock.mockImplementation((args: string[], cwd?: string, opts?: { timeoutMs?: number }) => {
+      if (args[0] === 'ls-tree') return { stdout: 'AGENTS.md\n', stderr: '' };
+      if (args[0] === 'checkout') {
+        expect(opts?.timeoutMs).toBe(120_000);
+        if (args.includes(':(exclude).sivi') && failures.length < 2) {
+          return new Promise((_resolve, reject) => {
+            failures.push(() => reject(new Error('checkout timed out after process cleanup')));
+            timeouts.push(opts!.timeoutMs!);
+          });
+        }
+      }
+      return previousGit(args, cwd, opts);
+    });
+
+    try {
+      await expect(create('stalled-one', 'stalled-one')).resolves.toMatchObject({ ok: true });
+      await expect(create('stalled-two', 'stalled-two')).resolves.toMatchObject({ ok: true });
+      expect(timeouts).toEqual([120_000, 120_000]);
+      const next = create('after-timeout', 'after-timeout');
+      failures.forEach(fail => fail());
+      await expect(next).resolves.toMatchObject({ ok: true });
+      await manager.ensureBackgroundCheckoutReady('after-timeout');
+      await expect(manager.ensureBackgroundCheckoutReady('stalled-one')).rejects.toThrow('checkout timed out');
+      await expect(manager.ensureBackgroundCheckoutReady('stalled-two')).rejects.toThrow('checkout timed out');
+      expect(checkoutLease.release).toHaveBeenCalledTimes(3);
+    } finally {
+      failures.forEach(fail => fail());
+    }
+  });
+
   it('records the background checkout child and holds its lease until completion', async () => {
     const previousGit = gitExecMock.getMockImplementation()!;
     let finishCheckout!: () => void;
@@ -820,6 +854,25 @@ describe('createWorktree naming authority', () => {
     expect(result.ok).toBe(false);
     expect(bgStarted).toBe(false);
     expect(storeMap.has('strict-selective-fail')).toBe(false);
+  });
+
+  it('retains the ordinary branch and checkout lease when selective checkout cleanup is unconfirmed', async () => {
+    const { GitExecError } = await import('../worktree/gitExec');
+    const previousGit = gitExecMock.getMockImplementation()!;
+    gitExecMock.mockImplementation(async (args: string[], ...rest: unknown[]) => {
+      if (args.includes('--verify')) return { stdout: 'a'.repeat(40), stderr: '' };
+      if (args[0] === 'ls-tree') return { stdout: 'AGENTS.md\n', stderr: '' };
+      if (args[0] === 'checkout') throw new GitExecError({
+        args, stdout: '', stderr: 'checkout cleanup unconfirmed', exitCode: null, timedOut: true, cleanupUnconfirmed: true,
+      });
+      return previousGit(args, ...rest);
+    });
+    await expect(manager.createWorktree(
+      { sessionId: 'unconfirmed', baseRepo, name: 'unconfirmed', sourceBranch: 'main' },
+      { strictSelectiveCheckout: true, trackBackgroundCheckout: true },
+    )).resolves.toMatchObject({ ok: false, error: { rawStderr: 'checkout cleanup unconfirmed' } });
+    expect(checkoutLease.release).not.toHaveBeenCalled();
+    expect(gitExecMock.mock.calls.some(([args]) => args.includes('remove') || args.includes('move') || args.includes('update-ref'))).toBe(false);
   });
 
   it('fails closed after simulated process restart when backgroundCheckoutPending remains persisted', async () => {
