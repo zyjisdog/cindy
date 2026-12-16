@@ -1136,7 +1136,7 @@ describeMigrationReplay('migration replay', () => {
       });
 
       expect(result.applied.map((migration) => migration.seq)).toEqual(
-        listMigrations(drizzleDir()).filter((migration) => migration.seq > 73 && migration.seq <= 176).map((migration) => migration.seq),
+        listMigrations(drizzleDir()).filter((migration) => migration.seq > 73 && migration.seq <= 186).map((migration) => migration.seq),
       );
       expect(
         db
