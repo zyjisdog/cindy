@@ -1046,7 +1046,7 @@ it.each([
       await refreshReceivedShares('still-rate-limited');
       expect(state.card).toHaveBeenCalledTimes(reads);
       expect(getReceivedShares()).toEqual([]);
-      await vi.advanceTimersByTimeAsync(60_000);
+      vi.setSystemTime(Date.now() + 60_000);
     }
     await refreshReceivedShares('network-recovered');
     expect(getReceivedShares()).toEqual([share]);
@@ -1073,7 +1073,7 @@ it.each([
   state.agentNetEnabled = false;
   state.card.mockResolvedValue({ shares: [share] });
   const tracker = installShareTestSleep(platform);
-  const awakeBeforeSleepMs = 60_000;
+  const awakeBeforeSleepMs = 30_000;
   const sleepMs = 33 * 60_000;
   const budget = () => getReceivedSharesSnapshot().regionBudget?.global;
   try {
