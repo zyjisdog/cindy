@@ -1264,6 +1264,7 @@
     },
     {
       "idx": 180,
+      "version": "6",
       "when": 1796889621772,
       "tag": "0180_task_inbox_waits",
       "breakpoints": true
