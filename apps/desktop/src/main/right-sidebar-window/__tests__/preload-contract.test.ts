@@ -138,6 +138,15 @@ it('derives Worker preference scope through the detached preload', async () => {
   expect(topLevel).toContain('workerPrefsOwnerScopeKey');
 });
 
+it('requests Worker label suggestions through the detached preload', async () => {
+  await import('../../../preload/sidebarWindowPreload');
+  const api = bridge.expose.mock.calls.find(([name]) => name === 'electronAPI')![1];
+  expect(api.orcaSuggestWorkerLabels).toBeTypeOf('function');
+  bridge.invoke.mockClear().mockResolvedValueOnce({ ui: 'ui-designer' });
+  await expect(api.orcaSuggestWorkerLabels(['UI设计师'])).resolves.toEqual({ ui: 'ui-designer' });
+  expect(bridge.invoke).toHaveBeenCalledExactlyOnceWith('orca:suggest-worker-labels', ['UI设计师']);
+});
+
 function extractBlock(src: string, key: string): string | null {
   const re = new RegExp(`(?:^|\\n)[ \\t]*${key}[ \\t]*:[ \\t]*\\{`, 'm');
   const match = re.exec(src);
@@ -390,8 +399,9 @@ describe('rightSidebarWindow 鍛藉悕绌洪棿', () => {
 describe('sidebar nested namespace contract', () => {
   it('localDb nested namespace contract', () => {
     expect(localDbKeys).toEqual(
-      expect.arrayContaining(['sessions', 'messages', 'rightSidebarTabs', 'subagentRuns']),
+      expect.arrayContaining(['sessions', 'messages', 'sessionShare', 'rightSidebarTabs', 'subagentRuns']),
     );
+    expect(exposedNestedKeys(localDbBody, 'sessionShare')).toEqual(['classifyPath']);
     expect(exposedNestedKeys(localDbBody, 'sessions')).toEqual(
       expect.arrayContaining(['get', 'list', 'resolveReferences', 'ackInterrupted']),
     );

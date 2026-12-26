@@ -7,7 +7,7 @@ import { isMemberBudgetPaused, isMemberTokenLimitPaused } from '../../../shared/
 import { pluginEngineKeyFromProviderId, pluginEngineProviderId } from '../../../shared/pluginEngines';
 
 import { useRef, useState } from 'react';
-import { RotateCcw } from 'lucide-react';
+import { Play, RotateCcw } from 'lucide-react';
 import type { ErrorDiagnosisSource } from '@/lib/errorDiagnosisPrompt';
 import { Button } from '@/components/ui/button';
 import { ErrorNotice } from '@/components/ui/error-notice';
@@ -33,11 +33,12 @@ import {
   localizeSubscriptionAccountError,
   localizeUnavailableModelGroup,
 } from '@cindy/maker-shared/error-redaction';
+import { modelSwitchErrorText } from '@/utils/modelSwitchError';
 import { extractIpcError } from '@/utils/ipcError';
 import { isInvalidEncryptedContentError } from '@/utils/encryptedContentError';
 import { isNetworkishErrorMessage } from '@/utils/networkError';
 import { isOverloadErrorMessage } from '@/utils/overloadError';
-import { isQuotaExhaustedErrorMessage } from '@/utils/quotaError';
+import { providerLimitFromMessage } from '@/utils/quotaError';
 import { isStreamInterruptedErrorMessage } from '@/utils/streamInterruptError';
 import { parseUpstreamStatusError } from '@/utils/upstreamStatusError';
 import { chatRemoteErrorGuidanceKey } from '../../lib/autoReviewUnavailableGuidance';
@@ -48,6 +49,7 @@ import type { ToolLoopErrorDetails } from '@cindy/maker-core';
 
 export function ErrorMessageCard({
   message,
+  savedInterruptedReply,
   reason,
   providerId,
   providerName,
@@ -66,6 +68,7 @@ export function ErrorMessageCard({
   onReselectFailedModel,
 }: {
   message: string;
+  savedInterruptedReply?: boolean;
   onDiagnose?: (error: ErrorDiagnosisSource) => void;
   onRetry?: () => Promise<void>;
   onReselectFailedModel?: () => void;
@@ -158,12 +161,11 @@ export function ErrorMessageCard({
   const isInvalidEncrypted = !isProviderSafetyRefusal && isInvalidEncryptedContentError(decoded);
   const isAccountUsageLimit = !isProviderSafetyRefusal
     && (reason === 'acp-usage-limit' || isAccountUsageLimitReachedText(decoded));
-  const isExternalQuota = !isProviderSafetyRefusal
+  const providerLimit = !isProviderSafetyRefusal
     && !isAccountUsageLimit
     && !geminiGuidance
     && !accountGuidance
-    && (providerId?.trim() || null) !== 'xd'
-    && isQuotaExhaustedErrorMessage(decoded);
+    ? providerLimitFromMessage(decoded) : undefined;
 
   const canOfferRetry = reason !== ACP_BYOK_PLUGIN_BINDING_REMOVED_REASON && Boolean(onRetry) && kind === 'reply-error' && !geminiGuidance && !accountGuidance;
   let showRetry = false;
@@ -171,12 +173,15 @@ export function ErrorMessageCard({
   let fallbackText: string;
   const code = extractIpcError(new Error(message))?.code;
   if (code === 'MODEL_WINDOW_TARGET_CONTEXT_UNKNOWN' || code === 'MODEL_CONTEXT_USAGE_UNKNOWN') {
-    fallbackText = t(`ipcError.${code}`);
+    fallbackText = modelSwitchErrorText(new Error(message), t);
   } else if (isProviderSafetyRefusal) {
     fallbackText = localizeSafetyRefusal(t, decoded, externalProviderName);
     explain = buildChatErrorExplain('providerSafetyRefusal', t, { providerName: externalProviderName });
   } else if (isResponsesLiteParallelToolCallsError(decoded)) {
     fallbackText = t('chat.errorBanner.requestFormatError');
+  } else if (savedInterruptedReply) {
+    showRetry = canOfferRetry;
+    fallbackText = t('chat.errorBanner.streamInterruptedSavedReply');
   } else if (isStreamInterrupted) {
     showRetry = canOfferRetry;
     fallbackText = externalProviderName
@@ -254,7 +259,9 @@ export function ErrorMessageCard({
         ? t('chat.errorBanner.usageLimitReachedWithProvider', { provider: externalProviderName })
         : t('chat.errorBanner.usageLimitReached');
     explain = buildChatErrorExplain('usageLimit', t, { providerName: externalProviderName });
-  } else if (isExternalQuota && !remoteGuidance && !localizedReasonError) {
+  } else if (providerLimit === 'RATE_LIMITED' && !remoteGuidance && (!localizedReasonError || reason === 'turn-failed')) {
+    fallbackText = t('providerError.RATE_LIMITED');
+  } else if (providerLimit === 'QUOTA_EXCEEDED' && providerId?.trim() !== 'xd' && !remoteGuidance && !localizedReasonError) {
     fallbackText = externalProviderName
       ? t('chat.errorBanner.providerQuotaExhaustedWithProvider', { provider: externalProviderName })
       : t('providerError.QUOTA_EXCEEDED');
@@ -320,10 +327,10 @@ export function ErrorMessageCard({
           compact
           loading={retrying}
           onClick={() => void handleRetry(onRetry)}
-          title={t('chat.errorBanner.retryTitle')}
+          title={t(savedInterruptedReply ? 'chat.errorBanner.silentStopContinueTitle' : 'chat.errorBanner.retryTitle')}
         >
-          <RotateCcw size={12} />
-          {t('chat.errorBanner.retry')}
+          {savedInterruptedReply ? <Play size={12} /> : <RotateCcw size={12} />}
+          {t(savedInterruptedReply ? 'chat.interruptedBanner.continueAction' : 'chat.errorBanner.retry')}
         </Button>
       ) : canConfigureAutoReview && parsedRemoteKey === 'chat.remoteError.AUTO_REVIEW_NO_AVAILABLE_MODEL'
         ? <AutoReviewRecoveryActions /> : undefined}

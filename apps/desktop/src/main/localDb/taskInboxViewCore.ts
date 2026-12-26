@@ -9,6 +9,7 @@ import {
   parseTurnInboxPolicy,
   taskInboxSection,
   taskSnoozeUntil,
+  type AutoRunTiming,
   type TaskInboxSection,
 } from '@cindy/maker-shared/live-task-priority';
 import {
@@ -20,6 +21,7 @@ import { sessionProjectDirectory } from '@cindy/maker-shared/worktree-paths';
 
 import { parseSessionCreatedBy, type SessionCreatedBy } from '../../shared/sessionOrigin.js';
 import { isTeammateTaskSession } from '../../shared/sessionSource.js';
+import { queryAutoRunTimings } from './autoRunTimings.js';
 import type { DbClient } from './client/DbClient.js';
 import { remoteVisibleSessionSql } from './ipc/botRemoteVisibility.js';
 import {
@@ -71,6 +73,7 @@ export interface TaskInboxRow {
   workspaceKind: string | null;
   workingDir: string | null;
   projectDir: string | null;
+  worktreePath?: string | null;
   remoteHostId?: string | null;
   summary: string | null;
   scheduledPreviewRun?: string | null;
@@ -150,6 +153,7 @@ export interface ProjectTaskInboxViewDeps {
   readActivity(sessionId: string): Promise<SessionActivitySnapshot>;
   getLiveSession?(sessionId: string): TaskInboxLiveSessionLike | null | undefined;
   followingSessionIds?: ReadonlySet<string>;
+  autoRunTimings?: ReadonlyMap<string, readonly AutoRunTiming[]>;
   isProjectMuted?(row: TaskInboxRow): boolean;
   queuedCounts?: Readonly<Record<string, number>> | null;
   ownerBotBySessionId?: ReadonlyMap<string, string>;
@@ -478,13 +482,11 @@ export async function queryVisibleTaskInboxRows(
     isNull(sessions.hiddenAt),
     sourceFilter,
     or(isNull(sessions.orcaRole), ne(sessions.orcaRole, 'worker')),
+    isNull(sessions.orcaRemoteLead),
     sql.raw(remoteVisibleSessionSql('sessions')),
   ];
   if (options.sessionIds) {
     conds.push(inArray(sessions.id, [...options.sessionIds]));
-  }
-  if (options.remoteVisibleOnly) {
-    conds.push(isNull(sessions.orcaRemoteLead));
   }
   const baseQuery = db
     .select({
@@ -496,6 +498,7 @@ export async function queryVisibleTaskInboxRows(
       workspaceKind: sessions.workspaceKind,
       workingDir: sessions.workingDir,
       projectDir: sessions.projectDir,
+      worktreePath: sessions.worktreePath,
       remoteHostId: sessions.remoteHostId,
       summary: includeContent ? sessions.summary : sql<null>`NULL`,
       scheduledPreviewRun: includeContent ? scheduledPreviewRun(false) : sql<null>`NULL`,
@@ -687,6 +690,7 @@ export async function projectTaskInboxView<V extends TaskInboxViewMode = TaskInb
                 lastActivityAt: toIso(row.lastActivityAt),
                 inboxHandledAt: toIso(row.inboxHandledAt),
                 imInboxBound: isBoundInboxSession(row),
+                worktreePath: row.worktreePath ?? null,
                 lastTurnInboxPolicy: parseTurnInboxPolicy(row.lastTurnInboxPolicy),
               },
               {
@@ -697,6 +701,7 @@ export async function projectTaskInboxView<V extends TaskInboxViewMode = TaskInb
                 quietRun,
                 teammate: teammateFiltered ? false : isTeammateTask,
                 projectMuted,
+                autoRuns: row.terminalErrorAt == null ? deps.autoRunTimings?.get(row.id) : undefined,
                 ...(turnInboxPolicy ? { turnInboxPolicy } : {}),
               },
               nowMs,
@@ -918,7 +923,7 @@ export async function readTaskInboxViewFromDb(
     matchedBotIds.size > 0 ||
     Boolean(args.originSessionId);
 
-  const [activeRows, archivedRows, followingSessionIds, ownership, originHidden] = await Promise.all([
+  const [activeRows, archivedRows, followingSessionIds, autoRunTimings, ownership, originHidden] = await Promise.all([
     queryVisibleTaskInboxRows(db, {
       sessionIds: args.sessionIds,
       status: 'active',
@@ -933,6 +938,7 @@ export async function readTaskInboxViewFromDb(
         })
       : Promise.resolve<TaskInboxRow[]>([]),
     queryFollowingSessionIds(db),
+    queryAutoRunTimings(db),
     loadBotOwnershipIndex(db, userDataDir, remoteVisibleOnly),
     remoteVisibleOnly && args.originSessionId && !args.originSessionId.includes('::')
       ? isRemoteTaskOriginHidden(db, args.originSessionId)
@@ -958,7 +964,7 @@ export async function readTaskInboxViewFromDb(
         conds.push(inArray(sessions.id, [...args.sessionIds]));
       }
     }
-    if (remoteVisibleOnly) conds.push(isNull(sessions.orcaRemoteLead));
+    conds.push(isNull(sessions.orcaRemoteLead));
     if (archivedCountSql === undefined) {
       const [counted] = await db
         .select({ total: sql<number>`count(*)` })
@@ -1029,6 +1035,7 @@ export async function readTaskInboxViewFromDb(
       readActivity,
       getLiveSession: deps.getLiveSession,
       followingSessionIds,
+      autoRunTimings,
       isProjectMuted: deps.isProjectMuted,
       queuedCounts,
       ownerBotBySessionId,
